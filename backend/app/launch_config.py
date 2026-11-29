@@ -12,6 +12,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
 
 from .adapters.douyinlive import _fixed_base
+from .config import REPLY_SYNTHESIS_CONCURRENCY_ENV, parse_reply_synthesis_concurrency
 from .contracts import ApiError
 from .security import checked_username
 
@@ -148,6 +149,12 @@ def _source(values: dict[str, str], mode: str) -> None:
 
 def validate_environment(env: Mapping[str, str], *, backend_dir: Path) -> LaunchConfig:
     values = dict(env)
+    try:
+        values[REPLY_SYNTHESIS_CONCURRENCY_ENV] = str(
+            parse_reply_synthesis_concurrency(values.get(REPLY_SYNTHESIS_CONCURRENCY_ENV))
+        )
+    except ValueError as error:
+        raise LaunchConfigError(str(error)) from None
     dev_mode = _flag(values, "ZBZS_DEV_MODE")
     demo_grants = _flag(values, "ZBZS_DEMO_GRANTS")
     fixture = _flag(values, "ZBZS_FIXTURE_SOURCE")

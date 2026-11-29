@@ -257,6 +257,8 @@ FAQ 的决策记录发布版本和 `publication_epoch`。明确撤回时递增�
 
 worker 分别领取互动与讲解合成任务。运维可在开播前通过 `prewarm_narration` 按已审核发布的顺序准备讲解句音频，每批最多向语音服务提交 20 句。缓存绑定工作区、讲解稿、发布批次、句序、已发布文本、音色和合成配置，单句上限 4.2 秒。普通草稿编辑保留已发布版缓存。改发、撤回或房间撤权清除相关音频。命中有效缓存时准备播放任务，未命中时实时合成。实时合成失败或超长时关闭连续讲解并记录异常。派发时按当前场次、设备租约、发布批次和每日时段核验。开场启用讲解时，已准备的首句可用作开场白。
 
+`ZBZS_REPLY_SYNTHESIS_CONCURRENCY` 控制每个 worker 同时处理的互动回复数量，设为 1 至 8，默认 1。讲解使用独立的一个合成位置。同一场次在当前代次每种任务只保留一个有效合成租约，其他场次可继续占用空闲位置。领取时锁定场次并再次核验可用任务，授权或设备失效时暂停该场次并取消旧任务。合成租约过期可重领，旧领取者的迟到结果失效。已发出的合成请求在返回或超时后释放所在位置。并发合成仍由每台设备按当前租约逐条送音。
+
 Web 和 Android 商户可按房间读取音频准备快照。已发布数按当前生效的 FAQ 和讲解句数统计，已准备数按当前发布批次、默认可用音色及合成配置匹配已保存的缓存标识。授权、音色和计数来自同一次读事务快照，刷新进度只读元数据。worker 使用缓存生成任务前继续核对 WAV 格式、时长和校验值。有播报授权且选中默认音色时提供计数。准备进度供现场检查，开场按原授权和设备检查执行。
 
 [PostgreSQL 相似度检索](https://www.postgresql.org/docs/current/pgtrgm.html) · [DeepSeek JSON 输出](https://api-docs.deepseek.com/guides/json_mode/) · [扣子工作流 API](https://docs.coze.cn/developer_guides_workflow_run) · [MiniMax 同步语音合成](https://platform.minimax.io/docs/api-reference/speech-t2a-http) · [Android TextToSpeech](https://developer.android.com/reference/android/speech/tts/TextToSpeech)

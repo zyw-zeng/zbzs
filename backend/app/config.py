@@ -2,6 +2,23 @@ import os
 from dataclasses import dataclass
 
 
+REPLY_SYNTHESIS_CONCURRENCY_ENV = "ZBZS_REPLY_SYNTHESIS_CONCURRENCY"
+DEFAULT_REPLY_SYNTHESIS_CONCURRENCY = 1
+MAX_REPLY_SYNTHESIS_CONCURRENCY = 8
+
+
+def parse_reply_synthesis_concurrency(value: str | None) -> int:
+    raw = (value or "").strip()
+    if not raw:
+        return DEFAULT_REPLY_SYNTHESIS_CONCURRENCY
+    if len(raw) == 1 and raw.isascii() and raw.isdecimal():
+        count = int(raw)
+        if 1 <= count <= MAX_REPLY_SYNTHESIS_CONCURRENCY:
+            return count
+    raise ValueError(f"{REPLY_SYNTHESIS_CONCURRENCY_ENV} 须设置为 1 至 {MAX_REPLY_SYNTHESIS_CONCURRENCY} 的整数，"
+                     f"留空使用默认值 {DEFAULT_REPLY_SYNTHESIS_CONCURRENCY}。")
+
+
 def flag(name: str) -> bool:
     return os.getenv(name, "").lower() in {"1", "true", "yes"}
 

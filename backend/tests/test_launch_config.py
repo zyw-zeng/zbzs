@@ -70,6 +70,22 @@ def test_source_config_is_valid_for_observation_without_timestamp_unit(tmp_path)
     assert "db-test-secret" not in repr(result)
 
 
+@pytest.mark.parametrize(("raw", "expected"), [(None, "1"), ("", "1"), ("  ", "1"), ("1", "1"), (" 8 ", "8")])
+def test_reply_synthesis_concurrency_is_normalized_for_the_worker(tmp_path, raw, expected):
+    key = "ZBZS_REPLY_SYNTHESIS_CONCURRENCY"
+    environment = SOURCE if raw is None else {**SOURCE, key: raw}
+    result = validate_environment(environment, backend_dir=tmp_path)
+    assert result.environment[key] == expected
+
+
+@pytest.mark.parametrize("raw", ["0", "9", "-2", "1.5", "１", "secret-which-must-not-be-mentioned"])
+def test_reply_synthesis_concurrency_requires_an_integer_in_range(tmp_path, raw):
+    key = "ZBZS_REPLY_SYNTHESIS_CONCURRENCY"
+    with pytest.raises(LaunchConfigError, match=key) as raised:
+        validate_environment({**SOURCE, key: raw}, backend_dir=tmp_path)
+    assert "secret-which-must-not-be-mentioned" not in str(raised.value)
+
+
 @pytest.mark.parametrize(("base", "overrides", "part"), [
     (DEMO, {"ZBZS_DATABASE_URL": ""}, "ZBZS_DATABASE_URL"),
     (DEMO, {"ZBZS_DATABASE_URL": "sqlite:///:memory:"}, "ZBZS_DATABASE_URL"),

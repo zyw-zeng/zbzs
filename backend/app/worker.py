@@ -11,12 +11,15 @@ from pathlib import Path
 
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm import aliased, sessionmaker
 
 from .adapters.deepseek import DeepSeekSelector, SelectorError
 from .adapters.douyinlive import CommentCandidate, DouyinLiveAdapter, RoomStatus, SourceUnavailable
 from .adapters.minimax import MiniMaxTTS, TtsError
-from .config import Settings
+from .config import (
+    DEFAULT_REPLY_SYNTHESIS_CONCURRENCY, MAX_REPLY_SYNTHESIS_CONCURRENCY, REPLY_SYNTHESIS_CONCURRENCY_ENV,
+    Settings, parse_reply_synthesis_concurrency,
+)
 from .db import as_utc, create_engine_for, reserve_sqlite_writer, utc_now
 from .faq_audio import FaqAudioKey, read_faq_audio
 from .models import AuthSession, Entitlement, Installation, VoiceProfile, WorkspaceSettings
@@ -419,26 +422,46 @@ def _narration_audio_key(db, row, task, voice) -> NarrationAudioKey | None:
                              text=task.answer)
 
 
+def _generation_ready(now: datetime, kind: str | None):
+    running = aliased(PlaybackTask)
+    live_lease = select(running.id).where(
+        running.session_id == PlaybackTask.session_id, running.generation == PlaybackTask.generation,
+        running.kind == PlaybackTask.kind, running.status == "generating", running.generation_expires_at > now,
+        running.expires_at > now,
+    ).correlate(PlaybackTask).exists()
+    ready = and_(
+        PlaybackTask.expires_at > now,
+        or_(PlaybackTask.status == "queued", and_(
+            PlaybackTask.status == "generating", PlaybackTask.generation_expires_at <= now,
+        )),
+        ~live_lease,
+    )
+    return and_(ready, PlaybackTask.kind == kind) if kind is not None else ready
+
+
 def claim_generation(sessions, kind=None):
     with sessions.begin() as db:
         reserve_sqlite_writer(db)
         now = utc_now()
-        task_ready = and_(PlaybackTask.expires_at > now, or_(PlaybackTask.status == "queued", and_(
-            PlaybackTask.status == "generating", PlaybackTask.generation_expires_at <= now,
-        )))
-        if kind is not None:
-            task_ready = and_(task_ready, PlaybackTask.kind == kind)
         priority = (PlaybackTask.kind != "reply", PlaybackTask.created_at, PlaybackTask.id)
         row = db.scalar(select(LiveSession).join(PlaybackTask, PlaybackTask.session_id == LiveSession.id).where(
-            LiveSession.source == "douyinlive", LiveSession.status == "active", task_ready,
+            LiveSession.source == "douyinlive", LiveSession.status == "active",
+            PlaybackTask.generation == LiveSession.generation, _generation_ready(now, kind),
         ).order_by(*priority).limit(1).with_for_update(of=LiveSession, skip_locked=True))
         if not row:
             return None
+        now = utc_now()
         expire_active(db, row, now)
-        if row.status != "active" or authorization(db, row, now)[2]:
+        if row.status != "active":
             return None
+        _, _, reason = authorization(db, row, now)
+        if reason:
+            invalidate(db, row, "paused")
+            incident(db, row, reason, now)
+            return None
+        # The candidate query may predate another worker's commit. Check for its lease under the scene lock.
         task = db.scalar(select(PlaybackTask).where(
-            PlaybackTask.session_id == row.id, PlaybackTask.generation == row.generation, task_ready,
+            PlaybackTask.session_id == row.id, PlaybackTask.generation == row.generation, _generation_ready(now, kind),
         ).order_by(*priority).limit(1).with_for_update())
         if not task:
             return None
@@ -483,7 +506,7 @@ def finish_generation(sessions, generation, media, *, audio=None, error=None):
         if not current_task_content(db, row, task, now):
             task.status = "stopped"
             return
-        if generation.expires_at <= now:
+        if generation.expires_at <= now or task.generation_expires_at is None or as_utc(task.generation_expires_at) <= now:
             return
         if audio is not None and task.kind == "narration" and audio.duration_ms > MAX_NARRATION_MS:
             error = "narration_audio_too_long"
@@ -548,11 +571,15 @@ async def synthesize(sessions, tts, media: Path, kind: str):
             finish_generation(sessions, generation, media, audio=audio)
 
 
-async def run_worker(sessions, adapter, tts, media, selector=None, *, identity=None):
+async def run_worker(sessions, adapter, tts, media, selector=None, *, identity=None,
+                     reply_concurrency: int = DEFAULT_REPLY_SYNTHESIS_CONCURRENCY):
+    if type(reply_concurrency) is not int or not 1 <= reply_concurrency <= MAX_REPLY_SYNTHESIS_CONCURRENCY:
+        raise ValueError(f"reply_concurrency must be an integer from 1 to {MAX_REPLY_SYNTHESIS_CONCURRENCY}")
     async with asyncio.TaskGroup() as group:
         group.create_task(publish_heartbeats(sessions, tts_configured=tts.configured,
                                              model_configured=selector is not None, identity=identity))
-        group.create_task(synthesize(sessions, tts, media, "reply"))
+        for _ in range(reply_concurrency):
+            group.create_task(synthesize(sessions, tts, media, "reply"))
         group.create_task(synthesize(sessions, tts, media, "narration"))
         group.create_task(classify_comments(sessions, selector))
         readers = set()
@@ -567,6 +594,10 @@ async def run_worker(sessions, adapter, tts, media, selector=None, *, identity=N
 
 
 def main():
+    try:
+        reply_concurrency = parse_reply_synthesis_concurrency(os.getenv(REPLY_SYNTHESIS_CONCURRENCY_ENV))
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
     source = SourceConfig.from_env()
     if not source:
         raise SystemExit("Configure ZBZS_DOUYINLIVE_HTTP_URL, ZBZS_DOUYINLIVE_WS_URL and ZBZS_DOUYINLIVE_API_KEY")
@@ -577,7 +608,7 @@ def main():
                                 timestamp_field=source.timestamp_field)
     try:
         asyncio.run(run_worker(sessionmaker(engine), adapter, MiniMaxTTS.from_env(), media_directory(), DeepSeekSelector.from_env(),
-                               identity=os.getenv("ZBZS_LAUNCH_WORKER_ID")))
+                               identity=os.getenv("ZBZS_LAUNCH_WORKER_ID"), reply_concurrency=reply_concurrency))
     except KeyboardInterrupt:
         pass
     finally:
