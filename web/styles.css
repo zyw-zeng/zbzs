@@ -91,6 +91,9 @@ textarea { resize: vertical; min-height: 94px; }
 .inline-error { border-color: #ebc9c3; color: var(--danger); background: var(--danger-bg); overflow-wrap: anywhere; }
 .notice.warning { color: #674710; border-color: #e9d8aa; background: #fbf3e2; }
 .version-badges, .form-version { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.narration-review { border: 1px solid var(--line); border-radius: 8px; padding: 8px 11px; }
+.narration-review summary { color: var(--accent); font-weight: 650; cursor: pointer; }
+.narration-line-preview { margin: 7px 0 0; padding-inline-start: 21px; overflow-wrap: anywhere; }
 .decision-text { min-width: 92px; overflow-wrap: anywhere; }
 .empty { padding: 20px 15px; color: var(--muted); }
 .empty + .btn { margin-inline: 15px; margin-bottom: 12px; }

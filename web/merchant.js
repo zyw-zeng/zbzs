@@ -1,5 +1,6 @@
 import { idempotencyKey } from './api.js';
 import { knowledgePanel } from './knowledge.js';
+import { narrationPanel } from './narration.js';
 import { el, button, field, options, heading, panel, table, facts, empty, notice, errorArea, run, datetime, pill, showDialog, closeDialog, message, query } from './ui.js';
 
 function saveButton(label) { return el('button', { type: 'submit', class: 'btn btn-primary' }, label); }
@@ -44,6 +45,7 @@ export async function renderSettings(container, api, user) {
   const chooseRoom = el('select', { 'aria-label': '按直播间筛选常用回复' });
   const roomOptions = () => rooms.filter((room) => room.authorized).map((room) => [room.id, room.label || room.room_key]);
   const knowledge = knowledgePanel(api, () => rooms, () => settings.default_room_id);
+  const narration = narrationPanel(api, () => rooms, () => settings.default_room_id);
 
   function updateVersion() {
     version.replaceChildren(el('strong', {}, `配置版本 ${settings.revision}`), ' · 最近更新 ', datetime(settings.updated_at));
@@ -102,7 +104,8 @@ export async function renderSettings(container, api, user) {
       rooms = (await api('/rooms')).data.items || [];
       refreshRoomControls(settingRoom.value);
       knowledge.updateRooms();
-      await knowledge.load();
+      narration.updateRooms();
+      await Promise.all([knowledge.load(), narration.load()]);
       roomFeedback.textContent = '房间列表已更新。';
       roomFeedback.className = 'notice';
     } catch (error) {
@@ -255,6 +258,6 @@ export async function renderSettings(container, api, user) {
     ['开场', '在 Android 确认房间并启动助播'], ['USB 音频', '连接设备后在 Android 自检'], ['直播中', '在 Android 暂停、接管或结束助播'],
   ])));
   container.replaceChildren(heading('直播配置', `${user.workspace_name || '商户工作区'} · Web 和 Android 共享已保存的配置`), version, settingsError,
-    el('div', { class: 'settings-grid' }, el('div', { class: 'stack' }, roomPanel, voicePanel), el('div', { class: 'stack' }, faqPanel, knowledge.element, devicePanel)));
-  await Promise.all([loadFaq(), knowledge.load()]);
+    el('div', { class: 'settings-grid' }, el('div', { class: 'stack' }, roomPanel, voicePanel, narration.element), el('div', { class: 'stack' }, faqPanel, knowledge.element, devicePanel)));
+  await Promise.all([loadFaq(), knowledge.load(), narration.load()]);
 }

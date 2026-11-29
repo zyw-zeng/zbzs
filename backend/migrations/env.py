@@ -5,6 +5,7 @@ from app.config import Settings, database_url
 from app.db import Base
 from app import models  # noqa: F401 - register foundation tables
 from app import knowledge_models  # noqa: F401 - register product facts
+from app import narration_models  # noqa: F401 - register narration scripts
 
 try:
     from app import runtime_models  # noqa: F401 - register runtime tables for comparison

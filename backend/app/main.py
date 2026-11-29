@@ -16,6 +16,7 @@ from .contracts import ApiError, register_contracts, success
 from .db import create_engine_for
 from .knowledge import router as knowledge_router
 from .merchant import router as merchant_router
+from .narration import router as narration_router
 
 
 PREFIX = "/api/v1/live"
@@ -103,6 +104,7 @@ def create_app(settings: Settings | None = None, runtime_router=None) -> FastAPI
     app.include_router(account_router, prefix=PREFIX)
     app.include_router(merchant_router, prefix=PREFIX)
     app.include_router(knowledge_router, prefix=PREFIX)
+    app.include_router(narration_router, prefix=PREFIX)
     if runtime_router is not None:
         app.include_router(runtime_router, prefix=PREFIX)
     else:

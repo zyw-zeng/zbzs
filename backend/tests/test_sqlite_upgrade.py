@@ -1,5 +1,6 @@
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from fastapi.testclient import TestClient
 from sqlalchemy import inspect
 
@@ -28,6 +29,6 @@ def test_dev_startup_upgrades_existing_unversioned_runtime_database(tmp_path, mo
     with engine.connect() as connection:
         columns = {column["name"] for column in inspect(connection).get_columns("comment_events")}
         assert {"reply_action", "reason_code", "evidence", "reply_policy_version"} <= columns
-        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "0004_reply_decisions"
+        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == ScriptDirectory.from_config(config).get_current_head()
         assert connection.exec_driver_sql("SELECT name FROM workspaces").scalar_one() == "原有工作区"
     engine.dispose()

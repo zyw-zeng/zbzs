@@ -5,6 +5,7 @@ const incidentLabels = {
   device_offline: '终端失联', device_disconnect: '终端断连', usb_disconnect: 'USB 音频断开', usb_route_lost: 'USB 路由中断',
   authorization_revoked: '授权撤销', authorization_expired: '授权到期', playback_failed: '播放失败', session_interrupted: '场次中断',
   product_fact_changed: '播报中的商品资料已撤回或变更',
+  narration_changed: '播放中的讲解稿已撤回或变更', narration_audio_too_long: '讲解音频超过单句时长',
 };
 const counts = new Intl.NumberFormat('zh-CN');
 const number = (value) => value == null ? '—' : counts.format(value);
@@ -146,6 +147,7 @@ export async function renderReports(container, api, mode, { overview = false, us
       detailView.replaceChildren(facts([
         ...(admin ? [['商户', data.workspace_name]] : []), ['直播间', data.room_label], ['开场时间', datetime(data.started_at)],
         ['结束时间', datetime(data.ended_at)], ['状态', pill(data.status, data.status === 'active' ? '运行中' : null)], ['已播答复', number(data.reply_count)],
+        ...(data.narration_count != null ? [['已播讲解', number(data.narration_count)]] : []),
         ['异常次数', number(data.incident_count)], ['终端', data.device_id], ['平台场次', data.platform_session_id],
       ]), el('h3', {}, '运行异常'), incidents.length ? table(['异常类型', '发生时间'], incidents.map((event) => [incidentName(event.code), datetime(event.occurred_at)])) : empty('本场暂无异常记录。'),
       ...(!admin ? [decisionSection(data.comment_decisions)] : []));

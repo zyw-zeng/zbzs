@@ -1,0 +1,124 @@
+import hashlib
+from datetime import timedelta
+
+from sqlalchemy import and_, select, update
+
+from .db import as_utc, iso, new_id
+from .models import VoiceProfile, WorkspaceSettings
+from .narration_models import NarrationScript, NarrationVersion
+from .reply_decisions import is_evidence_current
+from .runtime_models import CommentEvent, PlaybackTask
+
+
+NARRATION_ORIGIN = "internal_narration"
+MAX_NARRATION_MS = 4200
+
+
+def published_script(db, row):
+    return db.execute(select(NarrationVersion, NarrationScript.published_at).join(NarrationScript, and_(
+        NarrationVersion.script_id == NarrationScript.id,
+        NarrationVersion.revision == NarrationScript.published_revision,
+        NarrationVersion.workspace_id == NarrationScript.workspace_id,
+        NarrationVersion.room_id == NarrationScript.room_id,
+    )).where(NarrationScript.workspace_id == row.workspace_id, NarrationScript.room_id == row.room_id,
+             NarrationScript.published_at.is_not(None))).one_or_none()
+
+
+def publication_key(result) -> str | None:
+    if result is None:
+        return None
+    version, publish_time = result
+    return f"{version.id}:{iso(publish_time)}"
+
+
+def enable_narration(db, row) -> bool:
+    key = publication_key(published_script(db, row))
+    if not key:
+        return False
+    if row.narration_publication != key:
+        disable_narration(db, row)
+        row.narration_position = 0
+        row.narration_next_at = None
+        row.narration_publication = key
+    row.narration_enabled = True
+    return True
+
+
+def disable_narration(db, row) -> None:
+    row.narration_enabled = False
+    db.execute(update(PlaybackTask).where(
+        PlaybackTask.session_id == row.id, PlaybackTask.kind == "narration",
+        PlaybackTask.status.in_(("queued", "generating", "ready")),
+    ).values(status="stopped"))
+
+
+def narration_current(db, row) -> bool:
+    return bool(row.narration_publication and publication_key(published_script(db, row)) == row.narration_publication)
+
+
+def current_task_content(db, row, task, now) -> bool:
+    if task.kind == "reply":
+        return is_evidence_current(db, row, task.comment_id, now)
+    if task.kind != "narration":
+        return False
+    origin = db.get(CommentEvent, task.comment_id)
+    return bool(origin and origin.source == NARRATION_ORIGIN and origin.evidence
+                and origin.evidence.get("publication") == row.narration_publication
+                and narration_current(db, row))
+
+
+def prepare_sentence(db, row, now, media, fixture_audio, *, busy):
+    if not row.narration_enabled:
+        return None
+    publication = published_script(db, row)
+    if not publication or publication_key(publication) != row.narration_publication:
+        disable_narration(db, row)
+        return None
+    existing = db.scalar(select(PlaybackTask.id).where(
+        PlaybackTask.session_id == row.id, PlaybackTask.generation == row.generation,
+        PlaybackTask.kind == "narration", PlaybackTask.status.in_(("queued", "generating", "ready")),
+        PlaybackTask.expires_at > now,
+    ).limit(1))
+    if existing:
+        return None
+    version = publication[0]
+    if row.narration_position >= len(version.lines):
+        if busy:
+            return None
+        if row.narration_next_at is None:
+            row.narration_next_at = now + timedelta(seconds=version.interval_seconds)
+        if as_utc(row.narration_next_at) > now:
+            return None
+        row.narration_position = 0
+        row.narration_next_at = None
+
+    settings = db.get(WorkspaceSettings, row.workspace_id)
+    voice = db.get(VoiceProfile, settings.voice_profile_id) if settings and settings.voice_profile_id else None
+    if not voice or not voice.enabled or voice.workspace_id != row.workspace_id:
+        disable_narration(db, row)
+        return None
+    origin = CommentEvent(id=new_id(), session_id=row.id, source=NARRATION_ORIGIN, received_at=now,
+                          text="", decision="internal", evidence={"publication": row.narration_publication,
+                          "position": row.narration_position, "line_count": len(version.lines),
+                          "interval_seconds": version.interval_seconds})
+    task = PlaybackTask(id=new_id(), session_id=row.id, comment_id=origin.id, generation=row.generation,
+                        kind="narration", status="queued", answer=version.lines[row.narration_position],
+                        faq_revision=0, config_revision=settings.revision, voice_profile_id=voice.id,
+                        expires_at=now + timedelta(seconds=20), created_at=now,
+                        audio_sha256="", audio_size=0, duration_ms=0)
+    if row.source == "fixture":
+        wav = fixture_audio()
+        media.mkdir(parents=True, exist_ok=True)
+        (media / f"{task.id}.wav").write_bytes(wav)
+        task.audio_sha256, task.audio_size, task.duration_ms = hashlib.sha256(wav).hexdigest(), len(wav), 350
+        task.status = "ready"
+    db.add_all((origin, task))
+    return task
+
+
+def finish_sentence(db, row, task, now) -> None:
+    if task.kind == "narration":
+        origin = db.get(CommentEvent, task.comment_id)
+        meta = origin.evidence if origin else None
+        if meta and meta["publication"] == row.narration_publication and meta["position"] + 1 == meta["line_count"]:
+            row.narration_next_at = now + timedelta(seconds=meta["interval_seconds"])

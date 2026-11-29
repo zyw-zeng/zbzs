@@ -20,7 +20,8 @@ from sqlalchemy.orm import Session
 from .contracts import ApiError, success
 from .db import get_db
 from .models import Installation, Room, WorkspaceSettings, get_active_room_grant
-from .reply_decisions import ReplyDecision, determine_reply, is_evidence_current
+from .narration_runtime import NARRATION_ORIGIN, current_task_content, disable_narration, enable_narration, narration_current
+from .reply_decisions import ReplyDecision, determine_reply
 from .runtime_contracts import utc
 from .runtime_models import CommentEvent, DeviceSignal, LiveIncident, LiveSession, PlaybackTask, RuntimeRequest
 from .runtime_source_config import SourceConfig
@@ -43,10 +44,11 @@ class SessionStart(BaseModel):
     room_id: str
     device_id: str
     mode: Literal["shadow", "attended"] = "shadow"
+    narration_enabled: bool = False
 
 
 class Control(BaseModel):
-    action: Literal["start", "pause", "resume", "takeover", "stop"]
+    action: Literal["start", "pause", "resume", "takeover", "stop", "narration_on", "narration_off"]
     expected_generation: int = Field(ge=0)
     reason: str | None = Field(default=None, max_length=200)
 
@@ -70,6 +72,7 @@ def session_view(row: LiveSession) -> dict:
         "generation": row.generation, "platform_session_id": row.platform_session_id, "source": row.source,
         "started_at": stamp(row.started_at), "ended_at": stamp(row.ended_at),
         "stop_confirmation": row.stop_confirmation,
+        "narration_enabled": row.narration_enabled, "narration_position": row.narration_position,
     }
 
 
@@ -85,7 +88,8 @@ def room_grant(db: Session, row: LiveSession, now: datetime):
 
 
 def prior_request(db: Session, actor: Principal, operation: str, key: str, payload: BaseModel):
-    digest = hashlib.sha256(payload.model_dump_json().encode()).hexdigest()
+    exclude = {"narration_enabled"} if isinstance(payload, SessionStart) and not payload.narration_enabled else None
+    digest = hashlib.sha256(payload.model_dump_json(exclude=exclude).encode()).hexdigest()
     record = db.scalar(select(RuntimeRequest).where(
         RuntimeRequest.user_id == actor.user_id, RuntimeRequest.operation == operation, RuntimeRequest.key == key,
     ))
@@ -167,6 +171,8 @@ def create_session(payload: SessionStart, request: Request, db: Db, actor: Andro
     )
     if not room_grant(db, row, now):
         raise ApiError(403, "room_authorization_required", "房间授权无效。")
+    if payload.narration_enabled:
+        require_narration(db, row, now)
     db.add(row)
     return success(request, session_view(save_request(db, actor, "create_session", key, digest, row, now)), status=201)
 
@@ -198,13 +204,21 @@ def session_comments(session_id: str, request: Request, db: Db, actor: Android, 
 
 
 def recent_comments(db, session_id, limit):
-    events = db.scalars(select(CommentEvent).where(CommentEvent.session_id == session_id)
+    events = db.scalars(select(CommentEvent).where(CommentEvent.session_id == session_id, CommentEvent.source != NARRATION_ORIGIN)
                         .order_by(CommentEvent.received_at.desc(), CommentEvent.id.desc()).limit(limit))
     return [{
         "id": event.id, "text": event.text, "source_at": stamp(event.source_at),
         "received_at": stamp(event.received_at), "decision": event.decision,
         "action": event.reply_action, "reason_code": event.reason_code, "evidence": event.evidence,
     } for event in events]
+
+
+def require_narration(db, row, now):
+    grant = room_grant(db, row, now)
+    if row.mode != "attended" or not grant or not grant.allow_playback:
+        raise ApiError(403, "narration_forbidden", "连续讲解只在获准送音的场次中启用。")
+    if not enable_narration(db, row):
+        raise ApiError(409, "narration_unavailable", "本房间暂无已发布的话术。")
 
 
 @router.post("/app/sessions/{session_id}/controls")
@@ -245,6 +259,8 @@ def control_session(session_id: str, payload: Control, request: Request, db: Db,
         db.flush()
         row.generation += 1
         row.controller_session_id = actor.session_id
+        if row.narration_enabled and not narration_current(db, row):
+            disable_narration(db, row)
         row.status = "starting"
         if row.source == "fixture":
             row.status = "active"
@@ -255,6 +271,11 @@ def control_session(session_id: str, payload: Control, request: Request, db: Db,
                 row.lease_expires_at = lease_deadline(now, actor.valid_until, grant)
         else:
             row.source_expires_at = now + SOURCE_START_TIMEOUT
+    elif action in {"narration_on", "narration_off"} and row.status == "active" and row.mode == "attended":
+        if action == "narration_on":
+            require_narration(db, row, now)
+        else:
+            disable_narration(db, row)
     elif action in {"pause", "takeover"} and row.status in {"starting", "active"}:
         invalidate(db, row, "paused")
     elif action == "stop" and row.status in {"ready", *OCCUPIED}:
@@ -277,6 +298,7 @@ def lease_deadline(now, valid_until, grant, source_expires_at=None):
 def queue_has_room(db, row, now):
     waiting = db.scalar(select(func.count()).select_from(PlaybackTask).where(
         PlaybackTask.session_id == row.id, PlaybackTask.status.in_(OPEN_TASKS), PlaybackTask.expires_at > now,
+        PlaybackTask.kind == "reply",
     ))
     return waiting < 5
 
@@ -365,7 +387,7 @@ def device_media(media_id: str, task_id: str, request: Request, db: Db, device: 
     row = playback_session(db, task.session_id, device, now) if task else None
     if not task or not row or task.generation != row.generation or task.status not in {"dispatched", "accepted", "playing"} or utc(task.expires_at) <= now:
         raise ApiError(404, "media_not_available", "音频不再可用。")
-    if not is_evidence_current(db, row, task.comment_id, now):
+    if not current_task_content(db, row, task, now):
         raise ApiError(404, "media_not_available", "音频不再可用。")
     path = request.app.state.runtime_media / f"{task.id}.wav"
     if not path.is_file():

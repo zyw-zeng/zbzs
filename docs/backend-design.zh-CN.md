@@ -230,12 +230,18 @@ worker 通过 `FOR UPDATE SKIP LOCKED` 领取到期前的可执行任务，记�
 - 已缓存 FAQ 从入站到开始送音的 P95 目标 ≤3 秒，动态回复目标 ≤6 秒。动态预算按事件校验及排队 0.4 秒、检索改写 1.2 秒、TTS 2.0 秒、下发及设备准备 0.8 秒、句末切入等待 1.6 秒分配。讲解切成可在该预算内让位的句段。
 - 外部请求只在剩余预算足够时发起。超时先用同一版本的有效缓存或已审模板，无法回退则静默并记录原因。按路径记录入站、决策、合成、设备接单、开始送音及独立观众端可听，关注 P50、P95 和过期比例。
 
+每个授权房间可发布一份讲解稿，含 1 至 30 条短句，每句最多 28 字，可设 0 至 3600 秒的轮间等待。Web 和 Android 共用带版本条件的草稿、发布和撤回操作。正在运行的值守场次由 Android 明确开启讲解，并固定本次发布版本。影子场次只处理观察。每轮等待从最后一句收到终态回执开始计时。未收到回执时，等本句任务过期再开始轮间等待。
+
+设备当前只接收一条语音。正在讲解时可以准备下一句。遇到已排队的互动回复，当前句结束后优先处理互动，接着按顺序讲解。Android「关闭空闲讲解」让当前句播完并清除后续讲解，暂停、人工接管和结束会取消当前播放及未派发任务。讲解稿撤回、换版或同版重新发布后，原发布批次的待播内容作废。已派发的话术触发场次暂停和设备取消指令。讲解次数按完成回执单独统计。
+
 ### 7.3 TTS 与媒体
 
 - 准备阶段批量生成开场、讲解和高频 FAQ。缓存键包含工作区、规范化文本散列、知识版本、音色、模型、语速和媒体编码版本。发布变更作用于新任务，已固定设置版本的任务继续受原到期时间约束。
 - 短动态回复用 MiniMax 同步 HTTP 合成。服务端检查业务状态、内容类型和时长，统一交付 WAV 封装的 24 kHz、16 bit PCM、单声道作为首轮基线。每条一至两句，最多 56 个中文字。音频超过 12 秒转短模板或弃用。地区端点和音色由服务端配置，供应商密钥留在服务端。
 - 媒体存为私有文件。任务引用 `media_id`、`sha256`、`content_type`、`size_bytes` 和 `duration_ms`。设备通过鉴权 HTTPS 下载。服务端检查设备、工作区、场次、代次和到期时间。媒体 URL 和令牌不进入业务日志。
 - 云合成失败优先使用有效预生成音频。Android 准备阶段可播放预置测试音。端侧离线 TTS 只对已验证的音色、内容和机型启用，资产由审核发布流程下发。直播时即使本地有可用音频也要满足设备和租约检查。设备断线或租约保护触发时停声并通知现场人员。
+
+当前 worker 分别领取互动与讲解合成任务，避免讲解请求阻塞互动合成。讲解在一个 worker 内按工作区、音色和文本复用短音频，首次命中的内容实时合成，预备下一句时可使用已有缓存。单句实际合成超过 4.2 秒或合成失败时关闭连续讲解并记录异常。每次派发仍须校验当前场次、设备租约和发布版本。
 
 [PostgreSQL 相似度检索](https://www.postgresql.org/docs/current/pgtrgm.html) · [DeepSeek JSON 输出](https://api-docs.deepseek.com/guides/json_mode/) · [扣子工作流 API](https://docs.coze.cn/developer_guides_workflow_run) · [MiniMax 同步语音合成](https://platform.minimax.io/docs/api-reference/speech-t2a-http) · [Android TextToSpeech](https://developer.android.com/reference/android/speech/tts/TextToSpeech)
 
@@ -359,17 +365,18 @@ Android 在确认音轨开始送音时记录 `playing`，按播放位置确认�
 | `GET/POST /rooms` | 查询已获授权房间或添加经核验的房间。提交平台房间标识和授权引用，服务端核验归属及用途。客户端不能提供采集连接地址或上游秘密 |
 | `GET/POST /faq`、`GET/PATCH /faq/{id}`、`POST /faq/{id}/publish` | 两端读取／创建草稿、编辑和发布。详情返回草稿独立 `ETag`，编辑／发布使用该标签提交 `If-Match`。新回复引用当前发布版本 |
 | `GET/POST /knowledge`、`GET/PATCH /knowledge/{id}`、`POST /knowledge/{id}/publish`、`POST /knowledge/{id}/withdraw` | 两端按房间维护商品资料。草稿和生效快照分别返回版本及到期时间。写入以 `If-Match` 防并发覆盖，创建和发布状态操作按幂等键重试 |
+| `GET/POST /narration`、`GET/PATCH /narration/{id}`、`POST /narration/{id}/publish`、`POST /narration/{id}/withdraw` | 两端按房间维护有序讲解稿和轮间等待。草稿写入与发布状态操作使用 `If-Match`，创建与发布状态操作按幂等键重试 |
 | `GET /voice-profiles` | 商户读取工作区可用音色及显示名 |
 | `GET /reports/{summary,trends,sessions,exceptions}`、`GET /reports/sessions/{id}` | 商户查看自身报表。`range_days=7` 或 `30`，支持可选 `room_id`，汇总、趋势和下钻采用同一过滤与口径。单场返回最近 20 条 `comment_decisions` |
 | `POST /app/installations` | Android 登录后按工作区和安装标识幂等登记并获取独立设备身份。登记设备后仍须取得场次短期播放租约 |
 | `POST /app/installations/{id}/token` | Android 用仍有效的商户会话为该安装实例取得或续领设备短期令牌。校验安装归属、状态和凭据版本，响应不可缓存 |
 | `POST /app/sessions`、`GET /app/sessions/{id}` | Android 创建准备中的场次或读取状态。请求指定授权 `room_id`、登记 `device_id` 和允许的 `mode`。读取分别返回会话、平台场次、评论源、USB 及设备租约状态 |
 | `GET /app/sessions/{id}/comments` | Android 查询当前工作区的最近评论。响应包含接收时间、处理状态、`action`、`reason_code` 和 `evidence` |
-| `POST /app/sessions/{id}/controls` | Android 发送 `start`、`pause`、`resume`、`takeover` 或 `stop`，校验状态与 `expected_generation`。`start`、`stop` 异步返回 `202`，响应携带新状态和代次。`stop` 能停止本系统助播，抖音开停播由授权开播端负责 |
+| `POST /app/sessions/{id}/controls` | Android 发送 `start`、`pause`、`resume`、`takeover`、`stop`、`narration_on` 或 `narration_off`，校验状态与 `expected_generation`。仅值守场次可在创建时设置 `narration_enabled`，或在已启动的场次切换讲解。`start`、`stop` 异步返回 `202`。抖音开停播由授权开播端负责 |
 | `WSS /devices/stream` | 完整路径为 `/api/v1/live/devices/stream`。设备令牌建连，传输播放、取消、租约及 ACK。详细消息见第 8 节 |
 | `GET /devices/media/{id}?task_id=…` | 设备凭令牌下载任务对应的私有音频。下载前核对设备、工作区、有效租约、任务代次和期限 |
 
-修改共享设置、编辑或发布 FAQ、编辑或发布／撤回商品资料时，缺少版本条件返回 `428`。过期场次、占用冲突或陈旧代次返回 `409`。参数校验用 `422`，凭据无效用 `401`，限频用 `429`。控制请求超时后带原幂等键重试，再查询最终状态。终态场次只读，重新开场先创建新场次。
+修改共享设置、编辑或发布 FAQ、编辑或发布／撤回商品资料与讲解稿时，缺少版本条件返回 `428`。过期场次、占用冲突或陈旧代次返回 `409`。参数校验用 `422`，凭据无效用 `401`，限频用 `429`。控制请求超时后带原幂等键重试，再查询最终状态。终态场次只读，重新开场先创建新场次。
 
 创建资源返回 `201`，同步成功的其他操作返回 `200`。`202` 响应返回可再次查询的资源 ID。列表上限和各端轮询间隔由部署配置，限频响应携带 `Retry-After`。
 

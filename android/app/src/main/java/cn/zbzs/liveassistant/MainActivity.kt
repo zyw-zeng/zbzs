@@ -17,9 +17,12 @@ import android.text.InputType
 import android.text.TextUtils
 import android.text.TextWatcher
 import android.view.Gravity
+import android.view.View
 import android.view.inputmethod.InputMethodManager
+import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -58,12 +61,15 @@ class MainActivity : Activity() {
     private var session: JSONObject? = null
     private var selectedRoom = ""
     private var selectedMode = "shadow"
+    private var selectedNarration = false
     private var editingFaq = ""
     private var draft: FaqDraft? = null
     private var factRoomId = ""
     private var knowledge: List<JSONObject>? = null
     private var factEditor: FactEditor? = null
     private var factRequestKey: ActionKey? = null
+    private var narrationEditor: NarrationEditor? = null
+    private var narrationRequestKey: ActionKey? = null
     private var serverAddress = ""
     private var usernameValue = ""
     private var passwordValue = ""
@@ -98,7 +104,8 @@ class MainActivity : Activity() {
                         refreshingSession = false
                         if (isDestroyed || busy || session !== available) return@post
                         result.onSuccess { updated ->
-                            val changed = session?.text("status") != updated.text("status")
+                            val changed = available.text("status") != updated.text("status") ||
+                                available.optBoolean("narration_enabled") != updated.optBoolean("narration_enabled")
                             acceptSession(updated)
                             if (changed) render()
                             refreshComments()
@@ -266,6 +273,24 @@ class MainActivity : Activity() {
         } else {
             val roomChoice = card.selector(rooms.map { it.text("label") }, rooms.indexOfFirst { it.text("id") == selectedRoom })
             val modeChoice = card.selector(listOf("影子观察", "值守播报"), if (selectedMode == "attended") 1 else 0)
+            val narrationChoice = CheckBox(this).apply {
+                text = "开启空闲讲解"
+                setTextColor(INK)
+                buttonTintList = ColorStateList.valueOf(ACCENT)
+                isEnabled = !busy && selectedMode == "attended"
+                isChecked = selectedMode == "attended" && selectedNarration
+                setOnCheckedChangeListener { _, checked -> selectedNarration = checked }
+            }
+            card.addView(narrationChoice)
+            modeChoice.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    selectedMode = if (position == 1) "attended" else "shadow"
+                    narrationChoice.isEnabled = !busy && selectedMode == "attended"
+                    if (selectedMode != "attended") narrationChoice.isChecked = false
+                }
+
+                override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+            }
             card.action("准备并启动助播") {
                 val room = rooms.getOrNull(roomChoice.selectedItemPosition) ?: return@action
                 val mode = if (modeChoice.selectedItemPosition == 1) "attended" else "shadow"
@@ -282,7 +307,7 @@ class MainActivity : Activity() {
                     return@action
                 }
                 confirm("确认本场直播", "请确认抖音已在所选房间开播。此操作启动助播。") {
-                    createAndStart(room.text("id"), mode)
+                    createAndStart(room.text("id"), mode, mode == "attended" && narrationChoice.isChecked)
                 }
             }
             card.action("设为下次默认房间", false) {
@@ -298,6 +323,15 @@ class MainActivity : Activity() {
             sessionStatus = description("")
             deviceStatus = description("")
             if (active) {
+                if (live.text("mode") == "attended") {
+                    val narrationEnabled = live.optBoolean("narration_enabled")
+                    description(if (narrationEnabled) "空闲讲解已开启" else "空闲讲解已关闭")
+                    if (live.text("status") == "active") {
+                        action(if (narrationEnabled) "关闭空闲讲解" else "开启空闲讲解", false) {
+                            issue(if (narrationEnabled) "narration_off" else "narration_on")
+                        }
+                    }
+                }
                 when (live.text("status")) {
                     "ready" -> action("启动本场助播") { startOrResume(live, "start") }
                     "paused" -> action("恢复助播") {
@@ -395,6 +429,7 @@ class MainActivity : Activity() {
         }
 
         knowledgeCard(page)
+        narrationCard(page)
         page.card().apply {
             heading("当前音色", 18)
             val selected = config?.data?.text("voice_profile_id")
@@ -455,8 +490,10 @@ class MainActivity : Activity() {
         factEditor?.let { editFact(card, it) }
     }
 
-    private fun preferredFactRoom(): JSONObject? =
-        rooms.firstOrNull { it.text("id") == factRoomId }
+    private fun preferredFactRoom(): JSONObject? = preferredRoom(factRoomId)
+
+    private fun preferredRoom(roomId: String): JSONObject? =
+        rooms.firstOrNull { it.text("id") == roomId }
             ?: session?.takeIf { it.text("status") !in terminalStates }?.let { active ->
                 rooms.firstOrNull { it.text("id") == active.text("room_id") }
             }
@@ -498,12 +535,7 @@ class MainActivity : Activity() {
             product.text.toString().trim(), topic.text.toString().trim(), words.text.toString().trim(),
             answer.text.toString().trim(), expiry.text.toString().trim()
         )).also { factEditor = it }
-        val observeInput = object : TextWatcher {
-            override fun beforeTextChanged(value: CharSequence?, start: Int, count: Int, after: Int) = Unit
-            override fun onTextChanged(value: CharSequence?, start: Int, before: Int, count: Int) = Unit
-            override fun afterTextChanged(value: Editable?) { readForm() }
-        }
-        listOf(product, topic, words, answer, expiry).forEach { it.addTextChangedListener(observeInput) }
+        observeText(product, topic, words, answer, expiry) { readForm() }
 
         if (editor.needsRefresh) {
             card.action("读取最新版本并保留填写", false) {
@@ -620,6 +652,142 @@ class MainActivity : Activity() {
         knowledge = listOf(result.data) + knowledge.orEmpty().filterNot { it.text("id") == id }
         factEditor = FactEditor(retainedForm ?: FactForm.from(result.data), result)
         factRequestKey = null
+    }
+
+    private fun narrationCard(page: LinearLayout) {
+        val card = page.card()
+        card.heading("空闲讲解稿", 18)
+        val room = preferredRoom(narrationEditor?.roomId.orEmpty())
+        if (room == null) {
+            card.description("请先添加获准直播间")
+            return
+        }
+        val roomSelector = card.selector(rooms.map { it.text("label") }, rooms.indexOf(room))
+        card.action("加载或刷新所选房间", false) {
+            val selected = rooms.getOrNull(roomSelector.selectedItemPosition) ?: return@action
+            loadNarration(selected.text("id"))
+        }
+        val editor = narrationEditor
+        if (editor == null || editor.roomId != room.text("id")) {
+            card.description("选择房间后读取讲解稿")
+            return
+        }
+
+        card.description("当前编辑房间  " + room.text("label"))
+        val saved = editor.saved?.data
+        val publishedRevision = saved?.optInt("published_revision") ?: 0
+        if (saved != null) card.description("草稿 v${saved.optInt("draft_revision")}")
+        if (publishedRevision > 0 && saved != null) {
+            card.description("已发布 v$publishedRevision · ${saved.text("published_label")} · " +
+                "${saved.optInt("published_line_count")} 句 · 间隔 ${saved.optInt("published_interval_seconds")} 秒")
+        } else {
+            card.description("当前没有已发布的讲解稿")
+        }
+        val label = card.field("讲解名称", editor.draft.label, "房间讲解的标题")
+        val lines = card.field("讲解顺序", editor.draft.linesText, "每行一句，依次播报", lines = 4)
+        val interval = card.field("每轮间隔（秒）", editor.draft.intervalText, "0 至 3600", InputType.TYPE_CLASS_NUMBER)
+        listOf(label, lines, interval).forEach { it.isEnabled = !busy }
+        fun readDraft(): NarrationEditor = editor.copy(
+            draft = NarrationDraft(label.text.toString(), lines.text.toString(), interval.text.toString())
+        ).also { narrationEditor = it }
+        observeText(label, lines, interval) { readDraft() }
+        if (editor.needsRefresh) {
+            card.action("读取最新版本并保留填写", false) { loadNarration(readDraft().roomId) }
+            return
+        }
+        card.action("保存讲解草稿") { writeNarration(readDraft()) }
+        if (saved != null) {
+            card.action("发布讲解草稿", false) { writeNarration(readDraft(), "publish") }
+            if (publishedRevision > 0) {
+                card.action("撤回讲解稿", false) {
+                    val entered = readDraft()
+                    confirm("撤回讲解稿", "该房间的发布稿将撤回，草稿会保留。") {
+                        writeNarration(entered, "withdraw")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun loadNarration(roomId: String) {
+        val before = narrationEditor?.takeIf { it.roomId == roomId }
+        val savedDraft = before?.saved?.data?.let(NarrationDraft::from) ?: NarrationDraft()
+        val retainEdits = before != null && (before.needsRefresh || before.draft != savedDraft)
+        val encodedRoomId = URLEncoder.encode(roomId, "UTF-8")
+        submit({
+            val id = collection("narration?room_id=$encodedRoomId&limit=1").firstOrNull()?.text("id")
+            id?.takeIf(String::isNotEmpty)?.let { api.call("GET", "narration/$it") }
+        }) { latest ->
+            val entered = if (retainEdits) before.draft else null
+            narrationEditor = NarrationEditor(roomId, entered
+                ?: latest?.data?.let(NarrationDraft::from) ?: NarrationDraft(), latest)
+            narrationRequestKey = null
+            if (before?.needsRefresh == true) notice = "已读取最新版本，保留了当前填写。请核对后再操作。"
+            render()
+        }
+    }
+
+    private fun writeNarration(editor: NarrationEditor, publication: String? = null) {
+        val saved = editor.saved
+        val id = saved?.data?.text("id").orEmpty()
+        if (publication != null && id.isEmpty()) return
+        val draft = if (publication == "withdraw") null else try {
+            editor.draft.payload()
+        } catch (error: IllegalArgumentException) {
+            failure = error.message ?: "请检查讲解稿内容"
+            render()
+            return
+        }
+        if (publication == "publish" && saved != null) {
+            val savedDraft = runCatching { NarrationDraft.from(saved.data).payload() }.getOrNull()
+            if (draft.toString() != savedDraft.toString()) {
+                failure = "请先保存当前填写，再发布讲解。"
+                render()
+                return
+            }
+        }
+        val path = when {
+            id.isEmpty() -> "narration"
+            publication == null -> "narration/$id"
+            else -> "narration/$id/$publication"
+        }
+        val method = if (id.isEmpty() || publication != null) "POST" else "PATCH"
+        val body = if (publication != null) json() else requireNotNull(draft).apply {
+            if (id.isEmpty()) put("room_id", editor.roomId)
+        }
+        val signature = "$path:${saved?.etag}:$body"
+        val key = if (method == "POST") {
+            narrationRequestKey?.takeIf { it.signature == signature }?.value
+                ?: UUID.randomUUID().toString().also { narrationRequestKey = ActionKey(signature, it) }
+        } else null
+        submit({
+            try {
+                val etag = if (id.isEmpty()) null else saved?.etag ?: throw IOException("请先读取讲解稿版本")
+                api.call(method, path, body, etag = etag, idempotencyKey = key)
+            } catch (error: ApiError) {
+                if (error.status == 412 || (id.isEmpty() && error.status == 409)) throw NarrationConflict()
+                throw error
+            }
+        }) { result ->
+            val retained = if (publication == "withdraw") editor.draft else NarrationDraft.from(result.data)
+            narrationEditor = NarrationEditor(editor.roomId, retained, result)
+            narrationRequestKey = null
+            notice = when (publication) {
+                "publish" -> "讲解稿已发布"
+                "withdraw" -> "讲解稿已撤回，草稿已保留"
+                else -> "讲解草稿已保存"
+            }
+            render()
+        }
+    }
+
+    private fun observeText(vararg fields: EditText, changed: () -> Unit) {
+        val observer = object : TextWatcher {
+            override fun beforeTextChanged(value: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(value: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(value: Editable?) { changed() }
+        }
+        fields.forEach { it.addTextChangedListener(observer) }
     }
 
     private fun devicePage(page: LinearLayout) {
@@ -858,20 +1026,21 @@ class MainActivity : Activity() {
         } else issue(action, armAfter = true)
     }
 
-    private fun createAndStart(room: String, mode: String) {
+    private fun createAndStart(room: String, mode: String, narrationEnabled: Boolean) {
         val startedAtEpoch = PlaybackStatus.stopVersion.get()
-        val signature = "$room:$mode"
+        val signature = "$room:$mode:$narrationEnabled"
         val key = createSessionKey?.takeIf { it.signature == signature }?.value
             ?: UUID.randomUUID().toString().also { createSessionKey = ActionKey(signature, it) }
         submit({
             val id = deviceId.ifEmpty(api::registerInstallation)
             val created = api.call("POST", "app/sessions",
-                json("room_id" to room, "mode" to mode, "device_id" to id),
+                json("room_id" to room, "mode" to mode, "device_id" to id, "narration_enabled" to narrationEnabled),
                 idempotencyKey = key).data
             id to created
         }) { (id, created) ->
             deviceId = id
             createSessionKey = null
+            selectedNarration = false
             acceptSession(created)
             if (startedAtEpoch == PlaybackStatus.stopVersion.get()) issue("start", armAfter = mode == "attended")
             else render()
@@ -901,6 +1070,10 @@ class MainActivity : Activity() {
         }) { result ->
             currentActionKey = null
             acceptSession(result)
+            when (action) {
+                "narration_on" -> notice = "已开启空闲讲解"
+                "narration_off" -> notice = "已关闭空闲讲解，正在播的这一句会播完。"
+            }
             if (armAfter && startedAtEpoch == PlaybackStatus.stopVersion.get() && result.text("mode") == "attended" &&
                 result.text("status") in listOf("active", "starting") && verifiedUsb()) {
                 deviceId = result.text("device_id").ifEmpty { deviceId }
@@ -1110,6 +1283,11 @@ class MainActivity : Activity() {
             failure = "商品事实已从其他端更新。请读取最新版本后确认。"
             return
         }
+        if (error is NarrationConflict) {
+            narrationEditor = narrationEditor?.copy(needsRefresh = true)
+            failure = "讲解稿已从其他端更新。读取最新版本后可继续编辑。"
+            return
+        }
         if (error is ApiError && error.status == 412) {
             draft = draft?.copy(needsRefresh = editingFaq.isNotEmpty() && currentPage == "回复")
             failure = "共享内容已从其他端更新。请读取最新版本后确认。"
@@ -1134,11 +1312,14 @@ class MainActivity : Activity() {
         knowledge = null
         factEditor = null
         factRequestKey = null
+        narrationEditor = null
+        narrationRequestKey = null
         currentActionKey = null
         draftKey = null
         createSessionKey = null
         selectedRoom = ""
         selectedMode = "shadow"
+        selectedNarration = false
     }
 
     private fun confirm(title: String, message: String, action: () -> Unit) {
@@ -1261,6 +1442,7 @@ class MainActivity : Activity() {
     private data class ActionKey(val signature: String, val value: String)
     private class SessionConflict(val latest: JSONObject, message: String) : IOException(message)
     private class FactConflict : IOException()
+    private class NarrationConflict : IOException()
 
     companion object {
         private const val NOTIFICATION_PERMISSION = 41

@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+from collections import OrderedDict
 from contextlib import aclosing
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -15,7 +16,8 @@ from .adapters.minimax import MiniMaxTTS, TtsError
 from .config import Settings
 from .db import as_utc, create_engine_for, utc_now
 from .models import AuthSession, Entitlement, Installation, VoiceProfile, WorkspaceSettings
-from .reply_decisions import ReplyDecision, determine_reply, is_evidence_current
+from .narration_runtime import MAX_NARRATION_MS, current_task_content, disable_narration
+from .reply_decisions import ReplyDecision, determine_reply
 from .runtime import SIGNAL_TIMEOUT, expire_active, faq_revision, id_value, incident, invalidate, lease_deadline, media_directory, queue_has_room, reply_deadline, room_grant
 from .runtime_models import CommentEvent, DeviceSignal, LiveSession, PlaybackTask
 from .runtime_source_config import SourceConfig
@@ -219,17 +221,22 @@ class Generation:
     text: str
     provider_voice_id: str
     expires_at: datetime
+    kind: str
+    workspace_id: str
 
 
-def claim_generation(sessions):
+def claim_generation(sessions, kind=None):
     now = utc_now()
     with sessions.begin() as db:
         task_ready = and_(PlaybackTask.expires_at > now, or_(PlaybackTask.status == "queued", and_(
             PlaybackTask.status == "generating", PlaybackTask.generation_expires_at <= now,
         )))
+        if kind is not None:
+            task_ready = and_(task_ready, PlaybackTask.kind == kind)
+        priority = (PlaybackTask.kind != "reply", PlaybackTask.created_at, PlaybackTask.id)
         row = db.scalar(select(LiveSession).join(PlaybackTask, PlaybackTask.session_id == LiveSession.id).where(
             LiveSession.source == "douyinlive", LiveSession.status == "active", task_ready,
-        ).order_by(PlaybackTask.created_at, PlaybackTask.id).limit(1).with_for_update(of=LiveSession, skip_locked=True))
+        ).order_by(*priority).limit(1).with_for_update(of=LiveSession, skip_locked=True))
         if not row:
             return None
         expire_active(db, row, now)
@@ -237,14 +244,16 @@ def claim_generation(sessions):
             return None
         task = db.scalar(select(PlaybackTask).where(
             PlaybackTask.session_id == row.id, PlaybackTask.generation == row.generation, task_ready,
-        ).order_by(PlaybackTask.created_at, PlaybackTask.id).limit(1).with_for_update())
+        ).order_by(*priority).limit(1).with_for_update())
         if not task:
             return None
-        if not is_evidence_current(db, row, task.comment_id, now):
+        if not current_task_content(db, row, task, now):
             task.status = "stopped"
             return None
         voice = db.get(VoiceProfile, task.voice_profile_id) if task.voice_profile_id else None
         if not voice or not voice.enabled or voice.workspace_id != row.workspace_id:
+            if task.kind == "narration":
+                disable_narration(db, row)
             task.status = "failed"
             incident(db, row, "voice_unavailable", now)
             return None
@@ -252,7 +261,7 @@ def claim_generation(sessions):
         task.generation_worker = id_value()
         task.generation_expires_at = min(as_utc(task.expires_at), now + GENERATION_LEASE)
         return Generation(task.id, row.id, task.generation_worker, task.answer, voice.provider_voice_id,
-                          as_utc(task.generation_expires_at))
+                          as_utc(task.generation_expires_at), task.kind, row.workspace_id)
 
 
 def finish_generation(sessions, generation, media, *, audio=None, error=None):
@@ -272,12 +281,14 @@ def finish_generation(sessions, generation, media, *, audio=None, error=None):
         if as_utc(task.expires_at) <= now:
             task.status = "expired"
             return
-        if not is_evidence_current(db, row, task.comment_id, now):
+        if not current_task_content(db, row, task, now):
             task.status = "stopped"
             return
         if generation.expires_at <= now:
             return
-        if audio is not None:
+        if audio is not None and task.kind == "narration" and audio.duration_ms > MAX_NARRATION_MS:
+            error = "narration_audio_too_long"
+        if audio is not None and error is None:
             temporary = media / f"{task.id}.{generation.worker}.tmp"
             try:
                 media.mkdir(parents=True, exist_ok=True)
@@ -288,6 +299,8 @@ def finish_generation(sessions, generation, media, *, audio=None, error=None):
         else:
             error = error or "audio_missing"
         if error:
+            if task.kind == "narration":
+                disable_narration(db, row)
             task.status = "failed"
             incident(db, row, error, now)
             return
@@ -297,16 +310,25 @@ def finish_generation(sessions, generation, media, *, audio=None, error=None):
         task.status = "ready"
 
 
-async def synthesize(sessions, tts, media: Path):
+async def synthesize(sessions, tts, media: Path, kind: str):
+    cache = OrderedDict()
     while True:
-        generation = claim_generation(sessions)
+        generation = claim_generation(sessions, kind)
         if not generation:
             await asyncio.sleep(0.25)
             continue
         remaining = (generation.expires_at - utc_now()).total_seconds()
+        cache_key = (generation.workspace_id, generation.provider_voice_id, generation.text)
         try:
-            async with asyncio.timeout(max(0, remaining)):
-                audio = await tts.synthesize(generation.text, generation.provider_voice_id)
+            audio = cache.get(cache_key)
+            if audio is None:
+                async with asyncio.timeout(max(0, remaining)):
+                    audio = await tts.synthesize(generation.text, generation.provider_voice_id)
+            if kind == "narration" and audio.duration_ms <= MAX_NARRATION_MS:
+                cache[cache_key] = audio
+                cache.move_to_end(cache_key)
+                if len(cache) > 32:
+                    cache.popitem(last=False)
         except (TtsError, TimeoutError) as exc:
             code = exc.code if isinstance(exc, TtsError) else "tts_timeout"
             finish_generation(sessions, generation, media, error=code)
@@ -316,7 +338,8 @@ async def synthesize(sessions, tts, media: Path):
 
 async def run_worker(sessions, adapter, tts, media):
     async with asyncio.TaskGroup() as group:
-        group.create_task(synthesize(sessions, tts, media))
+        group.create_task(synthesize(sessions, tts, media, "reply"))
+        group.create_task(synthesize(sessions, tts, media, "narration"))
         readers = set()
         while True:
             readers = {task for task in readers if not task.done()}

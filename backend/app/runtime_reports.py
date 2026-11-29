@@ -115,7 +115,11 @@ def report_detail(db, session_id, workspace_id):
         raise ApiError(404, "session_not_found", "场次不存在。")
     replies, incidents = report_counts(db, [row.id])
     workspace = db.get(Workspace, row.workspace_id)
+    narration_count = db.scalar(select(func.count()).select_from(PlaybackTask).where(
+        PlaybackTask.session_id == row.id, PlaybackTask.kind == "narration", PlaybackTask.status == "completed",
+    ))
     detail = {**session_view(row), "workspace_name": workspace.name, "reply_count": replies.get(row.id, 0),
+              "narration_count": narration_count,
               "incident_count": len(incidents), "incidents": [{"code": item.code, "occurred_at": stamp(item.occurred_at)} for item in incidents]}
     if workspace_id is not None:
         detail["comment_decisions"] = recent_comments(db, row.id, 20)

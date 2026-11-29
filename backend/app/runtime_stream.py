@@ -8,8 +8,8 @@ from starlette.concurrency import run_in_threadpool
 
 from .contracts import ApiError
 from .models import Installation
-from .reply_decisions import is_evidence_current
-from .runtime import OCCUPIED, SIGNAL_TIMEOUT, expire_active, id_value, incident, invalidate, lease_deadline, room_grant, stamp
+from .narration_runtime import current_task_content, disable_narration, finish_sentence, prepare_sentence
+from .runtime import OCCUPIED, SIGNAL_TIMEOUT, expire_active, fixture_audio, id_value, incident, invalidate, lease_deadline, room_grant, stamp
 from .runtime_contracts import allows_receipt, utc
 from .runtime_models import DeviceSignal, LiveSession, PlaybackReceipt, PlaybackTask
 from .security import authenticate_token
@@ -39,28 +39,43 @@ def acknowledge(db, row, device_id, message, now):
         return
     task.status = status
     db.add(PlaybackReceipt(event_id=event_id, task_id=task.id, device_id=device_id, ack_seq=ack_seq, status=status, received_at=now))
+    if status in {"completed", "expired", "stopped", "failed"}:
+        finish_sentence(db, row, task, now)
     if status == "failed":
         incident(db, row, "device_playback_failed", now)
 
 
-def next_play(db, row, signal, now):
+def next_play(db, row, signal, now, media):
     db.execute(update(PlaybackTask).where(
         PlaybackTask.session_id == row.id,
         PlaybackTask.status.in_(("queued", "generating", "ready", "dispatched", "accepted", "playing")),
         PlaybackTask.expires_at <= now,
-    ).values(status="expired"))
-    busy = db.scalar(select(PlaybackTask.id).where(
+    ).values(status="expired").execution_options(synchronize_session="fetch"))
+    busy_kind = db.scalar(select(PlaybackTask.kind).where(
         PlaybackTask.session_id == row.id, PlaybackTask.status.in_(("dispatched", "accepted", "playing")),
     ).limit(1))
-    if busy:
+    if busy_kind == "reply":
         return None
-    task = db.scalar(select(PlaybackTask).where(
+    candidates = select(PlaybackTask).where(
         PlaybackTask.session_id == row.id, PlaybackTask.generation == row.generation,
-        PlaybackTask.status == "ready", PlaybackTask.expires_at > now,
-    ).order_by(PlaybackTask.created_at, PlaybackTask.id).limit(1).with_for_update(skip_locked=True))
-    if not task:
+        PlaybackTask.expires_at > now,
+    ).order_by(PlaybackTask.created_at, PlaybackTask.id).limit(1).with_for_update(skip_locked=True)
+    reply = db.scalar(candidates.where(PlaybackTask.kind == "reply", PlaybackTask.status.in_(("queued", "generating", "ready"))))
+    if busy_kind:
+        if busy_kind == "narration" and reply is None:
+            prepare_sentence(db, row, now, media, fixture_audio, busy=True)
         return None
-    if not is_evidence_current(db, row, task.comment_id, now):
+    if reply:
+        task = reply
+    elif row.narration_enabled:
+        task = db.scalar(candidates.where(PlaybackTask.kind == "narration", PlaybackTask.status == "ready"))
+        if task is None:
+            task = prepare_sentence(db, row, now, media, fixture_audio, busy=False)
+    else:
+        return None
+    if not task or task.status != "ready":
+        return None
+    if not current_task_content(db, row, task, now) or task.kind == "narration" and not row.narration_enabled:
         task.status = "stopped"
         return None
     if utc(task.expires_at) <= now + timedelta(milliseconds=task.duration_ms + 500):
@@ -68,12 +83,14 @@ def next_play(db, row, signal, now):
         return None
     signal.send_sequence += 1
     task.status = "dispatched"
+    if task.kind == "narration":
+        row.narration_position += 1
     return {
         "v": 1, "type": "play", "event_id": task.id, "seq": signal.send_sequence,
         "session_id": row.id, "task_id": task.id, "generation": row.generation, "lease_id": row.lease_id,
         "config_revision": task.config_revision, "expires_at": stamp(task.expires_at),
         "payload": {"media_id": task.id, "duration_ms": task.duration_ms, "sha256": task.audio_sha256,
-                    "size_bytes": task.audio_size, "content_type": "audio/wav"},
+                    "size_bytes": task.audio_size, "content_type": "audio/wav", "kind": task.kind},
     }
 
 
@@ -126,12 +143,16 @@ def tick(app, token, connection_id, incoming, marker):
             elif utc(signal.seen_at) <= now - SIGNAL_TIMEOUT:
                 reason = "device_heartbeat_timeout"
             else:
-                running_comment = db.scalar(select(PlaybackTask.comment_id).where(
+                running = db.scalar(select(PlaybackTask).where(
                     PlaybackTask.session_id == row.id, PlaybackTask.generation == row.generation,
                     PlaybackTask.status.in_(("dispatched", "accepted", "playing")), PlaybackTask.expires_at > now,
                 ).limit(1))
-                if running_comment and not is_evidence_current(db, row, running_comment, now):
-                    reason = "product_fact_changed"
+                if running and not current_task_content(db, row, running, now):
+                    if running.kind == "narration":
+                        disable_narration(db, row)
+                        reason = "narration_changed"
+                    else:
+                        reason = "product_fact_changed"
             if reason:
                 invalidate(db, row, "paused")
                 incident(db, row, reason, now)
@@ -153,7 +174,7 @@ def tick(app, token, connection_id, incoming, marker):
                              "session_id": current[0], "generation": current[1],
                              "lease_id": current[3], "payload": {"remaining_ms": lease_ms, "server_time": stamp(now)}})
         if lease_ms and row.status == "active":
-            task = next_play(db, row, signal, now)
+            task = next_play(db, row, signal, now, app.state.runtime_media)
             if task:
                 messages.append(task)
         db.commit()

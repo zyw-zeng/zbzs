@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint, text
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint, false, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .db import Base
@@ -29,6 +29,10 @@ class LiveSession(Base):
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     stop_confirmation: Mapped[str | None] = mapped_column(String(32))
+    narration_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    narration_position: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"))
+    narration_publication: Mapped[str | None] = mapped_column(String(120))
+    narration_next_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 occupied = text("status IN ('starting', 'active', 'paused', 'stopping')")
