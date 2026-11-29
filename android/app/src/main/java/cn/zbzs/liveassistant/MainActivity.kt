@@ -102,6 +102,7 @@ class MainActivity : Activity() {
     private var playbackReceipt: TextView? = null
     private var livePlayback: LivePlaybackSnapshot? = null
     private var playbackRequestedAt: Long? = null
+    private var currentSceneStatus = CurrentSceneStatus()
     private var liveViewEpoch = 0
     private var routeStatus: TextView? = null
     private var commentPanel: LinearLayout? = null
@@ -143,9 +144,9 @@ class MainActivity : Activity() {
             val available = session
             val scope = api.loginScope
             val scenePolling = currentPage == "直播" && available != null && available.text("status") !in terminalStates
-            if (loggedIn && !busy && !refreshingSession && scope != null && scenePolling) {
+            if (loggedIn && !busy && !refreshingSession && scope != null && available != null && scenePolling) {
                 refreshingSession = true
-                val requestEpoch = liveViewEpoch
+                val poll = SceneStatusPoll(scope, available, visit, liveViewEpoch)
                 val requestedAt = SystemClock.elapsedRealtime()
                 jobs.execute {
                     val result = if (foregroundAuth.foregroundVisit == visit && api.isCurrent(scope)) runCatching {
@@ -162,19 +163,20 @@ class MainActivity : Activity() {
                         }
                         if (!api.isCurrent(scope)) return@post
                         if (result.isSuccess) foregroundAuth.sceneAuthenticated(scope, visit, SystemClock.elapsedRealtime())
-                        if (busy || session !== available || requestEpoch != liveViewEpoch) return@post
+                        if (busy || !poll.matches(api.loginScope, session, foregroundAuth.foregroundVisit, liveViewEpoch)) return@post
                         result.onSuccess { updated ->
                             val sceneChanged = available.text("status") != updated.text("status") ||
                                 available.optLong("generation") != updated.optLong("generation")
                             val changed = sceneChanged ||
                                 available.optBoolean("narration_enabled") != updated.optBoolean("narration_enabled") ||
                                 awaitingDeviceTransfer(available) != awaitingDeviceTransfer(updated)
-                            val accepted = acceptSession(updated, requestedAt)
+                            val accepted = updated.text("id") == available.text("id") && acceptSession(updated, requestedAt)
+                            if (!accepted && session === available) markSceneReadFailed()
                             if (accepted && sceneChanged && failure == ACTIVATION_OUTCOME_UNKNOWN) failure = ""
                             if (changed || !accepted) render() else updateStatus()
                             refreshComments()
                         }.onFailure { error ->
-                            playbackRequestedAt = null
+                            markSceneReadFailed()
                             updateStatus()
                             if (error is ApiError) {
                                 when (error.status) {
@@ -260,6 +262,7 @@ class MainActivity : Activity() {
         passwordDialog?.dismiss()
         replyPreviewDialog?.dismiss()
         playbackRequestedAt = null
+        currentSceneStatus = currentSceneStatus.awaitingRead()
         cancelVoicePreview("已停止试听。")
         cancelLoopback()
         trialAllowed = false
@@ -346,6 +349,7 @@ class MainActivity : Activity() {
                             roomDialog?.dismiss()
                             replyPreviewDialog?.dismiss()
                             playbackRequestedAt = null
+                            currentSceneStatus = currentSceneStatus.awaitingRead()
                         }
                         currentPage = tab
                         render()
@@ -556,7 +560,7 @@ class MainActivity : Activity() {
                 live?.text("room_label")?.takeIf(String::isNotEmpty)?.let { description(it) }
                 description(if (live?.text("source") == "fixture") "本地联调" else "抖音评论源")
             }
-            sessionStatus = description("")
+            sessionStatus = description("").apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
             sessionRecovery = description("").apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
             if (!history) {
                 deviceStatus = description("")
@@ -2418,6 +2422,9 @@ class MainActivity : Activity() {
             playbackRequestedAt = null
         }
         session = value
+        val liveVisible = currentPage == "直播" && foregroundAuth.foregroundVisit != null
+        currentSceneStatus = CurrentSceneStatus(Instant.now(),
+            if (liveVisible) requestedAt ?: SystemClock.elapsedRealtime() else null)
         if (pendingTransfer?.sceneId == id) pendingTransfer = null
         acceptPlaybackSnapshot(value.optJSONObject("playback"), requestedAt)
         api.lastSessionId = rememberedId
@@ -2436,6 +2443,7 @@ class MainActivity : Activity() {
         api.lastSessionId = ""
         livePlayback = null
         playbackRequestedAt = null
+        currentSceneStatus = CurrentSceneStatus()
         currentActionKey = null
         createSessionKey = null
         diagnosticDialog?.dismiss()
@@ -2443,6 +2451,11 @@ class MainActivity : Activity() {
         startReadinessDialog?.dismiss()
         clearComments()
         notice = message
+    }
+
+    private fun markSceneReadFailed() {
+        currentSceneStatus = currentSceneStatus.failed()
+        playbackRequestedAt = null
     }
 
     private fun acceptPlaybackSnapshot(value: JSONObject?, requestedAt: Long?) {
@@ -3386,11 +3399,15 @@ class MainActivity : Activity() {
             (route.input?.productName?.toString() ?: "未检测到") +
             "\n回送测试  " + if (VerifiedRoute.matches(route)) "已通过" else "待验证"
         val active = session
+        val phase = active?.text("status").orEmpty()
+        val now = SystemClock.elapsedRealtime()
+        val currentScene = active != null && phase !in terminalStates
+        val sceneStatusCurrent = !currentScene || currentSceneStatus.isRecent(now)
         currentPlaybackStatus?.let { status ->
             val snapshot = livePlayback
-            val age = playbackRequestedAt?.let { SystemClock.elapsedRealtime() - it }
-            val presentation = livePlaybackText(snapshot, active?.text("mode").orEmpty(), active?.text("status").orEmpty(),
-                PlaybackStatus.connected, PlaybackStatus.armed, age)
+            val age = playbackRequestedAt?.let { now - it }
+            val presentation = livePlaybackText(snapshot, active?.text("mode").orEmpty(), phase,
+                PlaybackStatus.connected, PlaybackStatus.armed, age, sceneStatusCurrent)
             status.text = presentation.current
             playbackWaiting?.apply {
                 visibility = if (presentation.waiting == null) View.GONE else View.VISIBLE
@@ -3403,15 +3420,15 @@ class MainActivity : Activity() {
             playbackReceipt?.text = if (receipt != null && time != null) "$receiptLabel  $receipt · $time"
                 else "最近设备回执  暂无记录"
         }
-        sessionStatus?.text = when (active?.text("status")) {
+        val phaseLabel = when (phase) {
             "ready" -> "已准备"
             "starting" -> "正在核验开播与设备"
             "active" -> "正在助播"
             "paused" -> {
-                val readyAt = active.text("transfer_ready_at")
+                val readyAt = active?.text("transfer_ready_at").orEmpty()
                 when {
-                    readyAt.isEmpty() -> "已暂停"
-                    awaitingDeviceTransfer(active) -> diagnosticTime(readyAt)?.let { "已接手 · 旧设备停声保护至 $it" }
+                    !sceneStatusCurrent || readyAt.isEmpty() -> "已暂停"
+                    active != null && awaitingDeviceTransfer(active) -> diagnosticTime(readyAt)?.let { "已接手 · 旧设备停声保护至 $it" }
                         ?: "已接手 · 等待旧设备停声保护结束"
                     else -> "已接手 · 等待手动恢复"
                 }
@@ -3420,9 +3437,17 @@ class MainActivity : Activity() {
             "ended" -> "已结束"
             "failed" -> "场次启动失败"
             "interrupted" -> "场次中断"
-            else -> "尚未创建场次"
+            else -> when {
+                needsLocalSceneRestore() && busy -> "正在核对场次状态"
+                needsLocalSceneRestore() -> "场次状态暂无法核对"
+                else -> "尚未创建场次"
+            }
         }
-        val recovery = active?.let {
+        val statusText = if (currentScene) currentSceneStatus.display(phaseLabel, now) {
+            DIAGNOSTIC_TIME.format(it.atZone(ZoneId.systemDefault()))
+        } else phaseLabel
+        sessionStatus?.let { if (it.text != statusText) it.text = statusText }
+        val recovery = active?.takeIf { sceneStatusCurrent }?.let {
             localPlaybackRecovery(it.text("mode"), it.text("status"), PlaybackStatus.armed)
                 ?: sceneRecoveryGuidance(it.text("status"), it.text("status_reason_code"))?.let { guidance ->
                     "原因  ${guidance.reason}\n核对  ${guidance.check}"
@@ -3615,6 +3640,7 @@ class MainActivity : Activity() {
         session = null
         livePlayback = null
         playbackRequestedAt = null
+        currentSceneStatus = CurrentSceneStatus()
         liveViewEpoch++
         clearComments()
         config = null

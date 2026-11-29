@@ -17,6 +17,10 @@ fun main() {
     check(status(phase = "paused") == LivePlaybackText("场次已暂停"))
     check(status(phase = "ended") == LivePlaybackText("场次已结束"))
     check(status(mode = "shadow") == LivePlaybackText("影子观察不送音"))
+    check(livePlaybackText(playing, "attended", "paused", true, true, 0L, sceneStatusCurrent = false) ==
+        LivePlaybackText("播报状态暂不可确认"))
+    check(livePlaybackText(playing, "shadow", "active", true, true, 0L, sceneStatusCurrent = false) ==
+        LivePlaybackText("影子观察不送音"))
     check(status(online = false) == LivePlaybackText("设备通道未连接"))
     check(status(armed = false) == LivePlaybackText("本机未启用送音"))
     check(status(phase = "starting", armed = false).current == "开场确认中 · 本机未启用送音")

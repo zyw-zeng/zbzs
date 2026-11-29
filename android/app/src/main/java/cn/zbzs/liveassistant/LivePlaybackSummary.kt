@@ -14,12 +14,14 @@ internal data class LivePlaybackSnapshot(
 
 internal data class LivePlaybackText(val current: String, val waiting: String? = null, val asOf: Instant? = null)
 
-private const val SNAPSHOT_MAX_AGE_MS = 5_000L
+internal const val SCENE_SNAPSHOT_MAX_AGE_MS = 5_000L
 
 internal fun livePlaybackText(
     snapshot: LivePlaybackSnapshot?, mode: String, phase: String, online: Boolean, armed: Boolean,
-    requestAgeMs: Long?
+    requestAgeMs: Long?, sceneStatusCurrent: Boolean = true,
 ): LivePlaybackText {
+    if (!sceneStatusCurrent) return LivePlaybackText(
+        if (mode == "shadow") "影子观察不送音" else "播报状态暂不可确认")
     val inactive = when (phase) {
         "active" -> null
         "ready" -> "等待开场"
@@ -36,7 +38,7 @@ internal fun livePlaybackText(
     if (mode != "attended") return LivePlaybackText("场次播报模式未确认")
     if (!online) return LivePlaybackText("设备通道未连接")
     if (!armed) return LivePlaybackText("本机未启用送音")
-    if (snapshot == null || !snapshot.available || requestAgeMs == null || requestAgeMs !in 0L..SNAPSHOT_MAX_AGE_MS) {
+    if (snapshot == null || !snapshot.available || requestAgeMs == null || requestAgeMs !in 0L..SCENE_SNAPSHOT_MAX_AGE_MS) {
         return LivePlaybackText("播报状态暂不可确认")
     }
 
