@@ -74,7 +74,8 @@ class MainActivity : Activity() {
     private var pendingModelMode: String? = null
     private var rooms = listOf<JSONObject>()
     private var firstRoomAvailable: Boolean? = null
-    private var roomConfigurationFailed = false
+    private var roomsReadFailed = false
+    private var settingsReadFailed = false
     private var reloadOnForeground = false
     private var restoreOnForeground = false
     private var reloadSharedContentOnForeground = false
@@ -472,7 +473,7 @@ class MainActivity : Activity() {
         page.description(api.user?.text("workspace_name").orEmpty().ifEmpty { "直播工作区" })
         page.heading("直播")
         status(page)
-        if (roomConfigurationFailed) page.description("直播间和默认设置暂未更新，请刷新共享配置。")
+        page.showRoomConfigurationStatus()
 
         val live = session
         val history = live?.text("status") in terminalStates
@@ -660,7 +661,7 @@ class MainActivity : Activity() {
         page.description("话术与声音")
         page.heading("常用回复")
         status(page)
-        if (roomConfigurationFailed) page.description("直播间和默认设置暂未更新，请刷新共享配置。")
+        page.showRoomConfigurationStatus()
         faqRoomCard(page)
 
         knowledgeCard(page)
@@ -1700,7 +1701,7 @@ class MainActivity : Activity() {
             updateQualificationStatus()
             description("服务地址  ${api.origin}")
             description("共享配置版本  ${config?.data?.text("revision").orEmpty().ifEmpty { "待同步" }}")
-            if (roomConfigurationFailed) description("直播间和默认设置暂未更新，请重试同步。")
+            showRoomConfigurationStatus()
             if (listOf(voiceRead.state, faqRead.state).any {
                     it == SharedContentReadState.STALE || it == SharedContentReadState.UNAVAILABLE
                 }) description("部分回复资料暂未更新，可在「回复」单独重试。")
@@ -1984,20 +1985,34 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun readRoomConfiguration(scope: LoginScope, canSend: (() -> Boolean)? = null): RoomConfiguration =
-        RoomConfiguration(api.call("GET", "settings", expectedScope = scope, canSend = canSend),
-            collection("rooms", scope, canSend).filter { it.optBoolean("authorized") })
+    private fun readRoomConfiguration(scope: LoginScope, canSend: (() -> Boolean)? = null): RoomConfigurationRead<ApiReply, JSONObject> =
+        readRoomConfigurationParts(
+            readSettings = { api.call("GET", "settings", expectedScope = scope, canSend = canSend) },
+            readRooms = { collection("rooms", scope, canSend).filter { it.optBoolean("authorized") } },
+            abort = { it is ApiError && (it.status == 401 || it.status == 403 && !api.hasCredentials) },
+        )
 
-    private fun applyRoomConfiguration(snapshot: RoomConfiguration, hasUnboundRoom: Boolean?) {
-        roomConfigurationFailed = false
-        config = snapshot.settings
-        rooms = snapshot.rooms
-        api.loginScope?.takeIf(foregroundAuth::ownsLogin)?.let { scope ->
-            narrationRooms.forEach(scope) { editor ->
-                if (rooms.any { it.text("id") == editor.roomId }) editor.writeDenied = false
+    private fun LinearLayout.showRoomConfigurationStatus() {
+        if (roomsReadFailed) description("直播间授权暂未更新，请同步共享配置。")
+        if (settingsReadFailed) description("默认设置暂未更新，请同步共享配置。")
+    }
+
+    private fun applyRoomConfiguration(snapshot: RoomConfigurationRead<ApiReply, JSONObject>, hasUnboundRoom: Boolean?) {
+        settingsReadFailed = snapshot.settings == null
+        snapshot.settings?.let { config = it }
+        roomsReadFailed = snapshot.rooms == null
+        snapshot.rooms?.let { authorized ->
+            rooms = authorized
+            api.loginScope?.takeIf(foregroundAuth::ownsLogin)?.let { scope ->
+                val authorizedIds = authorized.map { it.text("id") }.toSet()
+                if (faqScope === scope) faqEditors.forEach { (id, editor) ->
+                    if (id in authorizedIds) editor.publishDenied = false
+                }
+                factRooms.forEach(scope) { if (it.roomId in authorizedIds) it.writeDenied = false }
+                narrationRooms.forEach(scope) { if (it.roomId in authorizedIds) it.writeDenied = false }
             }
         }
-        firstRoomAvailable = hasUnboundRoom.takeIf { rooms.isEmpty() }
+        if (snapshot.rooms != null || hasUnboundRoom != null) firstRoomAvailable = hasUnboundRoom.takeIf { rooms.isEmpty() }
         if (selectedRoom.isEmpty() || rooms.none { it.text("id") == selectedRoom }) {
             selectedRoom = config?.data?.text("default_room_id").orEmpty().ifEmpty { rooms.firstOrNull()?.text("id").orEmpty() }
         }
@@ -2033,7 +2048,7 @@ class MainActivity : Activity() {
         reloadFaqList()
         submit({ runCatching {
             val roomSetup = readRoomConfiguration(scope, ::canSend)
-            roomSetup to if (roomSetup.rooms.isEmpty()) readFirstRoomAvailability(scope, ::canSend) else null
+            roomSetup to if (roomSetup.rooms?.isEmpty() == true) readFirstRoomAvailability(scope, ::canSend) else null
         } }) { shared ->
             if (handleSharedReadRevocation(scope, shared.exceptionOrNull()) || applyForegroundRevocation()) return@submit
             if (!api.isCurrent(scope) || !foregroundAuth.ownsLogin(scope)) {
@@ -2046,9 +2061,10 @@ class MainActivity : Activity() {
             }
             shared.onSuccess { (roomSetup, hasUnbound) ->
                 applyRoomConfiguration(roomSetup, hasUnbound)
-                if (faqScope === scope) faqEditors.values.forEach { it.publishDenied = false }
-                factRooms.forEach(scope) { it.writeDenied = false }
-            }.onFailure { roomConfigurationFailed = true }
+            }.onFailure {
+                roomsReadFailed = true
+                settingsReadFailed = true
+            }
             if (needsLocalSceneRestore()) restoreLocalScene()
             else render()
         }
@@ -2150,6 +2166,7 @@ class MainActivity : Activity() {
                 return@submit
             }
             config = it
+            settingsReadFailed = false
             if (key == "reply_model_mode") pendingModelMode = null
             notice = "共享配置已保存"
             render()
@@ -2379,7 +2396,7 @@ class MainActivity : Activity() {
             showSelection()
             jobs.execute {
                 val shared = runCatching { readRoomConfiguration(scope) }
-                val result = runCatching { collection("rooms/eligible", scope).filter { it.text("room_key").isNotEmpty() } }
+                val result = shared.mapCatching { collection("rooms/eligible", scope).filter { it.text("room_key").isNotEmpty() } }
                 main.post {
                     if (!showingCurrentDialog()) return@post
                     val error = shared.exceptionOrNull() ?: result.exceptionOrNull()
@@ -4149,7 +4166,10 @@ class MainActivity : Activity() {
         }
         if (error is VoiceSettingsConflict) {
             if (!api.isCurrent(error.scope) || !foregroundAuth.ownsLogin(error.scope)) return
-            error.settings?.let { config = it }
+            error.settings?.let {
+                config = it
+                settingsReadFailed = false
+            }
             voiceRead.markStale()
             error.rejectedVoiceId?.let { id ->
                 voices = voices.filterNot { it.text("id") == id }
@@ -4228,7 +4248,8 @@ class MainActivity : Activity() {
         pendingModelMode = null
         rooms = emptyList()
         firstRoomAvailable = null
-        roomConfigurationFailed = false
+        roomsReadFailed = false
+        settingsReadFailed = false
         reloadOnForeground = false
         restoreOnForeground = false
         reloadSharedContentOnForeground = false
@@ -4354,7 +4375,6 @@ class MainActivity : Activity() {
         setOnClickListener { invoke() }
     }
 
-    private data class RoomConfiguration(val settings: ApiReply, val rooms: List<JSONObject>)
     private class FaqEditor(var publishDenied: Boolean = false) {
         var id = ""
         var draft = FaqDraft()
