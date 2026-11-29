@@ -22,13 +22,17 @@ internal fun <Scope : Any> consumeLiveRoomChoice(current: Pair<Scope, String>?, 
                                                scope: Scope, acceptedRoomId: String?): Pair<Scope, String>? =
     current?.takeUnless { it === prepared && it.first === scope && it.second == acceptedRoomId }
 
-internal data class LiveStartTarget(val roomId: String, val mode: String, val narrationEnabled: Boolean) {
+internal data class LiveStartTarget(val roomId: String, val mode: String, val narrationEnabled: Boolean,
+                                    val sessionId: String? = null) {
     val attended: Boolean get() = mode == "attended"
 
     fun path(deviceId: String, plannedMinutes: Int? = null): String = buildString {
         append("app/rooms/${URLEncoder.encode(roomId, "UTF-8")}/start-readiness")
         append("?mode=$mode&narration_enabled=$narrationEnabled")
-        if (deviceId.isNotEmpty()) append("&device_id=${URLEncoder.encode(deviceId, "UTF-8")}")
+        if (deviceId.isNotEmpty()) {
+            append("&device_id=${URLEncoder.encode(deviceId, "UTF-8")}")
+            if (sessionId != null) append("&session_id=${URLEncoder.encode(sessionId, "UTF-8")}")
+        }
         if (plannedMinutes != null) append("&planned_minutes=$plannedMinutes")
     }
 }
@@ -104,6 +108,13 @@ internal fun liveStartAuthorizationProblem(status: String?, attended: Boolean, r
     else -> "该房间目前只获准影子观察。请取消后改选影子观察，或等待授权更新后刷新开播检查。"
 }
 
+internal fun liveStartOccupancyProblem(status: String?, previousProblem: String? = null): String? = when (status) {
+    "available" -> null
+    "room_busy" -> "该房间仍有助播场次占用。请在原场控设备结束旧场，或请管理员核对。若正在等候停声，请等旧场结束后刷新。"
+    "device_busy" -> "这台设备仍有助播场次占用。请返回直播页结束旧场。若正在等候停声，请等旧场结束后刷新。"
+    else -> previousProblem
+}
+
 private val startChecks = mapOf(
     "room_authorization" to mapOf(
         "valid" to "房间授权 · 有效",
@@ -151,10 +162,20 @@ private val startChecks = mapOf(
 )
 
 internal fun liveStartReadinessLines(status: (String) -> String?, authorizationProblem: String? = null): List<String>? =
-    startChecks.map { (key, values) ->
-        val line = values[status(key)] ?: return null
-        if (key == "room_authorization" && authorizationProblem != null) "房间授权 · $authorizationProblem" else line
-    }.filter(String::isNotEmpty)
+    buildList {
+        for ((key, values) in startChecks) {
+            val line = values[status(key)] ?: return null
+            if (key == "room_authorization" && authorizationProblem != null) add("房间授权 · $authorizationProblem")
+            else if (line.isNotEmpty()) add(line)
+        }
+        val occupancy = status("occupancy")
+        val occupancyLine = when (occupancy) {
+            "available" -> "暂无冲突"
+            "not_checked" -> "服务端未核对，请检查房间授权与设备状态。"
+            else -> liveStartOccupancyProblem(occupancy)
+        }
+        if (occupancyLine != null) add("场次占用 · $occupancyLine")
+    }
 
 internal fun liveStartDeviceProblem(attended: Boolean, connected: Boolean, usbVerified: Boolean): String? = when {
     !attended -> null

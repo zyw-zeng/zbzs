@@ -11,6 +11,9 @@ fun main() {
         "app/rooms/room%2Fone/start-readiness?mode=shadow&narration_enabled=false")
     check(target.path("id/device", plannedMinutes = 60) ==
         "app/rooms/room%2Fone/start-readiness?mode=attended&narration_enabled=true&device_id=id%2Fdevice&planned_minutes=60")
+    check(target.copy(sessionId = "session/ready").path("id/device", plannedMinutes = 60) ==
+        "app/rooms/room%2Fone/start-readiness?mode=attended&narration_enabled=true&device_id=id%2Fdevice&session_id=session%2Fready&planned_minutes=60")
+    check(target.copy(sessionId = "session/paused").path("") == target.path(""))
     check(liveStartPlannedMinutes(" 60 ") == 60)
     check(target.path("", liveStartPlannedMinutes(" 0060 ")).endsWith("&planned_minutes=60"))
     check(liveStartPlannedMinutes("2147483647") == Int.MAX_VALUE)
@@ -129,5 +132,21 @@ fun main() {
     check(liveStartAuthorizationProblem("playback_forbidden", false) == null)
     check(liveStartAuthorizationProblem(null, true) == null)
     check(liveStartAuthorizationProblem("valid", true) == null)
+
+    check(liveStartOccupancyProblem(null) == null)
+    check(liveStartOccupancyProblem("not_checked") == null)
+    val roomBusy = checkNotNull(liveStartOccupancyProblem("room_busy"))
+    val deviceBusy = checkNotNull(liveStartOccupancyProblem("device_busy"))
+    check("原场控设备" in roomBusy && "等候停声" in roomBusy && "刷新" in roomBusy)
+    check("这台设备" in deviceBusy && "结束" in deviceBusy && "刷新" in deviceBusy)
+    check(liveStartOccupancyProblem(null, roomBusy) == roomBusy) // Transport failure and older servers do not clear a known conflict.
+    check(liveStartOccupancyProblem("not_checked", roomBusy) == roomBusy)
+    check(liveStartOccupancyProblem("unrecognized", roomBusy) == roomBusy)
+    check(liveStartOccupancyProblem("device_busy", roomBusy) == deviceBusy)
+    check(liveStartOccupancyProblem("available", deviceBusy) == null)
+    check(liveStartReadinessLines((checks + ("occupancy" to "room_busy"))::get)?.contains("场次占用 · $roomBusy") == true)
+    check(liveStartReadinessLines((checks + ("occupancy" to "available"))::get)?.any { "暂无冲突" in it } == true)
+    check(liveStartReadinessLines((checks + ("occupancy" to "not_checked"))::get)?.any { "未核对" in it } == true)
+    check(liveStartReadinessLines((checks + ("occupancy" to "unrecognized"))::get) == lines)
     println("Live start readiness checks passed.")
 }

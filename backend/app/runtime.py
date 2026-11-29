@@ -212,10 +212,14 @@ def complete_lease_stop(row: LiveSession, now: datetime) -> None:
     row.stop_confirmation = "lease_expired"
 
 
-def finish_stop(row: LiveSession, now: datetime) -> bool:
-    if row.status == "stopping" and not transfer_protection_active(row, now) and (
+def stop_can_expire(row: LiveSession, now: datetime) -> bool:
+    return row.status == "stopping" and not transfer_protection_active(row, now) and (
         not row.lease_expires_at or utc(row.lease_expires_at) <= now
-    ):
+    )
+
+
+def finish_stop(row: LiveSession, now: datetime) -> bool:
+    if stop_can_expire(row, now):
         complete_lease_stop(row, now)
         return True
     return False

@@ -2878,7 +2878,7 @@ class MainActivity : Activity() {
 
     private fun checkSceneStart(live: JSONObject, control: SceneCheckControl? = null) {
         fun targetFor(value: JSONObject) = LiveStartTarget(value.text("room_id"), value.text("mode"),
-            value.text("mode") == "attended" && value.optBoolean("narration_enabled"))
+            value.text("mode") == "attended" && value.optBoolean("narration_enabled"), value.text("id"))
         val target = targetFor(live)
         val id = live.text("id")
         val phase = live.text("status")
@@ -3009,6 +3009,7 @@ class MainActivity : Activity() {
             val resuming = confirmation == SceneCheckControl.RESUME
             var lastAcceptedTime: Instant? = null
             var roomAuthorizationProblem: String? = null
+            var occupancyProblem: String? = null
             fun load(plannedMinutes: Int? = null) {
                 if (!isCurrent()) {
                     dialog.dismiss()
@@ -3067,8 +3068,11 @@ class MainActivity : Activity() {
                         val authorization = checks?.text("room_authorization")
                         val authorizationProblem = liveStartAuthorizationProblem(authorization, target.attended, readyDraft, resuming)
                         val lines = checks?.let { liveStartReadinessLines(it::text, authorizationProblem.takeIf { onConfirm == null }) }
-                        if (plannedMinutes != null && lines == null && authorizationProblem == null) return@post
+                        val occupancy = checks?.text("occupancy")
+                        val currentOccupancyProblem = liveStartOccupancyProblem(occupancy)
+                        if (plannedMinutes != null && lines == null && authorizationProblem == null && currentOccupancyProblem == null) return@post
                         roomAuthorizationProblem = authorizationProblem
+                        occupancyProblem = liveStartOccupancyProblem(occupancy, occupancyProblem)
                         paintLocal()
                         feedback.visibility = View.GONE
                         remote.removeAllViews()
@@ -3082,6 +3086,10 @@ class MainActivity : Activity() {
                             remote.description(roomAuthorizationProblem
                                 ?: "暂时无法读取开播检查。旧版服务可能不提供该接口，可刷新后重试。")
                                 .setTextColor(ERROR)
+                        }
+                        occupancyProblem?.takeIf { lines == null || currentOccupancyProblem == null }?.let { problem ->
+                            val label = if (currentOccupancyProblem == null) "上次检查的场次占用" else "场次占用"
+                            remote.description("$label · $problem").setTextColor(ERROR)
                         }
                         if (asOf != null && authorization == "valid") {
                             snapshot?.optJSONObject("authorization_window")?.let { window ->
@@ -3111,7 +3119,7 @@ class MainActivity : Activity() {
                     pendingTransfer != null -> "请先核对上次换机结果。"
                     api.installationRevoked -> INSTALLATION_REVOKED_MESSAGE
                     resuming && transferWaiting() -> TRANSFER_WAIT_MESSAGE
-                    else -> roomAuthorizationProblem ?: startDeviceProblem(target.attended)
+                    else -> roomAuthorizationProblem ?: occupancyProblem ?: startDeviceProblem(target.attended)
                 }
                 if (problem != null) {
                     paintLocal()

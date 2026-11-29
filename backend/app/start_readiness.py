@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
-from sqlalchemy import and_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from .authorization_window import MAX_PLANNED_MINUTES, AuthorizationWindow, authorization_plan, authorization_window
@@ -13,9 +13,9 @@ from .contracts import ApiError, success
 from .db import get_read_snapshot, utc_now
 from .models import Installation, Room, get_active_room_grant
 from .narration_runtime import default_voice_is_enabled, published_script
-from .runtime import stamp
+from .runtime import stamp, stop_can_expire
 from .runtime_contracts import SIGNAL_TIMEOUT
-from .runtime_models import DeviceSignal
+from .runtime_models import DeviceSignal, LiveSession, occupied
 from .security import Principal, get_principal, require_android, require_merchant
 from .worker_health import fresh_worker_capabilities
 
@@ -83,14 +83,46 @@ def device_check(db: Session, actor: Principal, mode: StartMode, device_id: str 
     return "usb_ready" if usb_ready else "usb_unready"
 
 
+def check_scene_scope(db: Session, actor: Principal, room: Room, mode: StartMode,
+                      device_id: str | None, session_id: str) -> None:
+    scene_id = None if device_id is None or "\0" in session_id else db.scalar(select(LiveSession.id).where(
+        LiveSession.id == session_id, LiveSession.workspace_id == actor.workspace_id,
+        LiveSession.user_id == actor.user_id, LiveSession.room_id == room.id,
+        LiveSession.device_id == device_id, LiveSession.mode == mode,
+        LiveSession.status.in_(("ready", "paused")),
+    ))
+    if scene_id is None:
+        raise ApiError(404, "session_not_found", "场次不存在。")
+
+
+def occupancy_check(db: Session, room_key: str, device_id: str | None,
+                    session_id: str | None, now: datetime) -> str:
+    slots = select(LiveSession).where(occupied, or_(
+        LiveSession.platform_room_key == room_key, LiveSession.device_id == device_id,
+    ))
+    if session_id is not None:
+        slots = slots.where(LiveSession.id != session_id)
+    result = "available"
+    for blocker in db.scalars(slots):
+        if stop_can_expire(blocker, now):
+            continue
+        if blocker.platform_room_key == room_key:
+            return "room_busy"
+        result = "device_busy"
+    return result
+
+
 @start_readiness_router.get("/app/rooms/{room_id}/start-readiness")
 def room_start_readiness(room_id: str, mode: StartMode, request: Request, db: ReadDb,
                          device_id: str | None = None, narration_enabled: bool = False,
-                         planned_minutes: int | None = Query(None, ge=1, le=MAX_PLANNED_MINUTES)):
+                         planned_minutes: int | None = Query(None, ge=1, le=MAX_PLANNED_MINUTES),
+                         session_id: str | None = Query(None, min_length=1, max_length=36)):
     actor = require_android(require_merchant(get_principal(request, db)))
     now = utc_now()
     room = scoped_room(db, actor, room_id)
     device = device_check(db, actor, mode, device_id, now)
+    if session_id is not None:
+        check_scene_scope(db, actor, room, mode, device_id, session_id)
     attended = mode == "attended"
     authorization, window = room_access(db, room, actor, mode, now)
 
@@ -101,8 +133,10 @@ def room_start_readiness(room_id: str, mode: StartMode, request: Request, db: Re
         "room_authorization": authorization,
         "source": "fixture" if fixture else "configured" if source is not None else "missing",
         "timestamp": "not_required", "worker": "not_required", "tts": "not_required", "voice": "not_required",
-        "device": device, "narration": "not_requested",
+        "device": device, "narration": "not_requested", "occupancy": "not_checked",
     }
+    if authorization == "valid" and device != "revoked":
+        checks["occupancy"] = occupancy_check(db, room.room_key, device_id, session_id, now)
     if not fixture:
         worker_online, tts_configured = fresh_worker_capabilities(db, now)
         checks["worker"] = "online" if worker_online else "offline"

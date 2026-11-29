@@ -3,7 +3,7 @@ from uuid import uuid4
 
 from sqlalchemy import event, select
 
-from app import start_readiness
+from app import start_readiness, worker
 from app.adapters.douyinlive import DouyinLiveAdapter
 from app.authorization_window import authorization_window
 from app.db import iso, utc_now
@@ -12,7 +12,7 @@ from app.runtime_models import DeviceSignal, LiveSession, RuntimeWorker
 from test_audio_readiness import open_room
 from test_operations import admin_token
 from test_runtime import data, send
-from test_worker import ROOM_KEY, real_source_client
+from test_worker import PLATFORM_SESSION_ID, ROOM_KEY, real_source_client
 
 
 def register_device(client, android):
@@ -60,6 +60,7 @@ def test_start_readiness_is_read_only_and_scoped_to_android_room_and_installatio
         assert snapshot["checks"] == {
             "room_authorization": "valid", "source": "configured", "timestamp": "configured", "worker": "offline",
             "tts": "not_configured", "voice": "ready", "device": "offline", "narration": "missing",
+            "occupancy": "available",
         }
         cutoff = datetime.fromisoformat(owner["valid_until"]).isoformat()
         assert snapshot["authorization_window"] == {
@@ -76,6 +77,77 @@ def test_start_readiness_is_read_only_and_scoped_to_android_room_and_installatio
         assert data(send(client, "GET", path + "?mode=attended", android))["checks"]["device"] == "unregistered"
     finally:
         event.remove(engine, "before_cursor_execute", reject_database_writes)
+
+
+def test_start_readiness_reports_live_slots_without_leaking_another_scene(real_source_client, monkeypatch):
+    client = real_source_client
+    admin = admin_token(client)
+    owner, _, android, room = open_room(client, admin, "slot-owner")
+    _, _, other, same_platform_room = open_room(client, admin, "slot-other")
+    second_key = str(int(ROOM_KEY) + 1)
+    data(send(client, "POST", f"/admin/users/{owner['id']}/room-grants", admin, {
+        "room_key": second_key, "authorization_ref": "isolated-approval", "valid_until": "2099-12-31",
+    }), 201)
+    different_room = data(send(client, "POST", "/rooms", android, {
+        "room_key": second_key, "label": "另一间获准直播间",
+    }), 201)["id"]
+    original, spare = (register_device(client, android) for _ in range(2))
+    outsider_device = register_device(client, other)
+    sessions = client.app.state.session_factory
+
+    def create(token, room_id, device_id):
+        return data(send(client, "POST", "/app/sessions", token, {
+            "room_id": room_id, "device_id": device_id, "mode": "shadow",
+        }), 201)["id"]
+
+    def check(token, room_id, device_id, saved_id=None):
+        query = f"?mode=shadow&device_id={device_id}"
+        if saved_id is not None:
+            query += f"&session_id={saved_id}"
+        return send(client, "GET", f"/app/rooms/{room_id}/start-readiness{query}", token)
+
+    def start(token, scene_id):
+        return send(client, "POST", f"/app/sessions/{scene_id}/controls", token, {
+            "action": "start", "expected_generation": 0,
+        })
+
+    scene = create(android, room, original)
+    draft = create(other, same_platform_room, outsider_device)
+    assert data(start(android, scene), 202)["status"] == "starting"
+    subscription = worker.claim_source(sessions)
+    assert worker.maintain_source(sessions, subscription, PLATFORM_SESSION_ID)
+    before = check(other, same_platform_room, outsider_device, draft)
+    snapshot = data(before)
+    assert snapshot["checks"]["room_authorization"] == "valid"
+    rejected = start(other, draft)
+    assert (rejected.status_code, rejected.json()["error"]["code"]) == (409, "live_conflict")
+    assert snapshot["checks"].get("occupancy") == "room_busy"
+    assert all(protected not in before.text for protected in (scene, owner["id"], owner["workspace_id"], original))
+    assert data(check(android, room, spare))["checks"]["occupancy"] == "room_busy"
+    assert data(check(android, different_room, original))["checks"]["occupancy"] == "device_busy"
+    assert data(check(android, different_room, spare))["checks"]["occupancy"] == "available"
+    assert check(other, same_platform_room, outsider_device, scene).status_code == 404
+    assert check(android, room, spare, scene).status_code == 404
+
+    paused = data(send(client, "POST", f"/app/sessions/{scene}/controls", android, {
+        "action": "pause", "expected_generation": subscription.generation,
+    }))
+    assert paused["status"] == "paused"
+    assert data(check(android, room, original, scene))["checks"]["occupancy"] == "available"
+    assert data(check(android, room, original))["checks"]["occupancy"] == "room_busy"
+
+    snapshot_time = utc_now()
+    monkeypatch.setattr(start_readiness, "utc_now", lambda: snapshot_time)
+    with sessions.begin() as db:
+        old = db.get(LiveSession, scene)
+        old.status = "stopping"
+        old.lease_expires_at = snapshot_time + timedelta(seconds=1)
+        old.transfer_ready_at = snapshot_time + timedelta(seconds=2)
+    for seconds, expected in ((0, "room_busy"), (1, "room_busy"), (2, "available")):
+        monkeypatch.setattr(start_readiness, "utc_now", lambda: snapshot_time + timedelta(seconds=seconds))
+        assert data(check(other, same_platform_room, outsider_device))["checks"]["occupancy"] == expected
+    with sessions() as db:
+        assert db.get(LiveSession, scene).status == "stopping"
 
 
 def test_authorization_plan_matches_web_and_android_boundaries(real_source_client, monkeypatch):
@@ -241,6 +313,7 @@ def test_start_readiness_distinguishes_current_checks_and_shadow_from_attended(r
     assert shadow_checks == {
         "room_authorization": "valid", "source": "configured", "timestamp": "not_required", "worker": "online",
         "tts": "not_required", "voice": "not_required", "device": "not_required", "narration": "not_requested",
+        "occupancy": "available",
     }
     assert data(send(client, "GET", shadow, android))["authorization_window"] == {
         "account_valid_until": datetime.fromisoformat(owner["valid_until"]).isoformat(),
@@ -252,7 +325,7 @@ def test_start_readiness_distinguishes_current_checks_and_shadow_from_attended(r
         grant.revoked_at = utc_now()
         db.get(Installation, device).revoked_at = utc_now()
     current = checks(shadow)
-    assert current["room_authorization"] == "missing" and current["device"] == "revoked"
+    assert current["room_authorization"] == "missing" and current["device"] == "revoked" and current["occupancy"] == "not_checked"
     assert data(send(client, "GET", shadow, android))["authorization_window"] is None
 
     monkeypatch.setattr(state, "runtime_source", None)
