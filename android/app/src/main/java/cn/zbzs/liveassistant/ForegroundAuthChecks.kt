@@ -3,12 +3,13 @@ package cn.zbzs.liveassistant
 private const val IDLE_AUTH_INTERVAL_MS = 15_000L
 
 internal class ForegroundAuthChecks<Scope : Any> {
-    data class Probe<Scope : Any>(val scope: Scope, val visit: Long)
+    data class Probe<Scope : Any>(val scope: Scope, val visit: Long, val sceneProofVersion: Long)
 
     private var visitNumber = 0L
     @Volatile var foregroundVisit: Long? = null
         private set
-    private var login: Scope? = null
+    @Volatile private var login: Scope? = null
+    @Volatile private var sceneProofVersion = 0L
     private var idleProbe: Probe<Scope>? = null
     private var latestCheckAt: Long? = null
     private var revoked = false
@@ -39,13 +40,21 @@ internal class ForegroundAuthChecks<Scope : Any> {
         if (scope !== apiScope || busy || scenePolling || idleProbe != null || revoked ||
             previous != null && now - previous < IDLE_AUTH_INTERVAL_MS) return null
         latestCheckAt = now
-        return Probe(scope, visit).also { idleProbe = it }
+        return Probe(scope, visit, sceneProofVersion).also { idleProbe = it }
     }
 
-    fun canSend(probe: Probe<Scope>): Boolean = foregroundVisit == probe.visit
+    fun beginAfterSceneFailure(now: Long, scope: Scope, visit: Long, apiScope: Scope?, busy: Boolean,
+                               status: Int?): Probe<Scope>? =
+        if (status == 401 || scope !== apiScope || foregroundVisit != visit) null
+        else beginIdle(now, apiScope, busy, scenePolling = false)
+
+    fun canSend(probe: Probe<Scope>): Boolean =
+        login === probe.scope && foregroundVisit == probe.visit && sceneProofVersion == probe.sceneProofVersion
 
     fun sceneAuthenticated(scope: Scope, visit: Long, now: Long) {
-        if (login === scope && foregroundVisit == visit) latestCheckAt = now
+        if (login !== scope || foregroundVisit != visit) return
+        latestCheckAt = now
+        sceneProofVersion++
     }
 
     fun finishIdle(probe: Probe<Scope>, status: Int?, apiScope: Scope?): Boolean {

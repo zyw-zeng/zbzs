@@ -195,6 +195,11 @@ class MainActivity : Activity() {
                                     }
                                 }
                             }
+                            val currentScope = api.loginScope
+                            if (poll.matches(currentScope, session, foregroundAuth.foregroundVisit, liveViewEpoch)) {
+                                foregroundAuth.beginAfterSceneFailure(SystemClock.elapsedRealtime(), scope, visit,
+                                    currentScope, busy, authError?.status)?.let(::runForegroundLoginProbe)
+                            }
                         }
                     }
                 }
@@ -204,7 +209,11 @@ class MainActivity : Activity() {
     }
 
     private fun checkIdleForegroundLogin(scope: LoginScope?, scenePolling: Boolean) {
-        val probe = foregroundAuth.beginIdle(SystemClock.elapsedRealtime(), scope, busy, scenePolling) ?: return
+        foregroundAuth.beginIdle(SystemClock.elapsedRealtime(), scope, busy, scenePolling)
+            ?.let(::runForegroundLoginProbe)
+    }
+
+    private fun runForegroundLoginProbe(probe: ForegroundAuthChecks.Probe<LoginScope>) {
         commentJobs.execute {
             val result = if (foregroundAuth.canSend(probe) && api.isCurrent(probe.scope)) runCatching {
                 api.checkForegroundLogin(probe.scope) { foregroundAuth.canSend(probe) }
