@@ -294,6 +294,7 @@ class MainActivity : Activity() {
         audioReadinessDialog?.dismiss()
         providerUsageDialog?.dismiss()
         startReadinessDialog?.dismiss()
+        transferDialog?.dismiss()
         sceneEndDialog?.dismiss()
         passwordDialog?.dismiss()
         replyPreviewDialog?.dismiss()
@@ -2541,7 +2542,8 @@ class MainActivity : Activity() {
     }
 
     private fun canTransferToLocalDevice(): Boolean {
-        if (!loggedIn || currentPage != "直播" || busy || showRevokedInstallation()) return false
+        if (!loggedIn || currentPage != "直播" || foregroundAuth.foregroundVisit == null || busy ||
+            showRevokedInstallation()) return false
         val phase = session?.text("status").orEmpty()
         failure = when {
             phase.isNotEmpty() && phase != "ready" && phase !in terminalStates -> "请先结束本机当前助播。"
@@ -2552,36 +2554,63 @@ class MainActivity : Activity() {
         return false
     }
 
+    private fun deviceTransferVisit(scope: LoginScope): DeviceTransferVisit<LoginScope>? {
+        val visit = foregroundAuth.foregroundVisit ?: return null
+        if (!api.isCurrent(scope) || !foregroundAuth.ownsLogin(scope)) return null
+        return DeviceTransferVisit(scope, deviceId, visit, liveViewEpoch, PlaybackStatus.captureApproval(attended = true))
+    }
+
+    private fun isDeviceTransferVisitCurrent(visit: DeviceTransferVisit<LoginScope>): Boolean =
+        !isDestroyed && loggedIn && currentPage == "直播" && foregroundAuth.ownsLogin(visit.scope) &&
+            visit.matches(api.loginScope, deviceId, foregroundAuth.foregroundVisit, liveViewEpoch,
+                PlaybackStatus.captureApproval(attended = true))
+
     private fun loadTransferChoices() {
         if (!canTransferToLocalDevice()) return
-        val localId = deviceId
+        val scope = api.loginScope ?: return
+        val visit = deviceTransferVisit(scope) ?: return
+        val localId = visit.deviceId
         val encoded = URLEncoder.encode(localId, "UTF-8")
-        submit({
-            val data = api.call("GET", "app/sessions/transferable?device_id=$encoded").data
+        submit({ runCatching {
+            val data = api.call("GET", "app/sessions/transferable?device_id=$encoded", expectedScope = scope,
+                canSend = { visit.matches(api.loginScope, localId, foregroundAuth.foregroundVisit, liveViewEpoch,
+                    PlaybackStatus.captureApproval(attended = true)) }).data
             val items = data.optJSONArray("items") ?: throw IOException("无法读取可接手场次")
             (0 until items.length()).mapNotNull(items::optJSONObject).filter {
                 it.text("id").isNotEmpty() && it.text("device_id").isNotEmpty() && it.text("device_id") != localId &&
                     it.text("mode") == "attended" && it.text("status") in setOf("active", "paused") && it.optLong("generation", -1) >= 0
             }
-        }) { candidates ->
+        } }) { result ->
+            if (handleSharedReadRevocation(scope, result.exceptionOrNull())) return@submit
+            if (!isDeviceTransferVisitCurrent(visit)) {
+                render()
+                return@submit
+            }
+            val candidates = result.getOrElse {
+                handleError(it)
+                render()
+                return@submit
+            }
             if (candidates.isEmpty()) notice = "当前没有可由本机接手的助播场次。"
             render()
-            if (candidates.isEmpty() || deviceId != localId || currentPage != "直播") return@submit
+            if (candidates.isEmpty()) return@submit
             val labels = candidates.map {
                 val phase = if (it.text("status") == "paused") "已暂停" else "助播中"
                 "${it.text("room_label").ifEmpty { it.text("room_id") }} · $phase · 设备 ${it.text("device_id").takeLast(8)}"
             }
             val picker = AlertDialog.Builder(this).setTitle("选择要接手的场次")
-                .setItems(labels.toTypedArray()) { _, index ->
+                .setItems(labels.toTypedArray()) { window, index ->
+                    if (transferDialog !== window || !isDeviceTransferVisitCurrent(visit)) return@setItems
                     val choice = candidates[index]
                     confirmTransfer(DeviceTransferRequest(choice.text("id"), choice.text("room_label"), localId,
-                        choice.optLong("generation"), UUID.randomUUID().toString()))
+                        choice.optLong("generation"), UUID.randomUUID().toString(), scope))
                 }.setNegativeButton("返回", null).create()
             showTransferDialog(picker)
         }
     }
 
     private fun showTransferDialog(dialog: AlertDialog) {
+        transferDialog?.dismiss()
         dialog.setOnDismissListener { if (transferDialog === dialog) transferDialog = null }
         transferDialog = dialog
         dialog.show()
@@ -2589,16 +2618,19 @@ class MainActivity : Activity() {
 
     private fun confirmTransfer(intent: DeviceTransferRequest, retry: Boolean = false) {
         if (intent.deviceId != deviceId || !canTransferToLocalDevice()) return
+        val visit = deviceTransferVisit(intent.scope) ?: return
         val room = intent.roomLabel.ifEmpty { "所选直播间" }
         val title = if (retry) "核对上次换机结果" else "接手 $room"
         val explanation = if (retry) "将按上次确认的场次和本机核对结果。若上次尚未提交，本次会接手场次。" else "本机接手后，场次将保持暂停，需手动恢复。"
         showTransferDialog(AlertDialog.Builder(this).setTitle(title)
             .setMessage("$explanation 请确认旧设备已停止送音或断开。")
-            .setNegativeButton("返回", null).setPositiveButton("确认") { _, _ -> sendTransfer(intent) }.create())
+            .setNegativeButton("返回", null).setPositiveButton("确认") { window, _ ->
+                if (transferDialog === window) sendTransfer(intent, visit)
+            }.create())
     }
 
-    private fun sendTransfer(intent: DeviceTransferRequest) {
-        if (intent.deviceId != deviceId || !canTransferToLocalDevice()) return
+    private fun sendTransfer(intent: DeviceTransferRequest, visit: DeviceTransferVisit<LoginScope>) {
+        if (!isDeviceTransferVisitCurrent(visit) || !canTransferToLocalDevice()) return
         if (pendingTransfer != null && pendingTransfer != intent) return
         pendingTransfer = intent
         transferInFlight = true
@@ -2606,10 +2638,16 @@ class MainActivity : Activity() {
             runCatching {
                 api.call("POST", "app/sessions/${intent.sceneId}/device-transfer",
                     json("device_id" to intent.deviceId, "expected_generation" to intent.generation),
-                    idempotencyKey = intent.key).data
+                    idempotencyKey = intent.key, expectedScope = intent.scope).data
             }
         }) { response ->
             transferInFlight = false
+            if (handleSharedReadRevocation(intent.scope, response.exceptionOrNull())) return@submit
+            if (!api.isCurrent(intent.scope) || !foregroundAuth.ownsLogin(intent.scope) ||
+                deviceId != intent.deviceId || pendingTransfer !== intent) {
+                render()
+                return@submit
+            }
             response.onSuccess { updated ->
                 val bound = sceneUsesLocalDevice(deviceId, updated.text("device_id"))
                 if (updated.text("id") != intent.sceneId || updated.text("device_id").isEmpty()) {
@@ -4423,7 +4461,7 @@ class MainActivity : Activity() {
         fun matchesRoute(route: UsbRoute) = route.output?.id == output && route.input?.id == input
     }
     private data class DeviceTransferRequest(val sceneId: String, val roomLabel: String, val deviceId: String,
-                                             val generation: Long, val key: String)
+                                             val generation: Long, val key: String, val scope: LoginScope)
     private class SessionConflict(val latest: JSONObject, message: String, val code: String, val scope: LoginScope,
                                   val sceneId: String) : IOException(message)
     private class ActivationOutcomeUnknown(val scope: LoginScope, val sceneId: String) : IOException(ACTIVATION_OUTCOME_UNKNOWN)
