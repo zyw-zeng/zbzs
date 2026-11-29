@@ -60,6 +60,8 @@ $validUntil = '替换为有效期，格式 YYYY-MM-DD'
 & $python -m app.launch --env-file .env run preflight --workspace $workspace --room-key $roomKey --observe-seconds 20
 ```
 
+命令行在探测结束后复核房间授权、绑定和 worker 状态。`source_probe` 返回 `authorization_changed` 或 `authorization_unconfirmed` 时，先核对当前授权和数据库，再重新观察。
+
 商户也可在 Web「直播配置 → 授权直播间」或 Android「开播检查」点「检查弹幕接入」。页面展示房间状态、10 秒观察结果和收到评论的时间。网页一次检查最多等待 20 秒，超时后可点「重新检查」。确认开播或开始影子观察仍需单独操作。
 
 首次接入时，可以给上面的预检命令加 `--diagnose-timestamps`。请在观察窗口内发送数条新评论，核对 `timestamp_evidence` 中的候选时间字段、单位和消息标识计数。配置后，再按现场步骤复查 `fresh_comment`。[评论源验收](docs/field-acceptance.zh-CN.md#1-核对评论源)

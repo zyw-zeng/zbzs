@@ -78,7 +78,9 @@ backend/
 
 CLI 可用 `--planned-minutes` 检查从本次读取授权起的计划时段。结果 `plan.coverage` 为 `covered`、`expires_by_plan_end` 或 `unavailable`。计划结束时仍须有资格，计划覆盖失败使预检返回退出码 2。评论源、USB、设备心跳和短期播放租约继续独立校验。[预检操作](../README.md#开播前核对授权期限)
 
-商户网页和 Android 可按本次房间、模式和预计分钟数读取同一授权估算。两个 HTTP 接口接受 `1` 至 `2147483647` 的整数分钟数。`plan` 返回 `minutes`、UTC `starts_at`、UTC `ends_at` 和 `coverage`。HTTP 的 `as_of` 与 `starts_at` 取同一时刻，CLI 的 `as_of` 是整次预检结束时间。计划结束早于账号与房间的较早截止时间时返回 `covered`，等于截止或更晚时返回 `expires_by_plan_end`。缺少有效授权或当前模式未获准时返回 `unavailable`，授权窗口为空。再次读取时按当前授权计算，续期或撤权可改变截止、限制来源和覆盖结果。
+商户网页和 Android 可按本次房间、模式和预计分钟数读取同一授权估算。两个 HTTP 接口接受 `1` 至 `2147483647` 的整数分钟数。`plan` 返回 `minutes`、UTC `starts_at`、UTC `ends_at` 和 `coverage`。HTTP 的 `as_of` 与 `starts_at` 取同一时刻。CLI 的计划从初次读取起算，实际探测时用结束复核时点作为 `as_of`。计划结束早于账号与房间的较早截止时间时返回 `covered`，等于截止或更晚时返回 `expires_by_plan_end`。缺少有效授权或当前模式未获准时返回 `unavailable`，授权窗口为空。再次读取时按当前授权计算，续期或撤权可改变截止、限制来源和覆盖结果。
+
+CLI 只在初次授权有效时发出下游探测。探测结束后使用独立只读快照复核目标工作区、绑定房间、授权记录及版本和有效期，同时刷新 worker、语音配置和可用音色。授权范围变化时，`checks.source_probe` 返回 `authorization_changed`。无法复核数据库时返回 `authorization_unconfirmed`。若启用了评论观察，`checks.source_observation` 返回同一状态。旧观察摘要和时间诊断样本清空，预检返回退出码 2。最新授权仍覆盖计划时，`plan.coverage` 可以显示 `covered`，评论接入需重新观察。
 
 [抖音互动工具接入指南](https://developer.open-douyin.com/docs/resource/zh-CN/live-interactive-tools/introduction/interactive-tools-guide) · [抖音直播玩法云接入指南](https://developer.open-douyin.com/docs/resource/zh-CN/interaction/develop/douyincloud/guide)
 

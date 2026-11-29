@@ -128,6 +128,91 @@ def test_preflight_will_observe_only_authorized_room(real_source_client, monkeyp
     assert "内容不应出现在预检输出" not in output and "test-only-source-key" not in output
 
 
+@pytest.mark.parametrize(("change", "authorization"), [
+    ("account_expired", "missing"),
+    ("room_expired", "missing"),
+    ("revoked", "missing"),
+    ("playback_forbidden", "playback_forbidden"),
+    ("renewed", "valid"),
+    ("worker_stopped", "valid"),
+])
+def test_preflight_rechecks_current_scope_after_observation(real_source_client, monkeypatch, capsys, change, authorization):
+    from app import preflight
+
+    client = real_source_client
+    provision(client)
+    state = client.app.state
+    monkeypatch.setenv("ZBZS_DATABASE_URL", state.settings.database_url)
+    started_at = utc_now().replace(microsecond=0)
+    finished_at = started_at + timedelta(seconds=2)
+    new_cutoff = started_at + timedelta(minutes=20)
+    clock = started_at
+    monkeypatch.setattr(preflight, "utc_now", lambda: clock)
+    with state.session_factory.begin() as db:
+        workspace = preflight.read_workspace(db, "worker-merchant")
+        grant = db.scalar(select(RoomGrant).where(RoomGrant.workspace_id == workspace, RoomGrant.room_key == ROOM_KEY))
+        grant_id = grant.id
+        if change == "account_expired":
+            db.get(Entitlement, workspace).valid_until = finished_at
+        if change == "room_expired":
+            grant.valid_until = finished_at
+        db.add(RuntimeWorker(id="preflight-observation-worker", started_at=started_at, seen_at=started_at,
+                             tts_configured=True, model_configured=False))
+
+    requests = []
+
+    class Source:
+        def __init__(self, *_args, **_options):
+            pass
+
+        async def probe(self, room):
+            requests.append(("probe", room))
+            return RoomProbe("online", "90000001", True)
+
+        async def events(self, room, **_options):
+            nonlocal clock
+            requests.append(("events", room))
+            yield RoomStatus("ROOM_ONLINE", "online", room, started_at)
+            clock = finished_at
+            with state.session_factory.begin() as db:
+                grant = db.get(RoomGrant, grant_id)
+                if change == "revoked":
+                    grant.revoked_at = finished_at
+                elif change == "playback_forbidden":
+                    grant.allow_playback = False
+                elif change == "renewed":
+                    grant.revision += 1
+                    grant.valid_until = new_cutoff
+                elif change == "worker_stopped":
+                    db.get(RuntimeWorker, "preflight-observation-worker").stopped_at = finished_at
+            yield CommentCandidate("不会汇入操作报告的评论", "101", clock, clock, "90000001", True,
+                                   ("seconds", "missing"))
+
+    monkeypatch.setattr(preflight, "DouyinLiveAdapter", Source)
+    args = ["--workspace", "worker-merchant", "--room-key", ROOM_KEY, "--mode", "attended",
+            "--observe-seconds", "1", "--diagnose-timestamps"]
+    if change == "renewed":
+        args.extend(("--planned-minutes", "5"))
+    assert preflight.main(args) == 2
+    outcome = json.loads(capsys.readouterr().out)
+    assert requests == [("probe", ROOM_KEY), ("events", ROOM_KEY)]
+    assert outcome["as_of"] == iso(finished_at) and not outcome["ready_for_field_check"]
+    assert outcome["checks"]["room_authorization"] == authorization
+    if change == "worker_stopped":
+        assert outcome["checks"]["worker"] == "offline" and outcome["checks"]["tts"] == "not_configured"
+        assert outcome["checks"]["source_probe"] == "online" and outcome["checks"]["source_observation"] == "received"
+        assert outcome["observation"]["fresh_comment"] and outcome["timestamp_evidence"]["samples"] == 1
+    else:
+        assert outcome["checks"]["source_probe"] == outcome["checks"]["source_observation"] == "authorization_changed"
+        assert outcome["observation"] is None and outcome["timestamp_evidence"]["samples"] == 0
+    if change == "renewed":
+        assert outcome["authorization_window"]["effective_valid_until"] == new_cutoff.isoformat()
+        assert outcome["plan"] == {"minutes": 5, "starts_at": iso(started_at),
+                                   "ends_at": iso(started_at + timedelta(minutes=5)), "coverage": "covered"}
+    elif authorization != "valid":
+        assert outcome["authorization_window"] is None and outcome["checks"]["worker"] == "not_checked"
+
+
 @pytest.mark.parametrize(("mode", "later_age", "expected_status", "expected_age", "fresh"), [
     ("attended", None, "unverified_comment", 9, False),
     ("attended", 1, "received", 1, True),

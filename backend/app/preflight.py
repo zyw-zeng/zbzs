@@ -7,6 +7,7 @@ import os
 import re
 import sys
 from contextlib import aclosing
+from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
 
@@ -28,6 +29,16 @@ from .worker_health import fresh_worker_capabilities
 TIMESTAMP_SAMPLE_LIMIT = 20
 TIMESTAMP_FIELDS = ("common.createTime", "eventTime")
 TIMESTAMP_OUTCOMES = ("seconds", "milliseconds", "missing", "invalid", "outside_window", "ambiguous")
+DATABASE_CHECKS = ("database", "room_authorization", "room_binding", "worker", "voice", "tts")
+
+
+@dataclass(frozen=True)
+class RoomAuthorizationSnapshot:
+    workspace_id: str
+    room_id: str | None
+    grant_id: str
+    grant_revision: int
+    window: AuthorizationWindow | None
 
 
 class TimestampDiagnosis:
@@ -89,7 +100,8 @@ def read_workspace(db, workspace):
         return items[0] if len(items) == 1 else None
 
 
-def database_checks(args, checks, now) -> AuthorizationWindow | None:
+def database_checks(args, checks, now) -> RoomAuthorizationSnapshot | None:
+    checks.update(dict.fromkeys(DATABASE_CHECKS, "not_checked"))
     database_url = os.getenv("ZBZS_DATABASE_URL", "").strip()
     if not database_url:
         checks["database"] = "missing"
@@ -101,6 +113,8 @@ def database_checks(args, checks, now) -> AuthorizationWindow | None:
                 checks["database"] = "missing"
                 return
             with Session(engine) as db:
+                if engine.dialect.name == "postgresql":
+                    db.connection(execution_options={"isolation_level": "REPEATABLE READ"})
                 if not current_revision(db.connection()):
                     checks["database"] = "migration_needed"
                     return
@@ -115,9 +129,9 @@ def database_checks(args, checks, now) -> AuthorizationWindow | None:
                     checks["room_authorization"] = "playback_forbidden"
                     return
                 checks["room_authorization"] = "valid"
-                room = db.scalar(select(Room.id).where(Room.workspace_id == workspace_id, Room.platform == "douyin",
-                                                       Room.room_key == args.room_key))
-                checks["room_binding"] = "ready" if room else "missing"
+                room_id = db.scalar(select(Room.id).where(Room.workspace_id == workspace_id, Room.platform == "douyin",
+                                                           Room.room_key == args.room_key))
+                checks["room_binding"] = "ready" if room_id else "missing"
                 worker_online, tts_configured = fresh_worker_capabilities(db, now)
                 checks["worker"] = "online" if worker_online else "offline"
                 if args.mode == "attended":
@@ -125,7 +139,8 @@ def database_checks(args, checks, now) -> AuthorizationWindow | None:
                     voice = db.get(VoiceProfile, settings.voice_profile_id) if settings and settings.voice_profile_id else None
                     checks["voice"] = "ready" if voice and voice.enabled and voice.workspace_id == workspace_id else "missing"
                     checks["tts"] = "configured" if tts_configured else "not_configured"
-                return authorization_window(entitlement.valid_until, grant.valid_until)
+                return RoomAuthorizationSnapshot(workspace_id, room_id, grant.id, grant.revision,
+                                                 authorization_window(entitlement.valid_until, grant.valid_until))
         finally:
             engine.dispose()
     except (SQLAlchemyError, ValueError, OSError, ImportError):
@@ -190,14 +205,14 @@ def main(argv=None) -> int:
                     "source": "configured", "worker": "online"}
     if args.mode == "attended":
         requirements.update(timestamp="configured", voice="ready", tts="configured")
-    now = utc_now()
+    started_at = utc_now()
     minutes = args.planned_minutes
     try:
-        plan = authorization_plan(None, now, minutes) if minutes is not None else None
+        plan = authorization_plan(None, started_at, minutes) if minutes is not None else None
     except OverflowError:
         print("计划结束时间超出可用日期范围。", file=sys.stderr)
         return 2
-    window = database_checks(args, checks, now)
+    scope = database_checks(args, checks, started_at)
     adapter = None
     try:
         settings = Settings.from_env()
@@ -215,17 +230,30 @@ def main(argv=None) -> int:
         checks["source"] = "invalid"
     observation = None
     diagnosis = TimestampDiagnosis() if args.diagnose_timestamps else None
+    as_of = None
     if args.probe_source or args.observe_seconds is not None:
         requirements["source_probe"] = "online"
         if args.observe_seconds is not None:
             requirements["source_observation"] = "received"
-        if adapter and checks["room_authorization"] == "valid" and checks["database"] == "ready":
+        if adapter and scope is not None:
             observation = asyncio.run(inspect_source(adapter, args, checks, diagnosis=diagnosis))
+            as_of = utc_now()
+            confirmed = database_checks(args, checks, as_of)
+            if confirmed != scope:
+                status = "authorization_changed" if checks["database"] == "ready" else "authorization_unconfirmed"
+                checks["source_probe"] = status
+                if args.observe_seconds is not None:
+                    checks["source_observation"] = status
+                observation = None
+                if diagnosis is not None:
+                    diagnosis = TimestampDiagnosis()
+            scope = confirmed
+    window = scope.window if scope is not None else None
     ready = all(checks[name] == expected for name, expected in requirements.items())
-    result = {"as_of": iso(utc_now()), "mode": args.mode,
+    result = {"as_of": iso(as_of if as_of is not None else utc_now()), "mode": args.mode,
               "checks": checks, "observation": observation, "authorization_window": window.to_dict() if window else None}
     if plan is not None:
-        result["plan"] = authorization_plan(window, now, minutes) if window is not None else plan
+        result["plan"] = authorization_plan(window, started_at, minutes) if window is not None else plan
         ready = ready and result["plan"]["coverage"] == "covered"
     result["ready_for_field_check"] = ready
     if diagnosis is not None:
