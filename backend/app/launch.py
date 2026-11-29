@@ -8,6 +8,7 @@ import time
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 
+from sqlalchemy import update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -20,6 +21,11 @@ from .worker_health import WORKER_STALE_AFTER
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 TOOLS = ("preflight", "provision", "retention", "prewarm_faq", "prewarm_narration", "notify_operations")
+PROCESS_POLL_INTERVAL = 0.25
+# Leave the previous worker's five-second source leases time to expire.
+WORKER_RESTART_INITIAL_DELAY = 6.0
+WORKER_RESTART_MAX_DELAY = 60.0
+WORKER_RESTART_HEALTHY_SECONDS = 60.0
 
 
 class LaunchFailure(RuntimeError):
@@ -80,19 +86,23 @@ def worker_is_ready(engine, identity):
 def mark_worker_stopped(engine, identity):
     try:
         with Session(engine) as db, db.begin():
-            row = db.get(RuntimeWorker, identity)
-            if row and row.stopped_at is None:
-                row.stopped_at = utc_now()
+            db.execute(update(RuntimeWorker)
+                       .where(RuntimeWorker.id == identity, RuntimeWorker.stopped_at.is_(None))
+                       .values(stopped_at=utc_now()))
     except SQLAlchemyError:
         print("后台进程已退出，心跳状态将按到期时间更新。", file=sys.stderr)
 
 
 def wait_ready(child, check, seconds, label, *, companion=None):
-    deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline:
+    def require_running():
         if child.poll() is not None or companion is not None and companion.poll() is not None:
             raise LaunchFailure(f"{label}启动时有进程提前退出。")
+
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        require_running()
         if check():
+            require_running()
             return
         time.sleep(0.15)
     raise LaunchFailure(f"未在规定时间内观察到{label}就绪。")
@@ -113,36 +123,89 @@ def stop_children(children) -> None:
             child.wait(timeout=2)
 
 
+def wait_for_retry(api, delay):
+    deadline = time.monotonic() + delay
+    while api.poll() is None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return True
+        time.sleep(min(PROCESS_POLL_INTERVAL, remaining))
+    return False
+
+
+def worker_event(status, **details):
+    print(json.dumps({"status": status, **details}), flush=True)
+
+
 def serve(config, args):
     if args.migrate and run_module("app.schema", [], config.environment):
         raise LaunchFailure("数据库迁移失败，服务未启动。")
     if config.sqlite_path:
         config.sqlite_path.parent.mkdir(parents=True, exist_ok=True)
     config.media_dir.mkdir(parents=True, exist_ok=True)
-    children = []
     api_id = new_id()
-    worker = worker_id = worker_engine = None
+    api = worker = worker_id = worker_engine = None
+
+    def start_worker():
+        nonlocal worker, worker_id
+        worker_id = new_id()
+        worker = spawn("app.worker", [], {**config.environment, "ZBZS_LAUNCH_WORKER_ID": worker_id})
+        wait_ready(worker, lambda: worker_is_ready(worker_engine, worker_id), args.startup_timeout, "worker", companion=api)
+        return time.monotonic() + WORKER_RESTART_HEALTHY_SECONDS
+
+    def retire_worker():
+        nonlocal worker, worker_id
+        if worker is not None:
+            stop_children([worker])
+            mark_worker_stopped(worker_engine, worker_id)
+        worker = worker_id = None
+
     try:
         api = spawn("uvicorn", ["app.main:app", "--host", args.host, "--port", str(args.port)],
                     {**config.environment, "ZBZS_LAUNCH_API_ID": api_id})
-        children.append(api)
         wait_ready(api, lambda: api_is_ready(args.host, args.port, api_id), args.startup_timeout, "API")
         if config.mode == "source":
-            worker_id = new_id()
             worker_engine = create_engine_for(Settings(database_url=config.environment["ZBZS_DATABASE_URL"]))
-            worker = spawn("app.worker", [], {**config.environment, "ZBZS_LAUNCH_WORKER_ID": worker_id})
-            children.append(worker)
-            wait_ready(worker, lambda: worker_is_ready(worker_engine, worker_id), args.startup_timeout, "worker", companion=api)
+            next_health_check = start_worker()
         print(json.dumps({"status": "ready", "mode": config.mode, "api": "ready",
                           "worker": "ready" if config.mode == "source" else "not_needed"}), flush=True)
         if args.verify_only:
             return 0
-        while all(child.poll() is None for child in children):
-            time.sleep(0.25)
-        raise LaunchFailure("服务进程提前退出，已停止同批启动的其他进程。")
+        delay = WORKER_RESTART_INITIAL_DELAY
+        while api.poll() is None:
+            if worker_engine is None:
+                time.sleep(PROCESS_POLL_INTERVAL)
+                continue
+            if worker is not None:
+                exit_code = worker.poll()
+                if exit_code is None:
+                    if delay > WORKER_RESTART_INITIAL_DELAY and time.monotonic() >= next_health_check:
+                        if worker_is_ready(worker_engine, worker_id):
+                            delay = WORKER_RESTART_INITIAL_DELAY
+                        next_health_check = time.monotonic() + WORKER_RESTART_HEALTHY_SECONDS
+                    time.sleep(PROCESS_POLL_INTERVAL)
+                    continue
+                worker_event("worker_exited", worker_id=worker_id, exit_code=exit_code)
+                retire_worker()
+            worker_event("worker_restart_scheduled", delay_seconds=delay)
+            if not wait_for_retry(api, delay):
+                break
+            delay = min(WORKER_RESTART_MAX_DELAY, delay * 2)
+            try:
+                next_health_check = start_worker()
+            except (LaunchFailure, OSError, subprocess.SubprocessError) as error:
+                failed_worker_id = worker_id
+                retire_worker()
+                if api.poll() is not None:
+                    break
+                worker_event("worker_restart_failed", worker_id=failed_worker_id,
+                             reason="not_ready" if isinstance(error, LaunchFailure) else "start_error")
+            else:
+                worker_event("worker_restarted", worker_id=worker_id)
+        raise LaunchFailure("API 进程提前退出，已停止同批启动的其他进程。")
     finally:
         try:
-            stop_children(children)
+            stop_children([child for child in (api, worker) if child is not None])
             if worker is not None and worker.poll() is not None:
                 mark_worker_stopped(worker_engine, worker_id)
         finally:

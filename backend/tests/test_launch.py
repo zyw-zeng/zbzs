@@ -1,6 +1,11 @@
+import json
+from concurrent.futures import ThreadPoolExecutor, wait
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy import event
+from sqlalchemy.orm import Session
 
 
 def test_launcher_passes_incomplete_profile_to_read_only_preflight(monkeypatch):
@@ -83,3 +88,245 @@ def test_launcher_stops_api_when_worker_never_reports_ready(monkeypatch, tmp_pat
     assert created[0][1]["ZBZS_LAUNCH_API_ID"] and created[1][1]["ZBZS_LAUNCH_WORKER_ID"]
     assert stopped == ["app.worker", "uvicorn"]
     assert marked == [created[1][1]["ZBZS_LAUNCH_WORKER_ID"]]
+
+
+def test_running_launcher_recovers_only_worker_and_backs_off_until_it_is_healthy(monkeypatch, tmp_path, capsys):
+    from app import launch
+
+    now = 0.0
+    api = None
+    attempts = []
+    kids = []
+    marked = []
+    ready_workers = 0
+
+    class Child:
+        def __init__(self, exit_at=None):
+            self.exit_at = exit_at
+            self.terminated = False
+
+        def poll(self):
+            if self.terminated:
+                return 0
+            if self.exit_at is not None and now >= self.exit_at:
+                return 47
+            return None
+
+        def terminate(self):
+            self.terminated = True
+
+        def wait(self, _timeout=None, **_kwargs):
+            assert self.poll() is not None
+            return self.poll()
+
+    def spawn(module, _args, environment):
+        nonlocal api
+        if module == "uvicorn":
+            assert api is None
+            assert environment["ZBZS_LAUNCH_API_ID"]
+            api = Child()
+            return api
+        assert api is not None and api.poll() is None
+        attempts.append((now, environment["ZBZS_LAUNCH_WORKER_ID"]))
+        number = len(attempts)
+        if number == 4:
+            raise OSError("sensitive process creation message")
+        child = Child(now + (0.25 if number in (1, 3) else 67) if number in (1, 3, 6) else None)
+        kids.append((number, child))
+        return child
+
+    def wait_ready(child, _check, *_args, **kwargs):
+        nonlocal ready_workers
+        if child is api:
+            return
+        assert kwargs["companion"] is api and api.poll() is None
+        if len(attempts) in (2, 5):
+            raise launch.LaunchFailure("sensitive worker readiness message")
+        ready_workers += 1
+
+    def sleep(seconds):
+        nonlocal now
+        if ready_workers == 4:
+            assert api.poll() is None
+            raise KeyboardInterrupt
+        now += seconds
+
+    monkeypatch.setattr(launch, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
+    monkeypatch.setattr(launch, "spawn", spawn)
+    monkeypatch.setattr(launch, "wait_ready", wait_ready)
+    monkeypatch.setattr(launch, "create_engine_for", lambda _settings: SimpleNamespace(dispose=lambda: None))
+    monkeypatch.setattr(launch, "worker_is_ready", lambda _engine, _identity: True)
+    monkeypatch.setattr(launch, "mark_worker_stopped", lambda _engine, identity: marked.append((now, identity)))
+    config = SimpleNamespace(mode="source", environment={"ZBZS_DATABASE_URL": "sqlite:///test.db"},
+                             sqlite_path=None, media_dir=tmp_path)
+    args = launch.options(["serve"])
+    with pytest.raises(KeyboardInterrupt):
+        launch.serve(config, args)
+
+    assert api.terminated and all(child.poll() is not None for _, child in kids)
+    assert {number for number, child in kids if child.terminated} == {2, 5, 7}
+    identities = [identity for _, identity in attempts]
+    assert len(set(identities)) == len(identities) == 7
+    assert [identity for _, identity in marked] == [identity for i, identity in enumerate(identities, 1) if i != 4]
+    t1, t2, t3, t4, t5, t6, t7 = (time_sent for time_sent, _ in attempts)
+    assert (t2 - t1, t3 - t2, t4 - t3, t5 - t4, t6 - t5, t7 - t6) == (6.25, 12, 24.25, 48, 60, 73)
+    recorded = capsys.readouterr()
+    assert "sensitive" not in recorded.out + recorded.err
+    events = [json.loads(line) for line in recorded.out.splitlines()]
+    assert events[0]["status"] == "ready"
+    assert [event["delay_seconds"] for event in events if event["status"] == "worker_restart_scheduled"] == [6, 12, 24, 48, 60, 6]
+    assert sum(event["status"] == "worker_restart_failed" for event in events) == 3
+
+
+def test_running_launcher_abandons_worker_retry_if_api_exits_during_backoff(monkeypatch, tmp_path):
+    from app import launch
+
+    now = 0.0
+    spawned = []
+    marked = []
+
+    class Child:
+        def __init__(self, exit_at):
+            self.exit_at = exit_at
+
+        def poll(self):
+            return 1 if now >= self.exit_at else None
+
+        def wait(self, timeout):
+            return self.poll()
+
+        def terminate(self):
+            raise AssertionError("Child had already exited")
+
+    def spawn(module, _args, _environment):
+        spawned.append(module)
+        return Child(exit_at=1.0 if module == "uvicorn" else 0.25)
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(launch, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
+    monkeypatch.setattr(launch, "spawn", spawn)
+    monkeypatch.setattr(launch, "wait_ready", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(launch, "create_engine_for", lambda _settings: SimpleNamespace(dispose=lambda: None))
+    monkeypatch.setattr(launch, "mark_worker_stopped", lambda _engine, identity: marked.append(identity))
+    config = SimpleNamespace(mode="source", environment={"ZBZS_DATABASE_URL": "sqlite:///test.db"},
+                             sqlite_path=None, media_dir=tmp_path)
+    with pytest.raises(launch.LaunchFailure):
+        launch.serve(config, launch.options(["serve"]))
+    assert spawned == ["uvicorn", "app.worker"] and len(marked) == 1
+    assert now == 1.0
+
+
+@pytest.mark.parametrize("interruption", ["api_exit", "ctrl_c"])
+def test_launcher_cleans_replacement_if_readiness_probe_is_interrupted(monkeypatch, tmp_path, capsys, interruption):
+    from app import launch
+
+    now = 0.0
+    children = []
+    worker_ids = []
+    marked = []
+    terminated = []
+    disposed = []
+
+    class Child:
+        def __init__(self, module, exit_at=None):
+            self.module = module
+            self.exit_at = exit_at
+
+        def poll(self):
+            return 47 if self.exit_at is not None and now >= self.exit_at else None
+
+        def terminate(self):
+            terminated.append(self.module)
+            self.exit_at = now
+
+        def wait(self, timeout):
+            assert self.poll() is not None
+
+    def spawn(module, _args, environment):
+        exit_at = None
+        if module == "app.worker":
+            worker_ids.append(environment["ZBZS_LAUNCH_WORKER_ID"])
+            if len(worker_ids) == 1:
+                exit_at = now + 0.25
+        child = Child(module, exit_at)
+        children.append(child)
+        return child
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    def worker_ready(_engine, identity):
+        assert identity == worker_ids[-1]
+        if len(worker_ids) == 1:
+            return True
+        if interruption == "ctrl_c":
+            raise KeyboardInterrupt
+        children[0].exit_at = now
+        return True
+
+    monkeypatch.setattr(launch, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
+    monkeypatch.setattr(launch, "spawn", spawn)
+    monkeypatch.setattr(launch, "api_is_ready", lambda *_args: True)
+    monkeypatch.setattr(launch, "worker_is_ready", worker_ready)
+    monkeypatch.setattr(launch, "create_engine_for", lambda _settings: SimpleNamespace(dispose=lambda: disposed.append(True)))
+    monkeypatch.setattr(launch, "mark_worker_stopped", lambda _engine, identity: marked.append(identity))
+    config = SimpleNamespace(mode="source", environment={"ZBZS_DATABASE_URL": "sqlite:///test.db"},
+                             sqlite_path=None, media_dir=tmp_path)
+
+    expected = KeyboardInterrupt if interruption == "ctrl_c" else launch.LaunchFailure
+    with pytest.raises(expected):
+        launch.serve(config, launch.options(["serve"]))
+
+    assert [child.module for child in children] == ["uvicorn", "app.worker", "app.worker"]
+    assert all(child.poll() is not None for child in children)
+    assert terminated == (["app.worker", "uvicorn"] if interruption == "ctrl_c" else ["app.worker"])
+    assert len(set(worker_ids)) == 2 and marked == worker_ids
+    assert disposed == [True]
+    events = [json.loads(line)["status"] for line in capsys.readouterr().out.splitlines()]
+    assert events == ["ready", "worker_exited", "worker_restart_scheduled"]
+
+
+def test_launcher_records_only_its_workers_stop_despite_a_concurrent_sqlite_writer(tmp_path, capsys):
+    from app import launch
+    from app.db import reserve_sqlite_writer
+
+    engine = launch.create_engine_for(launch.Settings(database_url=f"sqlite:///{(tmp_path / 'launch.db').as_posix()}"))
+    worker_model = launch.RuntimeWorker
+    worker_model.__table__.create(engine)
+    now = launch.utc_now()
+    with Session(engine) as db, db.begin():
+        for identity in ("owned-worker", "other-worker"):
+            db.add(worker_model(id=identity, started_at=now, seen_at=now, tts_configured=False, model_configured=False))
+
+    attempting_update = Event()
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def observe_stop_update(_conn, _cursor, statement, _parameters, _context, _executemany):
+        if statement.startswith("UPDATE runtime_workers"):
+            attempting_update.set()
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            with Session(engine) as writer, writer.begin():
+                reserve_sqlite_writer(writer)
+                stopped = executor.submit(launch.mark_worker_stopped, engine, "owned-worker")
+                assert attempting_update.wait(3)
+                # Hold the reservation briefly after the stop UPDATE reaches SQLite.
+                # A reader-to-writer upgrade fails immediately, while a first write waits.
+                wait([stopped], timeout=0.2)
+            stopped.result(timeout=3)
+
+        with Session(engine) as db:
+            stopped_at = db.get(worker_model, "owned-worker").stopped_at
+            assert stopped_at is not None
+            assert db.get(worker_model, "other-worker").stopped_at is None
+        launch.mark_worker_stopped(engine, "owned-worker")
+        with Session(engine) as db:
+            assert db.get(worker_model, "owned-worker").stopped_at == stopped_at
+        assert capsys.readouterr().err == ""
+    finally:
+        engine.dispose()

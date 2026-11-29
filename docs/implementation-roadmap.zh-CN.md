@@ -119,6 +119,8 @@ Web 单场与 Android 场控使用同一链路快照，按评论关联播放任�
 
 Windows 临时 SQLite 演示配置启动 API。模拟来源配置在 SQLite 与 PostgreSQL 17.12 上启动 API 和独立 worker，并验证退出后释放端口和更新所用的 worker 停止记录。当前现场缺实例配置、有效授权房间和已连接 Android，现有回环采集服务只完成健康检查。
 
+在 Windows 分别用临时 SQLite 与 PostgreSQL 17.12 演练源模式运行中 worker 强制退出。实际启动器启动了 API、原 worker 和替换 worker。评论和设备通过本机 HTTP 与 WebSocket 模拟。旧 worker 退出后保持同一 API 和设备通道，来源租约到期，旧 WAV 失效。新 worker 更新心跳后，手动恢复得到新代次和租约，随后只有新评论形成有效完成回执。触发启动器的 Ctrl+C 中断处理后，两个 worker 均有停止记录，本次子进程均已退出。[现场演练](field-acceptance.zh-CN.md#4-验证停声)
+
 ## HTTPS 和 WSS 入口
 
 已提供 Caddy 同域反向代理配置。Windows 本机用临时证书验证 HTTPS 登录与续期、设备 WSS 续期、私有 WAV 鉴权及完成回执。默认信任库拒绝该临时证书。Android 使用签发登录会话的源站进行续期、建立设备通道及下载音频，按源站、工作区和账号区分安装登记。Kotlin 源码编译与 PCM 回归通过。正式域名、Android 系统证书链及 USB 观众侧听音待现场验收。[网关部署及本机回归](https-deployment.zh-CN.md)

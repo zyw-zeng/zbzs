@@ -28,6 +28,8 @@ if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 
 `check` 只校验配置值。首次部署及版本升级先执行 `migrate`，也可在此次启动中使用 `serve --migrate --host 127.0.0.1 --port 8010`。`serve` 先启动 API 并等待 `/readyz`，真实来源已配置时再启动 worker。演示配置只启动 API。等启动器输出 `status` 为 `ready` 后再访问服务。在前台按 Ctrl+C 停止本次 `serve` 启动的进程。若只需自检，在同一 `serve` 命令加 `--verify-only`，启动器核对 API 就绪及本次启动的 worker 心跳后自行退出。
 
+源模式首次就绪后，如果 worker 退出，API 继续提供登录、场次查询和管理诊断。启动器从 6 秒后开始重启 worker，连续失败时逐次增加等待，最长 60 秒。排查时用 `worker_exited`、`worker_restart_scheduled`、`worker_restart_failed` 与 `worker_restarted` 日志对照管理页的 worker 编号。旧来源租约到期后，值守场次暂停并废弃旧任务。新 worker 就绪后，由现场人员在 Android 核对本场并手动恢复。API 进程提前退出时，启动器结束同批进程并返回失败。[停声与恢复验收](docs/field-acceptance.zh-CN.md#4-验证停声)
+
 填写自定义 `ZBZS_MINIMAX_ENDPOINT` 时使用有效的 HTTPS 地址，并将 API 密钥单独填入 `ZBZS_MINIMAX_API_KEY`。启动检查报告错误时只显示变量名。开播检查中的语音服务配置表示地址、密钥和模型通过本地校验，供应商访问及音色权限通过试听确认。仅观察评论的试点可先留空语音凭据。
 
 多房间试点可在实例 `.env` 用 `ZBZS_REPLY_SYNTHESIS_CONCURRENCY` 设置每个 worker 的互动回复合成并发数，允许 1 至 8，默认 1。按语音服务的配额和现场负载选择，讲解合成另占一个位置。修改后重启对应 worker，再核对运行诊断的待发队列和起播回执。
