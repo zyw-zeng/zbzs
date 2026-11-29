@@ -26,6 +26,66 @@ def playback_ack(play, sequence, status, error_code=None, **overrides):
             "payload": payload, **overrides}
 
 
+@pytest.mark.parametrize("usb_lost", [True, False], ids=["usb-unready", "media-only"])
+def test_media_failure_gives_following_usb_update_priority_over_next_play(real_source_client, usb_lost):
+    client = real_source_client
+    android, device, scene_id = provision(client)
+    state = client.app.state
+    sessions = state.session_factory
+    path = f"/app/sessions/{scene_id}"
+    room_id = data(send(client, "GET", path, android))["room_id"]
+    faq = send(client, "POST", "/faq", android,
+               {"room_id": room_id, "question": SECOND_QUESTION, "answer": "请平放。"})
+    data(send(client, "POST", f"/faq/{data(faq, 201)['id']}/publish", android, etag=faq.headers["ETag"]))
+
+    with client.websocket_connect(PREFIX + "/devices/stream", headers={"Authorization": f"Bearer {device}"}) as stream:
+        stream.send_json({"v": 1, "type": "hello", "payload": {"usb_ready": True, "route": "USB"}})
+        assert stream.receive_json()["payload"]["status"] == "idle"
+        data(send(client, "POST", path + "/controls", android, {"action": "start", "expected_generation": 0}), 202)
+        assert stream.receive_json()["payload"]["status"] == "starting"
+        subscription = worker.claim_source(sessions)
+        assert worker.maintain_source(sessions, subscription, PLATFORM_SESSION_ID)
+        assert stream.receive_json()["payload"]["status"] == "active"
+
+        worker.record_comment(sessions, subscription, candidate("before-output-failure", utc_now()))
+        first = worker.claim_generation(sessions, "reply")
+        worker.finish_generation(sessions, first, state.runtime_media, audio=sample_audio())
+        play = stream.receive_json()
+        assert play["type"] == "play" and play["task_id"] == first.task_id
+        stream.send_json(playback_ack(play, 1, "accepted"))
+        stream.send_json(playback_ack(play, 2, "playing"))
+        assert device_heartbeat(stream)["type"] == "lease"
+
+        worker.record_comment(sessions, subscription, candidate("queued-at-output-failure", utc_now(), SECOND_QUESTION))
+        waiting = worker.claim_generation(sessions, "reply")
+        worker.finish_generation(sessions, waiting, state.runtime_media, audio=sample_audio())
+        with sessions() as db:
+            assert db.get(PlaybackTask, waiting.task_id).status == "ready"
+
+        failed = playback_ack(play, 3, "failed", "media_or_usb_error")
+        stream.send_json(failed)
+        if usb_lost:
+            stream.send_json({"v": 1, "type": "route_status", "payload": {"usb_ready": False, "route": "USB"}})
+        next_frame = stream.receive_json()
+        with sessions() as db:
+            original = db.get(PlaybackTask, first.task_id)
+            receipt = db.get(PlaybackReceipt, failed["event_id"])
+            assert (original.status, receipt.status, receipt.error_code) == ("failed", "failed", "media_or_usb_error")
+            if usb_lost:
+                assert next_frame["type"] == "cancel" and next_frame["payload"]["status_reason_code"] == "usb_unavailable"
+                waiting_task = db.get(PlaybackTask, waiting.task_id)
+                assert waiting_task.status == "stopped" and waiting_task.dispatched_at is None
+            else:
+                assert next_frame["type"] == "play" and next_frame["task_id"] == waiting.task_id
+                assert db.get(LiveSession, scene_id).status == "active"
+        if usb_lost:
+            assert device_heartbeat(stream)["type"] == "heartbeat_ack"
+            assert data(send(client, "GET", path, android))["status"] == "paused"
+        else:
+            media = f"/devices/media/{waiting.task_id}?task_id={waiting.task_id}"
+            assert send(client, "GET", media, device).status_code == 200
+
+
 @pytest.mark.parametrize(("progress", "reason"), [
     ("playing", "audio_focus_lost"),
     ("accepted", "audio_focus_unavailable"),

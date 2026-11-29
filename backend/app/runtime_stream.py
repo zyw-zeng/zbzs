@@ -22,7 +22,7 @@ from .security import authenticate_token
 stream_router = APIRouter()
 
 
-def acknowledge(db, row, device_id, message, received_at):
+def acknowledge(db, row, device_id, message, received_at) -> str | None:
     payload = message.get("payload")
     generation = message.get("generation")
     if (not isinstance(payload, dict) or not row or message.get("session_id") != row.id
@@ -69,6 +69,7 @@ def acknowledge(db, row, device_id, message, received_at):
             finish_sentence(db, row, task, now)
         if status == "failed":
             incident(db, row, "device_playback_failed", now)
+            return reason
     if focus_stop:
         invalidate(db, row, "paused", reason=reason)
         incident(db, row, reason, now)
@@ -236,13 +237,16 @@ def tick(app, token, connection_id, incoming, marker, previous_auth_until=None):
                 lease_changed = after != before
                 if lease_changed:
                     row.lease_expires_at = after
+        defer_play = False
         if kind == "playback_ack":
-            acknowledge(db, row, device_id, incoming, received_at)
+            # Android reports a USB failure with a separate route frame immediately after this ACK.
+            defer_play = acknowledge(db, row, device_id, incoming, received_at) == "media_or_usb_error"
             now = datetime.now(UTC)
         # Sync announces the device sequence immediately preceding any play frame in this tick.
         last_seq = signal.send_sequence or 0
         delivery = None
-        if row and row.status == "active" and row.lease_id and row.lease_expires_at and utc(row.lease_expires_at) > now:
+        if (not defer_play and row and row.status == "active" and row.lease_id
+                and row.lease_expires_at and utc(row.lease_expires_at) > now):
             delivery = next_play(db, row, signal, now, app.state.runtime_media)
         if delivery is None:
             now = datetime.now(UTC)
