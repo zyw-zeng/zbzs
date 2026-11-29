@@ -22,4 +22,6 @@
 | [Android 离线 USB-TTS 演示计划](plans/2026-11-27-android-offline-usb-tts-demo.md) | 原提交 `84146d5`。Java、Android 本地 TTS、USB CDC 送音和本机回环 |
 | [Android 离线弹幕闭环方案](plans/2026-11-27-android-offline-comment-loop.zh-CN.md) | 早期 `local-assistant` 工程。记录模拟弹幕、本地回复、播放状态和模拟器联调 |
 | Android 助播首版方案（[HTML](plans/android-assistant-initial/android-live-assistant-plan.zh-CN.html) · [Markdown](plans/android-assistant-initial/android-live-assistant-plan.zh-CN.md)） | Personal AI-Datahub 原提交 `657f287`。首版产品范围、USB 音频验证、技术选型和分阶段交付 |
+| 真实弹幕接入调研（[HTML](plans/douyin-access-options/android-live-assistant-plan.zh-CN.html) · [Markdown](plans/douyin-access-options/android-live-assistant-plan.zh-CN.md)） | Personal AI-Datahub 原提交 `ec1dcd1`。记录当时的官方权限、第三方服务商线索和自有直播间实时验收方案 |
+| douyinLive 选型方案（[HTML](plans/douyinlive-selection/android-live-assistant-plan.zh-CN.html) · [Markdown](plans/douyinlive-selection/android-live-assistant-plan.zh-CN.md)） | Personal AI-Datahub 原提交 `7b2d3d1`。记录选用独立弹幕服务时的产品范围、部署设想和本机验证步骤 |
 | [douyinLive 弹幕采集一期](plans/2026-11-29-douyinlive-datahub-capture.zh-CN.md) | Personal AI-Datahub 原提交 `6f76be4`。采集适配、会话归属、查询接口与验证范围。文中代码路径指向当时的 Datahub 工程 |
