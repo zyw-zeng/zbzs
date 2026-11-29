@@ -1,4 +1,4 @@
-import { idempotencyKey } from './api.js';
+import { idempotencyKey, readCursorPages } from './api.js';
 import { audioReadinessPanel } from './audio-readiness.js';
 import { deviceStatusPanel } from './device-status.js';
 import { knowledgePanel } from './knowledge.js';
@@ -17,14 +17,7 @@ function settingsValue(data, key) {
 
 async function readBoundRooms(api, signal) {
   const rooms = [];
-  let cursor;
-  do {
-    signal.throwIfAborted();
-    const { data } = await api(`/rooms${query({ cursor, limit: 100 })}`, { signal });
-    rooms.push(...data.items);
-    if (data.next_cursor && cursor && data.next_cursor <= cursor) throw new Error('房间列表分页信息无效。');
-    cursor = data.next_cursor;
-  } while (cursor);
+  for await (const page of readCursorPages(api, '/rooms', signal)) rooms.push(...page);
   return rooms;
 }
 

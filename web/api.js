@@ -125,6 +125,24 @@ export async function api(path, options = {}) {
   }
 }
 
+export async function* readCursorPages(api, path, signal) {
+  const params = new URLSearchParams({ limit: '100' });
+  const seen = new Set();
+  while (true) {
+    signal.throwIfAborted();
+    const { data } = await api(`${path}?${params}`, { signal });
+    signal.throwIfAborted();
+    const next = data?.next_cursor;
+    if (!Array.isArray(data?.items) || (next != null && (typeof next !== 'string' || !next || seen.has(next)))) {
+      throw new Error('列表分页结果无效。');
+    }
+    yield data.items;
+    if (!next) return;
+    seen.add(next);
+    params.set('cursor', next);
+  }
+}
+
 export function idempotencyKey() {
   const bytes = crypto.getRandomValues(new Uint8Array(16));
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');

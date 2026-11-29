@@ -1,4 +1,5 @@
 import { el, button, field, options, heading, panel, table, facts, empty, notice, errorArea, datetime, businessDay, validityDay, pill, query, showDialog, message } from './ui.js';
+import { readCursorPages } from './api.js';
 import { deviceStatusPanel } from './device-status.js';
 import { diagnosticSessionsPanel, sessionModeLabel, sessionSourceLabel } from './diagnostic-sessions.js';
 import { sessionStatusReason } from './session-status-reason.js';
@@ -342,6 +343,8 @@ export async function renderReports(container, api, mode, { overview = false, us
   let snapshotTime = null;
   let pending = null;
   let reading = false;
+  let filterReading = false;
+  let filterChoices = new Map();
   let timer;
   const initialLimit = overview ? 5 : 20;
   const isAttached = () => !signal.aborted && container.isConnected;
@@ -533,18 +536,34 @@ export async function renderReports(container, api, mode, { overview = false, us
     }
   }
 
+  function drawFilterOptions(failed = false) {
+    const selection = scope.disabled ? selectedUser : scope.value;
+    const choices = [...filterChoices];
+    if (selection && !filterChoices.has(selection)) choices.push([selection, admin ? '当前所选商户' : '当前所选直播间']);
+    scope.replaceChildren(...options([['', admin ? '全部商户' : '全部直播间'], ...choices], selection));
+    scope.disabled = failed && !choices.length;
+  }
+
   async function loadFilter() {
+    if (filterReading || !isAttached()) return;
+    filterReading = true;
+    filterWarning.hidden = true;
+    const choices = new Map();
     try {
-      const { data } = await api(admin ? '/admin/users?limit=100' : '/rooms');
-      const choices = (data.items || []).map((item) => [item.id, admin ? item.workspace_name || item.username : item.label || item.room_key]);
-      if (selectedUser && !choices.some(([value]) => value === selectedUser)) choices.push([selectedUser, '当前所选商户']);
-      scope.replaceChildren(...options([['', admin ? '全部商户' : '全部直播间'], ...choices], selectedUser));
-      scope.disabled = false;
+      for await (const items of readCursorPages(api, admin ? '/admin/users' : '/rooms', signal)) {
+        for (const item of items) choices.set(item.id, admin ? item.workspace_name || item.username : item.label || item.room_key);
+      }
+      if (!isAttached()) return;
+      filterChoices = choices;
+      drawFilterOptions();
     } catch (error) {
-      if (error.name === 'AbortError') return;
-      scope.replaceChildren(...options([['', admin ? '全部商户' : '全部直播间']], ''));
-      filterWarning.textContent = '暂时无法读取筛选选项。可以刷新页面后重试。';
+      if (!isAttached() || error.name === 'AbortError') return;
+      for (const [id, label] of choices) filterChoices.set(id, label);
+      drawFilterOptions(true);
+      filterWarning.replaceChildren('筛选选项尚未全部读到。 ', button('重试读取筛选选项', loadFilter, 'btn-small'));
       filterWarning.hidden = false;
+    } finally {
+      filterReading = false;
     }
   }
 
