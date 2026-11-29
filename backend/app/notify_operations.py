@@ -4,10 +4,10 @@ import argparse
 import json
 import os
 import sys
+from asyncio import run, sleep, timeout
 from collections import Counter
 from datetime import time
 from pathlib import Path
-from time import sleep
 
 import httpx
 from sqlalchemy.engine import Engine
@@ -23,6 +23,7 @@ from .schema import current_revision
 
 
 DELIVERIES_PER_CYCLE = 20
+DELIVERY_TIMEOUT = 5
 DATABASE_FAILURE = "无法读取或更新告警状态，请核对数据库连接和迁移。"
 
 
@@ -37,14 +38,15 @@ def options(argv):
     return args
 
 
-def deliver_alert(client: httpx.Client, webhook: AlertWebhook, alert: AlertDelivery) -> bool:
+async def deliver_alert(client: httpx.AsyncClient, webhook: AlertWebhook, alert: AlertDelivery) -> bool:
     headers = {"Idempotency-Key": alert.event_id}
     if webhook.token:
         headers["Authorization"] = f"Bearer {webhook.token}"
     try:
-        with client.stream("POST", webhook.url, headers=headers, json=alert.payload) as response:
+        async with (timeout(DELIVERY_TIMEOUT),
+                    client.stream("POST", webhook.url, headers=headers, json=alert.payload) as response):
             return response.is_success
-    except (httpx.HTTPError, httpx.InvalidURL, ValueError):
+    except (httpx.HTTPError, httpx.InvalidURL, TimeoutError, ValueError):
         return False
 
 
@@ -58,8 +60,8 @@ def observe_alerts(engine: Engine, *, include_operations: bool = True, renewal_t
     return result
 
 
-def delivery_cycle(engine: Engine, client: httpx.Client, webhook: AlertWebhook, *,
-                   include_operations: bool = True, renewal_time: time | None = None) -> dict:
+async def delivery_cycle(engine: Engine, client: httpx.AsyncClient, webhook: AlertWebhook, *,
+                         include_operations: bool = True, renewal_time: time | None = None) -> dict:
     with Session(engine) as db, db.begin():
         scan_alerts(db, utc_now(), include_operations=include_operations, renewal_time=renewal_time)
     result = {"mode": "deliver", "attempted": 0, "accepted": 0, "retrying": 0}
@@ -70,11 +72,29 @@ def delivery_cycle(engine: Engine, client: httpx.Client, webhook: AlertWebhook, 
         if alert is None:
             break
         result["attempted"] += 1
-        accepted = deliver_alert(client, webhook, alert)
+        accepted = await deliver_alert(client, webhook, alert)
         with Session(engine) as db, db.begin():
             if settle_alert(db, alert, utc_now(), delivered=accepted):
                 result["accepted" if accepted else "retrying"] += 1
     return result
+
+
+async def notification_loop(engine: Engine, args, webhook: AlertWebhook | None, *,
+                            include_operations: bool, renewal_time: time | None) -> int:
+    scope = {"include_operations": include_operations, "renewal_time": renewal_time}
+    async with httpx.AsyncClient(timeout=DELIVERY_TIMEOUT, follow_redirects=False, trust_env=False) as client:
+        while True:
+            try:
+                result = await delivery_cycle(engine, client, webhook, **scope) if webhook else observe_alerts(engine, **scope)
+            except SQLAlchemyError:
+                if not args.watch:
+                    raise
+                print(DATABASE_FAILURE, file=sys.stderr, flush=True)
+            else:
+                print(json.dumps(result, ensure_ascii=False), flush=True)
+                if not args.watch:
+                    return 0 if not result.get("retrying") else 1
+            await sleep(args.interval_seconds)
 
 
 def main(argv=None) -> int:
@@ -108,7 +128,6 @@ def main(argv=None) -> int:
         print("告警运行配置无效，请核对来源和接收地址。", file=sys.stderr)
         return 2
 
-    scope = {"include_operations": include_operations, "renewal_time": renewal_time}
     try:
         engine = create_engine_for(settings)
         try:
@@ -119,19 +138,7 @@ def main(argv=None) -> int:
                 if not current_revision(db):
                     print("请先迁移目标数据库。", file=sys.stderr)
                     return 2
-            with httpx.Client(timeout=5, follow_redirects=False, trust_env=False) as client:
-                while True:
-                    try:
-                        result = delivery_cycle(engine, client, webhook, **scope) if webhook else observe_alerts(engine, **scope)
-                    except SQLAlchemyError:
-                        if not args.watch:
-                            raise
-                        print(DATABASE_FAILURE, file=sys.stderr, flush=True)
-                    else:
-                        print(json.dumps(result, ensure_ascii=False), flush=True)
-                        if not args.watch:
-                            return 0 if not result.get("retrying") else 1
-                    sleep(args.interval_seconds)
+            return run(notification_loop(engine, args, webhook, include_operations=include_operations, renewal_time=renewal_time))
         finally:
             engine.dispose()
     except KeyboardInterrupt:

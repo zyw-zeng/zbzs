@@ -1,3 +1,4 @@
+import asyncio
 import json
 import subprocess
 import sys
@@ -5,6 +6,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
+from time import sleep
 
 import httpx
 import pytest
@@ -26,7 +28,7 @@ RENEWAL_TIME = "ZBZS_OPS_RENEWAL_REMINDER_TIME"
 
 
 @contextmanager
-def local_receiver(*statuses):
+def local_receiver(*statuses, slow_first=False):
     received = []
 
     class Receiver(BaseHTTPRequestHandler):
@@ -34,6 +36,16 @@ def local_receiver(*statuses):
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             received.append((self.path, self.headers.get("Authorization"), self.headers.get("Idempotency-Key"), payload))
             status = statuses[len(received) - 1] if len(received) <= len(statuses) else 204
+            if slow_first and len(received) == 1:
+                try:
+                    self.wfile.write(b"HTTP/1.0 204 No Content\r\n")
+                    for _ in range(10):
+                        sleep(0.09)
+                        self.wfile.write(b"X-Slow: progress\r\n")
+                    self.wfile.write(b"\r\n")
+                except OSError:
+                    pass
+                return
             self.send_response(status)
             if status == 307:
                 self.send_header("Location", "/unexpected-forward")
@@ -145,6 +157,33 @@ def test_daily_renewal_http_retries_without_comment_source(real_source_client, m
         assert merchant["username"] not in log.out + log.err and "私有续期工作区" not in log.out + log.err
 
 
+def test_incomplete_receiver_headers_cannot_hold_the_notifier(real_source_client, monkeypatch, capsys):
+    client = real_source_client
+    now = datetime(2026, 12, 1, 1, tzinfo=UTC)
+    merchant = data(send(client, "POST", "/admin/users", admin_token(client), {
+        "username": "renewal-for-timeout", "workspace_name": "续期测试", "valid_until": "2099-12-31",
+    }), 201)
+    state = client.app.state
+    with state.session_factory.begin() as db:
+        db.get(Entitlement, merchant["workspace_id"]).valid_until = now + timedelta(days=5)
+    monkeypatch.setenv("ZBZS_DATABASE_URL", state.settings.database_url)
+    monkeypatch.setenv("ZBZS_DEV_MODE", "1")
+    monkeypatch.setenv("ZBZS_FIXTURE_SOURCE", "0")
+    monkeypatch.setenv(RENEWAL_TIME, "09:00")
+    monkeypatch.setattr(notify_operations, "utc_now", lambda: now)
+    monkeypatch.setattr(notify_operations, "DELIVERY_TIMEOUT", 0.4, raising=False)
+
+    with local_receiver(slow_first=True) as (url, received):
+        monkeypatch.setenv(URL, url)
+        assert notify_operations.main(["--deliver"]) == 1
+        assert json.loads(capsys.readouterr().out) == {"mode": "deliver", "attempted": 2, "accepted": 1, "retrying": 1}
+        assert len(received) == 2 and received[0][2] != received[1][2]
+        now += timedelta(seconds=6)
+        assert notify_operations.main(["--deliver"]) == 0
+        assert json.loads(capsys.readouterr().out) == {"mode": "deliver", "attempted": 1, "accepted": 1, "retrying": 0}
+        assert len(received) == 3 and received[2] == received[0]
+
+
 def test_operations_reports_renewals_without_exposing_settings(real_source_client, monkeypatch):
     from app import operations
 
@@ -208,9 +247,12 @@ def test_transport_connection_failure_and_invalid_receiver():
     def offline(request):
         raise httpx.ConnectError("remote error containing receiver URL", request=request)
 
-    with httpx.Client(transport=httpx.MockTransport(offline)) as client:
-        event = AlertDelivery("event", "claim", {"event_id": "event"})
-        assert not notify_operations.deliver_alert(client, webhook, event)
+    async def deliver():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(offline)) as client:
+            event = AlertDelivery("event", "claim", {"event_id": "event"})
+            assert not await notify_operations.deliver_alert(client, webhook, event)
+
+    asyncio.run(deliver())
 
 
 def test_fixture_or_unconfigured_source_cannot_start_delivery(real_source_client, monkeypatch, capsys):
@@ -238,7 +280,7 @@ def test_watch_recovers_after_database_connection_failure(real_source_client, mo
             raise OperationalError("operations query", {}, RuntimeError("internal database connection details"))
         return observe(engine, **options)
 
-    def advance(delay):
+    async def advance(delay):
         ticks.append(delay)
         if len(ticks) == 2:
             raise KeyboardInterrupt
