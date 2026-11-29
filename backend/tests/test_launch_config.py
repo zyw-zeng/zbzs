@@ -36,6 +36,25 @@ def test_load_environment_preserves_literals_and_explicit_blanks(tmp_path):
     assert load_environment(None, inherited={}) == {}
 
 
+@pytest.mark.parametrize(("file_state", "hint"), [
+    ("missing", "不存在"),
+    ("directory", "路径及读取权限"),
+    ("invalid_encoding", "UTF-8"),
+])
+def test_launch_identifies_an_unreadable_profile_without_leaking_path(tmp_path, capsys, file_state, hint):
+    from app import launch
+
+    profile = tmp_path / "private-pilot-path"
+    if file_state == "directory":
+        profile.mkdir()
+    elif file_state == "invalid_encoding":
+        profile.write_bytes(b"\xff\xfe#")
+    assert launch.main(["--env-file", str(profile), "check"]) == 2
+    output = capsys.readouterr()
+    assert not output.out and hint in output.err
+    assert "private-pilot-path" not in output.err
+
+
 @pytest.mark.parametrize("raw", [
     "PATH=secret-which-must-not-be-mentioned\n",
     "ZBZS_X=one\nZBZS_X=secret-which-must-not-be-mentioned\n",

@@ -51,8 +51,12 @@ def load_environment(env_file: Path | None, *, inherited: Mapping[str, str] | No
                     raise LaunchConfigError(f"启动配置第 {line} 行重复定义了 {item.key}。")
                 seen.add(item.key)
                 result[item.key] = item.value
-    except (OSError, UnicodeError):
-        raise LaunchConfigError("无法读取启动配置文件，请使用 UTF-8 编码。") from None
+    except FileNotFoundError:
+        raise LaunchConfigError("启动配置文件不存在。请检查 --env-file，首次部署可从 backend/.env.example 创建实例配置。") from None
+    except UnicodeError:
+        raise LaunchConfigError("启动配置文件不是有效的 UTF-8，请转换编码后重试。") from None
+    except OSError:
+        raise LaunchConfigError("无法打开启动配置文件，请检查路径及读取权限。") from None
     return result
 
 
