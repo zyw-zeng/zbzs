@@ -20,6 +20,10 @@ def alert_counts(snapshot):
     return {alert["code"]: alert["count"] for alert in snapshot["alerts"]}
 
 
+def find_alert(snapshot, code):
+    return next(alert for alert in snapshot["alerts"] if alert["code"] == code)
+
+
 def test_operations_counts_live_reply_backlog_across_all_scenes(real_source_client, monkeypatch):
     client = real_source_client
     admin = admin_token(client)
@@ -44,9 +48,13 @@ def test_operations_counts_live_reply_backlog_across_all_scenes(real_source_clie
             task.generation = row.generation - int(old_generation)
 
         depth = scene("ops-depth", 30)
+        depth.lease_id = "private-valid-lease"
+        depth.lease_expires_at = NOW + seconds(1)
         for status in ("queued", "generating", "ready", "queued"):
             waiting(depth, 1, status)
         age = scene("ops-age", 60)
+        age.lease_id = "private-expired-lease"
+        age.lease_expires_at = NOW
         waiting(age, 3)
         waiting(age, 5, old_generation=True)
         waiting(age, 12)
@@ -54,18 +62,27 @@ def test_operations_counts_live_reply_backlog_across_all_scenes(real_source_clie
         waiting(age, 5, kind="narration")
         waiting(age, 5, "dispatched")
         near = scene("ops-below-limit", 90)
+        near.lease_expires_at = NOW + seconds(1)
         for _ in range(3):
             waiting(near, 2.999)
         for row in (scene("ops-fixture", 100, source="fixture"), scene("ops-shadow", 110, mode="shadow"),
                     scene("ops-paused", 120, status="paused")):
             waiting(row, 5)
-        depth_id, age_id, near_id = depth.id, age.id, near.id
+        depth_id, age_id, near_id, holder_code = depth.id, age.id, near.id, depth.device_id[-8:]
 
     limited = data(send(client, "GET", PATH + "?limit=1", admin))
     assert limited["alert_limits"] == {"queue_wait_seconds": 3, "queue_waiting_replies": 4,
                                        "reply_latency_ms": 6000, "lease_incidents": 3, "window_minutes": 15}
     assert alert_counts(limited)["reply_queue_backlog"] == 2
     assert [row["id"] for row in limited["sessions"]] == [depth_id]
+    backlog = find_alert(limited, "reply_queue_backlog")
+    assert backlog["scene_count"] == 2
+    assert backlog["scenes"] == [
+        {"id": age_id, "workspace_name": "开播准备", "room_label": "统计范围", "status": "active",
+         "count": 1, "observed_at": (NOW - seconds(3)).isoformat()},
+        {"id": depth_id, "workspace_name": "开播准备", "room_label": "统计范围", "status": "active",
+         "count": 4, "observed_at": (NOW - seconds(1)).isoformat()},
+    ]
 
     response = send(client, "GET", PATH, admin)
     snapshot = data(response)
@@ -77,13 +94,14 @@ def test_operations_counts_live_reply_backlog_across_all_scenes(real_source_clie
             assert row["alert_codes"] == []
             expected_queue = (3, 2) if row["id"] == near_id else (0, None)
         assert (row["reply_queue_waiting"], row["oldest_reply_wait_seconds"]) == expected_queue
+        assert row["lease_holder_code"] == (holder_code if row["id"] == depth_id else None)
     assert "private-" not in response.text
 
 
 def test_operations_alerts_count_first_device_start_and_recent_lease_incidents(real_source_client, monkeypatch):
     client = real_source_client
     admin = admin_token(client)
-    _, _, android, room_id = open_room(client, admin, "ops-receipts")
+    _, web, android, room_id = open_room(client, admin, "ops-receipts")
     state = client.app.state
     monkeypatch.setattr(operations, "utc_now", lambda: NOW)
     since = NOW - timedelta(minutes=15)
@@ -95,6 +113,8 @@ def test_operations_alerts_count_first_device_start_and_recent_lease_incidents(r
         active = add_scene(db, actor, room_id, current, NOW - seconds(60))
         active.status = "paused"
         active.ended_at = None
+        active.lease_id = "private-inactive-lease"
+        active.lease_expires_at = NOW + seconds(1)
         shadow = add_scene(db, actor, room_id, current, since - seconds(60), mode="shadow")
         demo = add_scene(db, actor, room_id, current, since - seconds(60), source="fixture")
 
@@ -103,6 +123,9 @@ def test_operations_alerts_count_first_device_start_and_recent_lease_incidents(r
         receipt(db, actual, original, 7100, seq=2)
         receipt(db, actual, current, 20)
         receipt(db, actual, original, -1, seq=3)
+
+        recent = reply(db, active, NOW - seconds(7))
+        receipt(db, recent, current, 6100)
 
         first_in_window = reply(db, old, since - seconds(6))
         receipt(db, first_in_window, current, 6001)
@@ -129,14 +152,57 @@ def test_operations_alerts_count_first_device_start_and_recent_lease_incidents(r
                ("device_heartbeat_timeout", NOW + seconds(1)), ("device_reconnected", NOW))
         record(demo, *repeated)
         record(shadow, *repeated)
-        active_id = active.id
+        active_id, ended_id = active.id, old.id
 
     response = send(client, "GET", PATH + "?limit=1", admin)
     snapshot = data(response)
     counts = alert_counts(snapshot)
-    assert counts["reply_latency_over_budget"] == 2
+    assert counts["reply_latency_over_budget"] == 3
     assert counts["lease_flapping"] == 1
+    latency = find_alert(snapshot, "reply_latency_over_budget")
+    assert latency["scene_count"] == 2
+    assert [(scene["id"], scene["status"], scene["count"], scene["observed_at"]) for scene in latency["scenes"]] == [
+        (active_id, "paused", 2, (NOW - seconds(0.9)).isoformat()),
+        (ended_id, "ended", 1, (since + timedelta(milliseconds=1)).isoformat()),
+    ]
+    lease = find_alert(snapshot, "lease_flapping")
+    assert lease["scene_count"] == 1
+    assert [(scene["id"], scene["count"], scene["observed_at"]) for scene in lease["scenes"]] == [
+        (active_id, 3, (NOW - seconds(1)).isoformat()),
+    ]
     row, = snapshot["sessions"]
     assert row["id"] == active_id
+    assert row["lease_holder_code"] is None
     assert set(row["alert_codes"]) == {"reply_latency_over_budget", "lease_flapping"}
     assert "private-" not in response.text
+
+    detail_path = f"/admin/analytics/sessions/{ended_id}"
+    detail = send(client, "GET", detail_path, admin)
+    assert data(detail)["id"] == ended_id and data(detail)["status"] == "ended"
+    assert "comment_decisions" not in data(detail) and "private-" not in detail.text
+    assert send(client, "GET", detail_path, web).status_code == 403
+
+
+def test_operations_alert_scene_preview_caps_list_without_changing_counts(real_source_client, monkeypatch):
+    client = real_source_client
+    admin = admin_token(client)
+    _, _, android, room_id = open_room(client, admin, "ops-preview")
+    state = client.app.state
+    monkeypatch.setattr(operations, "utc_now", lambda: NOW)
+    matching_ids = []
+
+    with state.session_factory.begin() as db:
+        actor = authenticate_token(db, android, state.settings)
+        device, _ = add_devices(db, actor)
+        for _ in range(6):
+            row = add_scene(db, actor, room_id, device, NOW - seconds(120))
+            matching_ids.append(row.id)
+            for age in (60, 30, 1):
+                db.add(LiveIncident(id=str(uuid4()), session_id=row.id, code="lease_expired", occurred_at=NOW - seconds(age)))
+
+    snapshot = data(send(client, "GET", PATH + "?limit=1", admin))
+    lease = find_alert(snapshot, "lease_flapping")
+    assert snapshot["sessions"] == []
+    assert lease["count"] == lease["scene_count"] == 6
+    assert [scene["id"] for scene in lease["scenes"]] == sorted(matching_ids)[:5]
+    assert all(scene["count"] == 3 and scene["status"] == "ended" for scene in lease["scenes"])

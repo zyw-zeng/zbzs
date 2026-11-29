@@ -1,4 +1,5 @@
 import { el, button, heading, panel, table, empty, pill } from './ui.js';
+import { showSessionDetail } from './reports.js';
 
 const units = new Intl.NumberFormat('zh-CN');
 const refreshInterval = 15_000;
@@ -20,9 +21,9 @@ const deviceStates = { online: ['active', '设备在线'], stale: ['expired', '�
 const sessionModes = { attended: '值守助播', shadow: '影子模式' };
 const alertSeverities = { error: ['failed', '错误'], warning: ['expired', '警告'] };
 const playbackAlerts = {
-  reply_queue_backlog: { label: '回复队列积压', unit: '个场次' },
-  reply_latency_over_budget: { label: '回复起播时延超限', unit: '条任务' },
-  lease_flapping: { label: '租约或心跳反复异常', unit: '个场次' },
+  reply_queue_backlog: { label: '回复队列积压', unit: '个场次', sceneCount: '待发回复', sceneUnit: '条', timeLabel: '最早进入队列' },
+  reply_latency_over_budget: { label: '回复起播时延超限', unit: '条任务', sceneCount: '超限回复', sceneUnit: '条', timeLabel: '最近超限起播回执' },
+  lease_flapping: { label: '租约或心跳反复异常', unit: '个场次', sceneCount: '相关异常', sceneUnit: '次', timeLabel: '最近租约或心跳异常' },
 };
 const taskKinds = { reply: '答复', narration: '讲解' };
 const taskStatuses = { queued: '排队', generating: '合成中', ready: '待发', dispatched: '已下发', accepted: '已接收', playing: '播放中' };
@@ -65,22 +66,31 @@ function group(label, ...values) {
   return el('div', { class: 'operation-cell' }, el('div', { class: 'muted small' }, label), values);
 }
 
-function sessionRow(session) {
+function sceneStatus(status) { return status === 'active' ? pill('active', '进行中') : pill(status); }
+
+function sceneAction(scene, context, openScene) {
+  if (!scene.id) return null;
+  return el('button', { type: 'button', class: 'btn btn-small', id: `operations-${context}-${scene.id}`,
+    'aria-label': `查看场次 ${scene.room_label || '直播间'}`, onclick: () => openScene(scene) }, '查看场次');
+}
+
+function sessionRow(session, openScene) {
   const task = [taskKinds[session.current_task_kind], taskStatuses[session.current_task_status]].filter(Boolean).join(' · ');
   const source = session.source === 'fixture' ? '本地联调' : session.source === 'douyinlive' ? '正式来源' : null;
-  const status = session.status === 'active' ? pill('active', '进行中') : pill(session.status);
   const usb = session.device_state === 'online' ? (session.usb_ready ? 'USB 已就绪' : 'USB 待就绪') : 'USB 暂无在线确认';
   const hasReplyQueue = session.reply_queue_waiting != null
     && session.status === 'active' && session.mode === 'attended' && session.source === 'douyinlive';
   const alerts = session.alert_codes || [];
   return el('li', { class: 'operations-session' },
     el('div', { class: 'operation-cell operation-identity' }, el('h3', {}, session.room_label || '直播间'),
-      el('div', { class: 'muted small' }, [session.workspace_name, sessionModes[session.mode], source].filter(Boolean).join(' · ')), status),
+      el('div', { class: 'muted small' }, [session.workspace_name, sessionModes[session.mode], source].filter(Boolean).join(' · ')),
+      sceneStatus(session.status), el('div', {}, sceneAction(session, 'session', openScene))),
     group('评论源', badge(sourceStates, session.source_state),
       session.last_comment_at ? detail('最近评论', session.last_comment_at) : el('div', { class: 'muted small' }, '暂无评论记录'),
       detail('来源租约', session.source_lease_expires_at)),
     group('设备', badge(deviceStates, session.device_state), el('div', { class: 'small' }, usb),
-      detail('最近上报', session.device_seen_at), detail('播报租约', session.lease_expires_at)),
+      detail('最近上报', session.device_seen_at), detail('播报租约', session.lease_expires_at),
+      session.lease_holder_code && el('div', { class: 'muted small' }, '租约终端 ', el('code', {}, session.lease_holder_code))),
     group('播放队列', el('div', {}, `${count(session.pending_tasks)} 条待发`),
       session.oldest_task_age_seconds != null && session.pending_tasks > 0
         && el('div', { class: 'muted small' }, `最长等待 ${count(session.oldest_task_age_seconds)} 秒`),
@@ -93,6 +103,20 @@ function sessionRow(session) {
       detail('发生时间', session.last_fault_at)));
 }
 
+function affectedScenes(alert, kind, openScene, expanded) {
+  const scenes = alert.scenes || [];
+  if (!kind || !scenes.length) return null;
+  const summary = alert.scene_count > scenes.length
+    ? `受影响场次 · 显示 ${count(scenes.length)} / ${count(alert.scene_count)} 场` : '受影响场次';
+  return el('details', { class: 'operations-affected', 'data-alert-code': alert.code, open: expanded.has(alert.code) },
+    el('summary', { id: `operations-alert-${alert.code}`, 'aria-label': `${kind.label}的${summary}` }, summary),
+    el('ul', { class: 'operations-affected-scenes' }, scenes.map((scene) => el('li', {},
+      el('div', { class: 'operation-cell' }, el('strong', {}, scene.room_label || '直播间'),
+        el('div', { class: 'muted small' }, scene.workspace_name, scene.workspace_name && ' · ', sceneStatus(scene.status)),
+        el('div', { class: 'small' }, `${kind.sceneCount} ${count(scene.count)} ${kind.sceneUnit}`),
+        detail(kind.timeLabel, scene.observed_at)), sceneAction(scene, alert.code, openScene)))));
+}
+
 function alertThresholds(limits) {
   if (!limits) return null;
   const window = count(limits.window_minutes);
@@ -103,7 +127,7 @@ function alertThresholds(limits) {
       el('li', {}, `同场近 ${window} 分钟内评论源租约、播报租约或设备心跳过期累计达到 ${count(limits.lease_incidents)} 次。`)));
 }
 
-function snapshotPanels(data) {
+function snapshotPanels(data, openScene, expanded) {
   const summary = data.summary || {};
   const workers = data.workers || [];
   const sessions = data.sessions || [];
@@ -120,12 +144,14 @@ function snapshotPanels(data) {
     : empty('暂无工作进程上报。'));
   const alertPanel = panel('运维告警', '汇总可包含已结束的场次。场次列表标注当前可见场次。', el('div', {}, alerts.length
     ? el('ul', { class: 'operations-alerts' }, alerts.map((alert) => {
-      const unit = Object.hasOwn(playbackAlerts, alert.code) ? ` ${playbackAlerts[alert.code].unit}` : '';
+      const kind = Object.hasOwn(playbackAlerts, alert.code) ? playbackAlerts[alert.code] : null;
+      const unit = kind ? ` ${kind.unit}` : '';
       return el('li', {}, badge(alertSeverities, alert.severity),
-        el('span', {}, faultName(alert.code)), el('strong', {}, `${count(alert.count)}${unit}`));
+        el('span', {}, faultName(alert.code)), el('strong', {}, `${count(alert.count)}${unit}`),
+        affectedScenes(alert, kind, openScene, expanded));
     })) : empty('当前暂无告警。'), alertThresholds(data.alert_limits)));
   const sessionPanel = panel('场次状态', '显示准备中、进行中、暂停和结束中的场次，最多 30 场。', sessions.length
-    ? el('ul', { class: 'operations-sessions' }, sessions.map(sessionRow)) : empty('当前暂无场次记录。'));
+    ? el('ul', { class: 'operations-sessions' }, sessions.map((session) => sessionRow(session, openScene))) : empty('当前暂无场次记录。'));
   return [metrics, el('div', { class: 'report-grid' }, workerPanel, alertPanel), sessionPanel];
 }
 
@@ -136,8 +162,11 @@ export async function renderOperations(container, api, signal) {
   const retry = button('重试', load);
   const error = el('div', { class: 'actions', hidden: true }, errorMessage, retry);
   const snapshot = el('div', { class: 'stack' }, empty('正在读取运行诊断…'));
+  const expanded = new Set();
+  const openScene = (scene) => showSessionDetail(api, scene.id, scene.room_label, { admin: true });
   let lastTime = '';
   let refreshTimer;
+  let reading = false;
   let stopped = false;
   container.replaceChildren(heading('运行诊断', '连接和队列显示当前快照。',
     el('div', { class: 'actions' }, timestamp, refresh)), error, snapshot);
@@ -157,17 +186,34 @@ export async function renderOperations(container, api, signal) {
     signal.removeEventListener('abort', stop);
   }
 
+  function drawSnapshot(data) {
+    for (const disclosure of snapshot.querySelectorAll('details[data-alert-code]')) {
+      const code = disclosure.dataset.alertCode;
+      if (disclosure.open) expanded.add(code);
+      else expanded.delete(code);
+    }
+    const focused = document.activeElement;
+    const focusId = snapshot.contains(focused) && focused.id;
+    const summaryId = focusId && focused.closest('details')?.querySelector('summary')?.id;
+    snapshot.replaceChildren(...snapshotPanels(data, openScene, expanded));
+    if (focusId) (document.getElementById(focusId) || (summaryId && document.getElementById(summaryId)) || refresh)
+      .focus({ preventScroll: true });
+  }
+
   async function load() {
-    if (refresh.disabled || !visible()) return;
+    if (reading || !visible()) return;
+    reading = true;
     window.clearTimeout(refreshTimer);
-    refresh.disabled = retry.disabled = true;
+    refresh.setAttribute('aria-disabled', 'true');
+    retry.setAttribute('aria-disabled', 'true');
     refresh.textContent = '读取中…';
     snapshot.setAttribute('aria-busy', 'true');
     if (!lastTime) snapshot.replaceChildren(empty('正在读取运行诊断…'));
     try {
       const { data } = await api('/admin/operations?limit=30');
-      if (!attached()) return;
-      snapshot.replaceChildren(...snapshotPanels(data));
+      // The browser restores focus to the opener when the modal closes.
+      if (!attached() || document.querySelector('dialog[open]')) return;
+      drawSnapshot(data);
       lastTime = time(data.as_of);
       timestamp.textContent = `快照 ${lastTime} · 北京时间`;
       error.hidden = true;
@@ -184,7 +230,9 @@ export async function renderOperations(container, api, signal) {
     } finally {
       snapshot.removeAttribute('aria-busy');
       refresh.textContent = '刷新诊断';
-      refresh.disabled = retry.disabled = false;
+      refresh.removeAttribute('aria-disabled');
+      retry.removeAttribute('aria-disabled');
+      reading = false;
       if (visible()) refreshTimer = window.setTimeout(load, refreshInterval);
     }
   }

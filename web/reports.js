@@ -219,6 +219,54 @@ function drawTrends(section, values) {
   draw();
 }
 
+export async function showSessionDetail(api, id, roomName, { admin = false } = {}) {
+  const prefix = admin ? '/admin/analytics' : '/reports';
+  const refreshDetail = button('刷新详情', readDetail, 'btn-small');
+  const error = errorArea();
+  const playbackWarning = el('p', { class: 'notice warning', role: 'status', hidden: true },
+    '当前播报待确认。下方保留上次成功读取的快照。');
+  const body = el('div', { class: 'stack' }, empty('正在读取场次…'));
+  const detailView = el('div', { class: 'stack' }, el('div', { class: 'actions' }, refreshDetail), error, body);
+  showDialog(roomName || '场次详情', detailView);
+  let shown = false;
+
+  async function readDetail() {
+    if (refreshDetail.disabled) return;
+    refreshDetail.disabled = true;
+    refreshDetail.textContent = '读取中…';
+    error.hidden = true;
+    if (!shown) body.replaceChildren(empty('正在读取场次…'));
+    try {
+      const { data } = await api(`${prefix}/sessions/${encodeURIComponent(id)}`);
+      if (!detailView.closest('dialog')?.open) return;
+      const incidents = data.incidents || [];
+      playbackWarning.hidden = true;
+      body.replaceChildren(facts([
+        ...(admin ? [['商户', data.workspace_name]] : []), ['直播间', data.room_label], ['开场时间', datetime(data.started_at)],
+        ['结束时间', datetime(data.ended_at)], ['状态', pill(data.status, data.status === 'active' ? '运行中' : null)], ['已播答复', number(data.reply_count)],
+        ...(data.narration_count != null ? [['已播讲解', number(data.narration_count)]] : []),
+        ['异常次数', number(data.incident_count)], ['场次绑定终端', data.device_id], ['平台场次', data.platform_session_id],
+      ]), ...(!admin ? [playbackStatusSection(data, playbackWarning)] : []), pipelineSection(data.pipeline),
+      ...transferSections(data.device_transfers), el('h3', {}, '运行异常'),
+      incidents.length ? table(['异常类型', '发生时间'], incidents.map((event) => [incidentName(event.code), datetime(event.occurred_at)])) : empty('本场暂无异常记录。'),
+      ...(!admin ? [decisionSection(data.comment_decisions)] : []));
+      shown = true;
+    } catch (failure) {
+      if (detailView.closest('dialog')?.open && failure.name !== 'AbortError') {
+        if (!shown) body.replaceChildren();
+        else if (!admin) playbackWarning.hidden = false;
+        error.textContent = message(failure);
+        error.hidden = false;
+      }
+    } finally {
+      refreshDetail.disabled = false;
+      refreshDetail.textContent = '刷新详情';
+    }
+  }
+
+  await readDetail();
+}
+
 export async function renderReports(container, api, mode, { overview = false, userId = '' } = {}) {
   const admin = mode === 'admin';
   const prefix = admin ? '/admin/analytics' : '/reports';
@@ -278,7 +326,7 @@ export async function renderReports(container, api, mode, { overview = false, us
     const columns = [...(admin ? ['商户'] : []), '直播间', '开场时间', '状态', '已播答复', '异常', '详情'];
     sessionBody.replaceChildren(table(columns, rows.map((item) => [
       ...(admin ? [item.workspace_name] : []), item.room_label, datetime(item.started_at), pill(item.status, item.status === 'active' ? '运行中' : null),
-      number(item.reply_count), number(item.incident_count), el('button', { class: 'button-link', type: 'button', onclick: () => detail(item.id, item.room_label) }, '查看'),
+      number(item.reply_count), number(item.incident_count), el('button', { class: 'button-link', type: 'button', onclick: () => showSessionDetail(api, item.id, item.room_label, { admin }) }, '查看'),
     ])));
     if (data.next_cursor) {
       const next = button('加载更多', async () => {
@@ -296,53 +344,6 @@ export async function renderReports(container, api, mode, { overview = false, us
       const footer = el('div', { class: 'pager' }, next);
       sessionBody.append(footer);
     }
-  }
-
-  async function detail(id, roomName) {
-    const refreshDetail = button('刷新详情', readDetail, 'btn-small');
-    const error = errorArea();
-    const playbackWarning = el('p', { class: 'notice warning', role: 'status', hidden: true },
-      '当前播报待确认。下方保留上次成功读取的快照。');
-    const body = el('div', { class: 'stack' }, empty('正在读取场次…'));
-    const detailView = el('div', { class: 'stack' }, el('div', { class: 'actions' }, refreshDetail), error, body);
-    showDialog(roomName || '场次详情', detailView);
-    let shown = false;
-
-    async function readDetail() {
-      if (refreshDetail.disabled) return;
-      refreshDetail.disabled = true;
-      refreshDetail.textContent = '读取中…';
-      error.hidden = true;
-      if (!shown) body.replaceChildren(empty('正在读取场次…'));
-      try {
-        const { data } = await api(`${prefix}/sessions/${encodeURIComponent(id)}`);
-        if (!detailView.closest('dialog')?.open) return;
-        const incidents = data.incidents || [];
-        playbackWarning.hidden = true;
-        body.replaceChildren(facts([
-          ...(admin ? [['商户', data.workspace_name]] : []), ['直播间', data.room_label], ['开场时间', datetime(data.started_at)],
-          ['结束时间', datetime(data.ended_at)], ['状态', pill(data.status, data.status === 'active' ? '运行中' : null)], ['已播答复', number(data.reply_count)],
-          ...(data.narration_count != null ? [['已播讲解', number(data.narration_count)]] : []),
-          ['异常次数', number(data.incident_count)], ['场次绑定终端', data.device_id], ['平台场次', data.platform_session_id],
-        ]), ...(!admin ? [playbackStatusSection(data, playbackWarning)] : []), pipelineSection(data.pipeline),
-        ...transferSections(data.device_transfers), el('h3', {}, '运行异常'),
-        incidents.length ? table(['异常类型', '发生时间'], incidents.map((event) => [incidentName(event.code), datetime(event.occurred_at)])) : empty('本场暂无异常记录。'),
-        ...(!admin ? [decisionSection(data.comment_decisions)] : []));
-        shown = true;
-      } catch (failure) {
-        if (detailView.closest('dialog')?.open && failure.name !== 'AbortError') {
-          if (!shown) body.replaceChildren();
-          else if (!admin) playbackWarning.hidden = false;
-          error.textContent = message(failure);
-          error.hidden = false;
-        }
-      } finally {
-        refreshDetail.disabled = false;
-        refreshDetail.textContent = '刷新详情';
-      }
-    }
-
-    await readDetail();
   }
 
   async function load() {
