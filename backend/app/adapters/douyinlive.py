@@ -192,7 +192,7 @@ class DouyinLiveAdapter:
         if frame.get("method") != "WebcastChatMessage":
             return None
         content = frame.get("content")
-        if not isinstance(content, str) or len(content) > MAX_COMMENT_LENGTH or not content.strip():
+        if not isinstance(content, str) or len(content) > MAX_COMMENT_LENGTH or "\0" in content or not content.strip():
             return None
         try:
             content.encode("utf-8")

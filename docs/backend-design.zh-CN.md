@@ -86,7 +86,7 @@ CLI 可用 `--planned-minutes` 检查从本次读取授权起的计划时段。�
 | --- | --- |
 | `GET /health` | 检测采集服务存活。业务可用性由房间核对和同场真实事件另行确认 |
 | `GET /api/v1/rooms/{live_id}` | 通过 `data.room_id` 核对当前平台场次 ID。将网页房间标识、实际平台场次和内部 `session_id` 分开存 |
-| `/ws/{live_id}` | 接收 JSON。首版接受 `method=WebcastChatMessage` 的非空 `content`，限制帧、编码和正文长度 |
+| `/ws/{live_id}` | 接收 JSON。`method=WebcastChatMessage` 的正文须非空、可编码为 UTF-8 且不含 NUL。超长或不合格的评论帧跳过，同一连接继续处理后续消息 |
 | `type=system`、`event=live_status` | 单独处理开播、未开播、未知、结束和房间无效。上游结束事件触发暂停，再核对实际场次 |
 
 连接成功表示传输就绪。实际开始消费须核对活跃直播间、平台场次与授权。状态不明或连接中断时暂停派发，由现场 Android 主动恢复，worker 再次核对同一平台场次。检测到换场先作废旧租约和等待任务。API 与 worker 使用 `ZBZS_DOUYINLIVE_WS_URL`、`ZBZS_DOUYINLIVE_HTTP_URL`、`ZBZS_DOUYINLIVE_API_KEY` 配置固定的下游连接。应用只接受房间标识。运行方式见[项目启动手册](../README.md)。

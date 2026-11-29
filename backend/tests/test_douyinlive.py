@@ -69,7 +69,9 @@ def test_websocket_comments_are_shadow_until_online_and_after_state_loss(monkeyp
             return None
 
         async def __aiter__(self):
-            for frame in [comment(), status("ROOM_ONLINE"), comment(), "not json", status("ROOM_STATUS_UNKNOWN"),
+            corrupt = json.loads(comment())
+            corrupt["content"] = "损坏的评论\0正文"
+            for frame in [comment(), status("ROOM_ONLINE"), json.dumps(corrupt), comment(), "not json", status("ROOM_STATUS_UNKNOWN"),
                           status("ROOM_ONLINE"), comment()]:
                 yield frame
 
