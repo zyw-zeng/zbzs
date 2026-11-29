@@ -2,7 +2,7 @@ import hashlib
 import re
 import unicodedata
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 import jwt
 from argon2 import PasswordHasher
@@ -32,6 +32,7 @@ class Principal:
     entitlement: Entitlement | None
     auth_session: AuthSession
     aud: str
+    access_expires_at: datetime
     installation_id: str | None = None
 
     @property
@@ -53,6 +54,10 @@ class Principal:
     @property
     def valid_until(self) -> datetime | None:
         return as_utc(self.entitlement.valid_until) if self.entitlement else None
+
+    @property
+    def authenticated_until(self) -> datetime:
+        return min(self.access_expires_at, as_utc(self.auth_session.expires_at))
 
 
 def normalize_username(username: str) -> str:
@@ -136,7 +141,8 @@ def authenticate_token(db: Session, token: str, settings: Settings) -> Principal
     try:
         claims = jwt.decode(token, settings.signing_key, algorithms=["HS256"], issuer=ISSUER,
                             options={"verify_aud": False, "require": ["exp", "sub", "sid", "aud", "cv"]})
-    except (jwt.InvalidTokenError, TypeError, ValueError) as exc:
+        access_expires_at = datetime.fromtimestamp(int(claims["exp"]), UTC)
+    except (jwt.InvalidTokenError, TypeError, ValueError, OverflowError, OSError) as exc:
         raise invalid from exc
     audience = claims["aud"]
     if audience not in (WEB, ANDROID, DEVICE) or not isinstance(claims["sid"], str):
@@ -163,7 +169,7 @@ def authenticate_token(db: Session, token: str, settings: Settings) -> Principal
                 or install.credential_version != claims.get("dv")):
             raise invalid
         install_id = install.id
-    return Principal(user, workspace, entitlement, auth_session, audience, install_id)
+    return Principal(user, workspace, entitlement, auth_session, audience, access_expires_at, install_id)
 
 
 def get_principal(request: Request, db: Session = Depends(get_db)) -> Principal:

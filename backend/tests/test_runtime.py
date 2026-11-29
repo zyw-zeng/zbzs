@@ -201,6 +201,9 @@ def test_android_attended_scene_crosses_former_entitlement_cutoff(tmp_path, monk
             assert active["status"] == "active"
             message = stream.receive_json()
             assert message["payload"]["status"] == "active"
+            assert message["payload"]["remaining_ms"] == 4000
+            with client.app.state.session_factory() as db:
+                assert runtime.utc(db.get(LiveSession, scene["id"]).lease_expires_at) == cutoff
             identity_keys = ("session_id", "generation", "lease_id")
             original_identity = {key: message[key] for key in identity_keys}
             assert original_identity["session_id"] == scene["id"] and original_identity["lease_id"]
@@ -214,10 +217,16 @@ def test_android_attended_scene_crosses_former_entitlement_cutoff(tmp_path, monk
                 assert replacement["expires_in"] > 2
                 stream.send_json({"v": 1, "type": "renew", "payload": {"device_token": replacement["device_token"]}})
                 assert stream.receive_json()["type"] == "renewed"
+                with client.app.state.session_factory() as db:
+                    assert runtime.utc(db.get(LiveSession, scene["id"]).lease_expires_at) > cutoff
+                immediate = stream.receive_json()
+                assert immediate["type"] == "lease" and immediate["payload"]["remaining_ms"] > 3000
+                assert {key: immediate[key] for key in identity_keys} == original_identity
 
             stream.send_json(heartbeat)
             lease = stream.receive_json()
-            assert lease["type"] == "lease" and lease["payload"]["remaining_ms"] > 3000
+            assert lease["type"] == "lease"
+            assert lease["payload"]["remaining_ms"] == (6000 if timely_renewal else 2000)
             assert {key: lease[key] for key in identity_keys} == original_identity
 
             clock = cutoff + timedelta(seconds=1)
@@ -225,6 +234,7 @@ def test_android_attended_scene_crosses_former_entitlement_cutoff(tmp_path, monk
             if timely_renewal:
                 lease = stream.receive_json()
                 assert lease["type"] == "lease" and lease["payload"]["remaining_ms"] > 0
+                assert datetime.fromisoformat(lease["payload"]["server_time"]) == clock
                 assert {key: lease[key] for key in identity_keys} == original_identity
                 renewed = data(send(client, "POST", "/auth/refresh", payload={"refresh_token": account["refresh_token"]}))
                 view = data(send(client, "GET", scene_path, renewed["access_token"]))
@@ -237,7 +247,7 @@ def test_android_attended_scene_crosses_former_entitlement_cutoff(tmp_path, monk
 
         renewed = data(send(client, "POST", "/auth/refresh", payload={"refresh_token": account["refresh_token"]}))
         view = data(send(client, "GET", scene_path, renewed["access_token"]))
-        assert (view["status"], view["status_reason_code"]) == ("paused", "device_disconnected")
+        assert (view["status"], view["status_reason_code"]) == ("paused", "lease_expired")
         assert view["generation"] > original_identity["generation"]
 
 

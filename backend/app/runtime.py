@@ -32,7 +32,7 @@ from .reply_decisions import ReplyDecision, determine_reply
 from .runtime_contracts import DEVICE_TRANSFER_EVENT, OPEN_TASKS, SIGNAL_TIMEOUT, VOICE_DISABLED, safe_status_reason_code, utc
 from .runtime_models import CommentEvent, DeviceSignal, LiveIncident, LiveSession, PlaybackTask, RuntimeRequest
 from .runtime_source_config import SourceConfig
-from .security import Principal, authenticate_token, get_principal, require_android, require_device, require_merchant
+from .security import ANDROID, Principal, authenticate_token, get_principal, require_android, require_device, require_merchant
 
 router = APIRouter()
 Db = Annotated[Session, Depends(get_db)]
@@ -116,6 +116,15 @@ def lock_scene_writer(db: Session, actor: Principal, request: Request, *, lock_w
 
 def room_grant(db: Session, row: LiveSession, now: datetime):
     return get_active_room_grant(db, row.workspace_id, row.platform_room_key, now=now)
+
+
+def controller_valid_until(db: Session, row: LiveSession, now: datetime) -> datetime | None:
+    controller = db.get(AuthSession, row.controller_session_id)
+    if (not controller or controller.user_id != row.user_id or controller.workspace_id != row.workspace_id
+            or controller.audience != ANDROID or controller.revoked_at is not None):
+        return None
+    deadline = utc(controller.expires_at)
+    return deadline if deadline > now else None
 
 
 def device_route_ready(db: Session, workspace_id: str, device_id: str, now: datetime) -> bool:
@@ -478,7 +487,7 @@ def control_session(session_id: str, payload: Control, request: Request, db: Db,
             row.platform_session_id = row.platform_session_id or "fixture-" + row.id
             if row.mode == "attended":
                 row.lease_id = id_value()
-                row.lease_expires_at = lease_deadline(now, actor.valid_until, grant)
+                row.lease_expires_at = lease_deadline(now, actor.valid_until, grant, auth_expires_at=actor.auth_session.expires_at)
         else:
             row.source_expires_at = now + SOURCE_START_TIMEOUT
     elif action in {"narration_on", "narration_off"} and row.status == "active" and row.mode == "attended":
@@ -496,9 +505,9 @@ def control_session(session_id: str, payload: Control, request: Request, db: Db,
     return success(request, session_view(row), status=202 if action in {"start", "stop"} else 200)
 
 
-def lease_deadline(now, valid_until, grant, source_expires_at=None):
+def lease_deadline(now, valid_until, grant, source_expires_at=None, *, auth_expires_at=None):
     cutoffs = [now + LEASE_DURATION]
-    for value in (valid_until, grant.valid_until, source_expires_at):
+    for value in (valid_until, grant.valid_until, source_expires_at, auth_expires_at):
         if value:
             cutoffs.append(utc(value))
     return min(cutoffs)
@@ -605,6 +614,8 @@ def reply_deadline(received_at: datetime, reply: ReplyDecision) -> datetime:
 def playback_session(db, session_id, device, now, *, lock=False):
     row = db.get(LiveSession, session_id, with_for_update=lock)
     if not row or row.workspace_id != device.workspace_id or row.device_id != device.installation_id:
+        return None
+    if device.authenticated_until <= now or controller_valid_until(db, row, now) is None:
         return None
     if row.source == "douyinlive" and (not row.source_expires_at or utc(row.source_expires_at) <= now):
         return None

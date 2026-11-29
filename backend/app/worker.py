@@ -22,13 +22,13 @@ from .config import (
 )
 from .db import as_utc, create_engine_for, utc_now
 from .faq_audio import FaqAudioKey, read_faq_audio
-from .models import AuthSession, Entitlement, Installation, WorkspaceSettings
+from .models import Entitlement, Installation, WorkspaceSettings
 from .narration_audio import NarrationAudioKey, read_narration_audio
 from .narration_runtime import MAX_NARRATION_MS, NARRATION_ORIGIN, current_task_content, disable_narration, enabled_voice
 from .provider_usage import lock_provider_workspace, reserve_provider_call
 from .reply_decisions import (ReplyDecision, all_product_evidence_current, current_product_evidence, determine_reply,
                               model_question, protected_comment_reason)
-from .runtime import (SIGNAL_TIMEOUT, expire_active, faq_revision, id_value, incident, invalidate, lease_deadline,
+from .runtime import (SIGNAL_TIMEOUT, controller_valid_until, expire_active, faq_revision, id_value, incident, invalidate, lease_deadline,
                       media_directory, reply_deadline, reply_queue_blocked, room_grant)
 from .runtime_models import CommentEvent, DeviceSignal, LiveSession, PlaybackTask
 from .runtime_source_config import SourceConfig
@@ -89,11 +89,11 @@ def source_failure(sessions, subscription, code):
 
 
 def authorization(db, row, now):
-    controller = db.get(AuthSession, row.controller_session_id)
+    controller_deadline = controller_valid_until(db, row, now)
     entitlement = db.get(Entitlement, row.workspace_id)
     grant = room_grant(db, row, now)
     device = db.get(Installation, row.device_id)
-    if (not controller or controller.revoked_at or as_utc(controller.expires_at) <= now or not device
+    if (controller_deadline is None or not device
             or device.revoked_at or not entitlement or entitlement.disabled_at
             or as_utc(entitlement.valid_until) <= now or not grant):
         return None, None, "authorization_revoked"
@@ -103,7 +103,7 @@ def authorization(db, row, now):
         signal = db.get(DeviceSignal, row.device_id)
         if not signal or not signal.usb_ready or as_utc(signal.seen_at) <= now - SIGNAL_TIMEOUT:
             return None, None, "device_route_unavailable"
-    return grant, min(as_utc(controller.expires_at), as_utc(entitlement.valid_until)), None
+    return grant, min(controller_deadline, as_utc(entitlement.valid_until)), None
 
 
 def maintain_source(sessions, subscription, platform_session_id=None, *, evidence_expires_at=None):

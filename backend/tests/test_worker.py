@@ -3,7 +3,7 @@ import hashlib
 import io
 import wave
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from threading import Event
 from types import SimpleNamespace
 from uuid import uuid4
@@ -12,12 +12,13 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import event, select
 
-from app import runtime_stream, worker
+from app import runtime_stream, security, worker
 from app.adapters.douyinlive import CommentCandidate, RoomProbe, RoomStatus
 from app.adapters.minimax import AudioResult
 from app.config import Settings
 from app.db import as_utc, reserve_sqlite_writer, utc_now
 from app.main import create_app
+from app.models import AuthSession, User
 from app.provision import main as provision_command
 from app.runtime_models import CommentEvent, DeviceSignal, LiveIncident, LiveSession, PlaybackReceipt, PlaybackTask
 from test_runtime import PREFIX, data, login, send
@@ -75,6 +76,79 @@ def provision(client, *, mode="attended"):
         "room_id": room["id"], "device_id": installation["id"], "mode": mode,
     }), 201)
     return android, device, created["id"]
+
+
+@pytest.mark.parametrize("device_login", ["controller", "separate"])
+def test_real_source_heartbeat_keeps_controller_deadline_on_wire_and_in_database(real_source_client, monkeypatch, device_login):
+    client = real_source_client
+    android, device, scene_id = provision(client)
+    state = client.app.state
+    sessions = state.session_factory
+    clock = utc_now().replace(microsecond=0)
+    cutoff = clock + timedelta(seconds=3)
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(clock.timestamp(), tz)
+
+    monkeypatch.setattr(runtime_stream, "datetime", FrozenDateTime)
+    monkeypatch.setattr(worker, "utc_now", lambda: clock)
+    monkeypatch.setattr(security, "utc_now", lambda: clock)
+    with sessions.begin() as db:
+        scene = db.get(LiveSession, scene_id)
+        controller_id, device_id = scene.controller_session_id, scene.device_id
+        controller = db.get(AuthSession, controller_id)
+        controller.expires_at = cutoff
+        if device_login == "separate":
+            second_login = AuthSession(user_id=controller.user_id, workspace_id=controller.workspace_id,
+                                       audience=controller.audience, credential_version=controller.credential_version,
+                                       refresh_digest=security.opaque_digest(str(uuid4())), expires_at=clock + timedelta(minutes=5))
+            db.add(second_login)
+            db.flush()
+            other_login_token, _ = security.issue_access(state.settings, db.get(User, second_login.user_id), second_login)
+    if device_login == "separate":
+        device = data(send(client, "POST", f"/app/installations/{device_id}/token", other_login_token))["device_token"]
+
+    controls = f"/app/sessions/{scene_id}/controls"
+    heartbeat = {"v": 1, "type": "heartbeat", "payload": {"usb_ready": True, "route": "USB"}}
+    with client.websocket_connect(PREFIX + "/devices/stream", headers={"Authorization": f"Bearer {device}"}) as stream:
+        stream.send_json({**heartbeat, "type": "hello"})
+        assert stream.receive_json()["payload"]["status"] == "idle"
+        data(send(client, "POST", controls, android, {"action": "start", "expected_generation": 0}), 202)
+        assert stream.receive_json()["payload"]["status"] == "starting"
+        subscription = worker.claim_source(sessions)
+        assert worker.maintain_source(sessions, subscription, PLATFORM_SESSION_ID)
+        started = stream.receive_json()
+        assert started["payload"]["status"] == "active" and started["payload"]["remaining_ms"] == 3000
+
+        stream.send_json(heartbeat)
+        renewed = stream.receive_json()
+        assert renewed["type"] == "lease" and renewed["lease_id"] == started["lease_id"]
+        assert renewed["payload"]["remaining_ms"] == 3000
+        with sessions() as db:
+            assert as_utc(db.get(LiveSession, scene_id).lease_expires_at) == cutoff
+
+        if device_login == "separate":
+            worker.record_comment(sessions, subscription, candidate("before-controller-expiry", clock))
+            task = worker.claim_generation(sessions, "reply")
+            worker.finish_generation(sessions, task, state.runtime_media, audio=sample_audio())
+            play = stream.receive_json()
+            assert play["type"] == "play" and play["task_id"] == task.task_id
+            media = f"/devices/media/{task.task_id}?task_id={task.task_id}"
+            assert send(client, "GET", media, device).status_code == 200
+            # Even a legacy lease with a later deadline cannot authorize this device after its controller expires.
+            with sessions.begin() as db:
+                clock = cutoff - timedelta(seconds=1)
+                db.get(AuthSession, controller_id).expires_at = clock
+            stream.send_json(heartbeat)
+            cancelled = stream.receive_json()
+            assert cancelled["type"] == "cancel" and cancelled["lease_id"] is None
+            assert cancelled["payload"]["remaining_ms"] == 0
+            assert cancelled["payload"]["status_reason_code"] == "authorization_revoked"
+            assert send(client, "GET", media, device).status_code == 404
+            with sessions() as db:
+                assert db.get(LiveSession, scene_id).status == "paused"
 
 
 def candidate(message_id, source_at, text=QUESTION):

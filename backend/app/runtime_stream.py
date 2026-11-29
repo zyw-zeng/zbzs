@@ -11,7 +11,7 @@ from .db import reserve_sqlite_writer
 from .models import Installation
 from .narration_runtime import current_task_content, disable_narration, finish_sentence, prepare_sentence, task_voice_available
 from .reply_decisions import protected_comment_reason
-from .runtime import (OCCUPIED, SIGNAL_TIMEOUT, expire_active, fixture_audio, id_value, incident, invalidate,
+from .runtime import (OCCUPIED, SIGNAL_TIMEOUT, controller_valid_until, expire_active, fixture_audio, id_value, incident, invalidate,
                       lease_deadline, room_grant, stamp, transfer_protection_active)
 from .runtime_contracts import (AUDIO_FOCUS_INTERRUPTION_CODES, TERMINAL_RECEIPT_STATUSES, VOICE_DISABLED,
                                 allows_receipt, safe_receipt_error_code, safe_status_reason_code, utc)
@@ -129,7 +129,7 @@ def next_play(db, row, signal, now, media):
     }, dispatched_at
 
 
-def tick(app, token, connection_id, incoming, marker):
+def tick(app, token, connection_id, incoming, marker, previous_auth_until=None):
     received_at = datetime.now(UTC)
     with app.state.session_factory() as db:
         reserve_sqlite_writer(db)
@@ -168,6 +168,7 @@ def tick(app, token, connection_id, incoming, marker):
         ).with_for_update())
         # A queued heartbeat keeps its original timestamp and cannot renew a lease that expired while locking.
         now = datetime.now(UTC)
+        lease_changed = False
         if row:
             expire_active(db, row, now)
         if (row and row.status == "stopping" and not transfer_protection_active(row, now)
@@ -175,8 +176,10 @@ def tick(app, token, connection_id, incoming, marker):
             row.status, row.stop_confirmation, row.ended_at, row.lease_expires_at = "ended", "device_ack", now, None
         if row and row.status == "active" and row.mode == "attended":
             grant = room_grant(db, row, now)
+            control_until = controller_valid_until(db, row, now)
+            device_until = actor.authenticated_until
             reason = None
-            if not grant or not grant.allow_playback:
+            if not grant or not grant.allow_playback or control_until is None or device_until <= now:
                 reason = "authorization_revoked"
             elif replaced:
                 reason = "device_reconnected"
@@ -210,8 +213,16 @@ def tick(app, token, connection_id, incoming, marker):
             if reason:
                 invalidate(db, row, "paused", reason=reason)
                 incident(db, row, reason, now)
-            elif fresh:
-                row.lease_expires_at = lease_deadline(now, actor.valid_until, grant, row.source_expires_at)
+            else:
+                before = utc(row.lease_expires_at)
+                maximum = lease_deadline(now, actor.valid_until, grant, row.source_expires_at,
+                                         auth_expires_at=min(control_until, device_until))
+                # A verified rotation may cross the old credential's cutoff without renewing USB freshness.
+                timely_rotation = previous_auth_until is not None and before == previous_auth_until < maximum
+                after = maximum if fresh or timely_rotation else min(before, maximum)
+                lease_changed = after != before
+                if lease_changed:
+                    row.lease_expires_at = after
         if kind == "playback_ack":
             acknowledge(db, row, device_id, incoming, received_at)
             now = datetime.now(UTC)
@@ -238,7 +249,7 @@ def tick(app, token, connection_id, incoming, marker):
                     "remaining_ms": lease_ms, "server_time": stamp(now), "last_seq": last_seq,
                 },
             })
-        elif fresh:
+        elif fresh or lease_changed:
             messages.append({"v": 1, "type": "lease" if lease_ms else "heartbeat_ack",
                              "session_id": current[0], "generation": current[1],
                              "lease_id": current[3], "payload": {"remaining_ms": lease_ms, "server_time": stamp(now)}})
@@ -277,6 +288,7 @@ def renew_token(app, previous, replacement):
             for field in ("installation_id", "user_id", "workspace_id", "session_id")
         ):
             raise ApiError(401, "device_renewal_mismatch", "设备令牌与当前连接不匹配。")
+        return old.authenticated_until
 
 
 @stream_router.websocket("/devices/stream")
@@ -307,16 +319,18 @@ async def device_stream(socket: WebSocket):
             elif marker is None:
                 await socket.close(4408)
                 break
+            previous_auth_until = None
             if incoming and incoming.get("type") == "renew":
                 payload = incoming.get("payload")
                 replacement = payload.get("device_token") if isinstance(payload, dict) else None
                 if not isinstance(replacement, str) or len(replacement) > 4096:
                     await socket.close(4400)
                     break
-                await run_in_threadpool(renew_token, socket.app, token, replacement)
+                previous_auth_until = await run_in_threadpool(renew_token, socket.app, token, replacement)
                 token = replacement
+            messages, marker = await run_in_threadpool(tick, socket.app, token, connected, incoming, marker, previous_auth_until)
+            if previous_auth_until is not None:
                 await socket.send_json({"v": 1, "type": "renewed", "payload": {"server_time": stamp(datetime.now(UTC))}})
-            messages, marker = await run_in_threadpool(tick, socket.app, token, connected, incoming, marker)
             for message in messages:
                 await socket.send_json(message)
     except (WebSocketDisconnect, RuntimeError):
