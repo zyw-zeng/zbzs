@@ -1,0 +1,317 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="抖音无人直播助手的完整技术设计、方案比选与开发路线，覆盖用户鉴权、真实弹幕、智能体、语音和终端。">
+  <title>抖音无人直播助手 · 技术设计与开发路线</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --paper: #f3f4ed;
+      --card: #fcfcf8;
+      --ink: #202820;
+      --muted: #4d5b50;
+      --line: #d7ddd0;
+      --accent: #1d5b41;
+      --forest: #132d23;
+      --light: #e6f1df;
+      --amber: #faf0d8;
+      --font: "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    html { scroll-padding-top: 6rem; }
+    body { margin: 0; background: var(--paper); color: var(--ink); font: 16px/1.75 var(--font); }
+    a { color: var(--accent); text-underline-offset: .22em; }
+    a:hover { text-decoration-thickness: 2px; }
+    a:focus-visible { outline: 2px solid currentColor; outline-offset: 4px; border-radius: 2px; }
+    h1, h2, h3, p, dl, ol, ul { margin-top: 0; }
+    h1, h2, h3 { line-height: 1.25; }
+    h2 { font-size: clamp(1.7rem, 4vw, 2.6rem); margin-bottom: .65rem; letter-spacing: -.03em; }
+    h3 { font-size: 1.16rem; margin-bottom: .55rem; }
+    p, ul, ol, dl { margin-bottom: 0; }
+    code { font: .88em Consolas, monospace; overflow-wrap: anywhere; }
+    .wrap { width: min(1136px, calc(100% - 72px)); margin-inline: auto; }
+    .nav { position: sticky; top: 0; z-index: 2; background: var(--card); border-bottom: 1px solid var(--line); }
+    .nav .wrap { display: flex; align-items: center; justify-content: space-between; gap: 1rem; min-height: 64px; }
+    .nav a { color: var(--ink); text-decoration: none; }
+    .nav a:hover { text-decoration: underline; }
+    .brand { font-weight: 750; }
+    .links { display: flex; flex-wrap: wrap; column-gap: clamp(.8rem, 2vw, 2rem); row-gap: .1rem; list-style: none; padding: 0; font-size: .88rem; }
+    .hero { background: var(--forest); color: #fcfcf4; padding: clamp(2.7rem, 7vw, 5.75rem) 0; }
+    .hero .wrap { display: grid; grid-template-columns: 1.65fr 1fr; gap: clamp(1.75rem, 6vw, 6rem); align-items: end; }
+    .meta { color: #caddc9; font-size: .9rem; margin-bottom: 1.35rem; }
+    h1 { font-size: clamp(2.5rem, 5.6vw, 4.7rem); margin-bottom: 1.1rem; letter-spacing: -.045em; }
+    h1 span { display: block; font-size: .43em; margin-top: .26em; }
+    .hero .intro { max-width: 40rem; color: #e4ebe0; }
+    .action { display: inline-block; margin-top: 1.55rem; padding: .54rem 1rem; border: 1px solid #aec6ae; border-radius: 6px; color: #f4f8ed; font-size: .92rem; }
+    .hero-note { border-left: 1px solid #7b9b85; padding-left: 1.35rem; }
+    .hero-note div + div { border-top: 1px solid #527363; margin-top: 1rem; padding-top: 1rem; }
+    .hero-note dt { color: #c5ddc2; font-size: .83rem; font-weight: 700; margin-bottom: .2rem; }
+    .hero-note dd { margin: 0; }
+    main section { padding: clamp(2.6rem, 6vw, 4.65rem) 0; border-bottom: 1px solid var(--line); }
+    .lede { color: var(--muted); max-width: 820px; margin-bottom: 1.5rem; }
+    .grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+    .grid.four { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    .grid.timeline { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .subnote { margin-top: .65rem; color: var(--muted); }
+    .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 1.25rem; min-width: 0; }
+    .card p, .card ul { color: var(--muted); }
+    .card ul { padding-left: 1.2em; }
+    .note { margin-top: 1.15rem; padding: .85rem 1rem; background: var(--light); border-left: 4px solid #4d8261; border-radius: 0 6px 6px 0; }
+    .note.warn { background: var(--amber); border-color: #986514; }
+    .flow { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 22px; padding: 0; list-style: none; margin-bottom: 1rem; }
+    .flow li { position: relative; background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: .8rem .85rem; min-width: 0; }
+    .flow li:not(:last-child)::after { content: "→"; position: absolute; right: -18px; top: 50%; transform: translateY(-50%); color: var(--accent); }
+    .flow strong { display: block; font-size: .96rem; }
+    .flow small { display: block; color: var(--muted); line-height: 1.6; margin-top: .25rem; }
+    .split { display: grid; grid-template-columns: 1.45fr 1fr; gap: 14px; align-items: stretch; }
+    .subsection { margin-top: 1.7rem; }
+    .test-steps { padding-left: 1.4rem; }
+    .test-steps li + li { margin-top: .45rem; }
+    .protocol dt { color: var(--accent); font-weight: 700; }
+    .protocol dd { color: var(--muted); margin: .2rem 0 1rem; }
+    .protocol dd:last-child { margin-bottom: 0; }
+    .table { overflow-x: auto; border: 1px solid var(--line); border-radius: 12px; background: var(--card); }
+    table { width: 100%; border-collapse: collapse; text-align: left; }
+    th, td { padding: .72rem 1.05rem; vertical-align: top; }
+    thead { background: var(--light); }
+    tbody tr + tr { border-top: 1px solid var(--line); }
+    tbody td { color: var(--muted); }
+    tbody th { width: 15%; white-space: nowrap; }
+    tbody td:nth-child(2) { width: 32%; color: var(--ink); }
+    .phase { border-top: 4px solid var(--accent); display: flex; flex-direction: column; }
+    .phase .acceptance { margin-top: 1rem; padding-top: .8rem; border-top: 1px solid var(--line); }
+    .references { display: flex; flex-wrap: wrap; gap: .45rem 1.5rem; padding: 0; list-style: none; }
+    footer { padding: 1.4rem 0 2.4rem; color: var(--muted); font-size: .9rem; }
+    @media (max-width: 760px) {
+      .wrap { width: calc(100% - 36px); }
+      .hero .wrap, .grid, .grid.four, .grid.timeline, .split { grid-template-columns: 1fr; }
+      .flow { grid-template-columns: 1fr; gap: 18px; }
+      .flow li:not(:last-child)::after { content: "↓"; left: 1rem; right: auto; top: auto; bottom: -21px; transform: none; }
+      .nav .wrap { flex-wrap: wrap; gap: .2rem .75rem; padding-block: .5rem; }
+      th, td { padding: .65rem; }
+      thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+      table, tbody, tbody tr, tbody th, tbody td { display: block; }
+      tbody th, tbody td:nth-child(2) { width: auto; }
+      tbody th { background: var(--light); }
+      tbody td:nth-child(2) { padding-bottom: 0; font-weight: 650; }
+      td[data-label]::before { content: attr(data-label); display: block; color: var(--accent); font-size: .78rem; font-weight: 750; }
+    }
+    @media print {
+      html { scroll-padding-top: 0; }
+      body, .hero, .card { background: #fff; color: #111; }
+      .nav, .action { display: none; }
+      .wrap { width: 100%; }
+      .hero { padding: .5rem 0 1rem; }
+      .hero .intro, .hero-note dt, .meta { color: #333; }
+      main section { padding: 1rem 0; }
+      h1 { font-size: 2rem; }
+      h2 { font-size: 1.4rem; }
+      h2, h3 { break-after: avoid; }
+      .card, tr { break-inside: avoid; }
+    }
+  </style>
+</head>
+<body>
+  <nav class="nav" aria-label="页面目录">
+    <div class="wrap">
+      <a class="brand" href="#top">抖音无人直播助手</a>
+      <ul class="links">
+        <li><a href="#product">产品方向</a></li>
+        <li><a href="#access">真实弹幕</a></li>
+        <li><a href="#system">系统架构</a></li>
+        <li><a href="#choices">技术选型</a></li>
+        <li><a href="#roadmap">开发路线</a></li>
+        <li><a href="#business">部署运营</a></li>
+      </ul>
+    </div>
+  </nav>
+
+  <header class="hero" id="top">
+    <div class="wrap">
+      <div>
+        <p class="meta">2026-11-29 · 技术设计</p>
+        <h1>抖音无人直播助手<span>真实弹幕驱动的自动讲解和语音互动</span></h1>
+        <p class="intro">观众在抖音直播间提问，系统根据获准的真实弹幕和已审资料自动语音回答，再继续本场讲解。平台直接开通商户账号，商户在 Android 配置并控制助播，在 Web 查看自己的报表。</p>
+        <a class="action" href="android-live-assistant-prototype.zh-CN.html">打开交互原型</a>
+        <a class="action" href="live-assistant-product-design.zh-CN.md">查看多端设计文档</a>
+        <a class="action" href="douyinlive-backend-development.zh-CN.md">查看 Markdown 技术文档</a>
+      </div>
+      <dl class="hero-note">
+        <div><dt>产品链路</dt><dd>Android 登录和配置 → 真实弹幕 → 受控回复 → USB 播报 → Android 接管与 Web 复盘。</dd></div>
+        <div><dt>无人值守上线</dt><dd>单独确认平台许可、直播画面与有效停播，全部通过后开启。</dd></div>
+      </dl>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section id="product" aria-labelledby="product-title">
+      <h2 id="product-title">产品方向</h2>
+      <p class="lede">首站选有固定样品和高频问答的一家品牌或门店。先覆盖规格、使用方式、型号区别等 20–30 条已审问答，试点限定一个商户账号、一个房间、一部 Android 手机和一套 USB 硬件。</p>
+      <div class="grid four">
+        <article class="card"><h3>影子模式</h3><p>真弹幕进入系统。商户在 Android 查看拟回复和依据，播报关闭。</p></article>
+        <article class="card"><h3>值守自动互动</h3><p>合格问题直接语音播出。真人值守，运营处理异常和未知问题。</p></article>
+        <article class="card"><h3>远程值守</h3><p>系统接管已配置的讲解与答疑。商户通过 Web 查看自有场次，在获准的 Android 端停止或接管。</p></article>
+        <article class="card"><h3>无人值守</h3><p>单独批准账号、场景、画面和值守要求。验证自动停声及获准的整场停播。</p></article>
+      </div>
+      <p class="note"><strong>首版验收</strong>　真实抖音弹幕触发自动语音，观众侧实际听到。离线验证和影子模式先用于排查链路和质量。</p>
+    </section>
+
+    <section id="session" aria-labelledby="session-title">
+      <h2 id="session-title">一场直播怎么运行</h2>
+      <div class="grid">
+        <article class="card"><h3>开播前 · 配置</h3><p>平台管理员开通商户账号。商户在 Android 登录，选择获准房间，配置 FAQ 和语音并检查 USB。授权人员在抖音 App 开播，确认观众侧采音后在 Android 启动助播。</p></article>
+        <article class="card"><h3>直播中 · 讲解和回答</h3><p>弹幕命中知识库时在句末切入短回复，答完从下一段恢复。未知问题转人工，商户在 Android 暂停、恢复或接管。</p></article>
+        <article class="card"><h3>异常和结束 · 停止与复盘</h3><p>权限失效、设备掉线、路由改变或下播时停止送音，旧任务失效。商户在 Android 结束助播，授权人员在抖音 App 下播，Web 查看复盘。</p></article>
+      </div>
+      <p class="note">观众问“这款能不能折叠？”，系统按当前展示款的审核规格回答后继续讲解。款式不明时由场控确认，或跳过该问题。</p>
+      <p class="subnote">画面首版使用实物演示或已获准画面。数字人、自动画面切换和自动开关播分别验证权限及音画入流。适用的 AI 音视频内容按规则标识。 <a href="https://www.nrta.gov.cn/art/2025/3/14/art_113_70340.html">生成合成内容标识办法</a></p>
+    </section>
+
+    <section id="access" aria-labelledby="access-title">
+      <h2 id="access-title">真实弹幕接入</h2>
+      <p class="lede"><strong>douyinLive v2.3.2</strong> 作为独立第三方服务接入 Datahub。后端接收获准房间的真实文本评论，按平台场次归档并驱动直播回复。</p>
+      <div class="split">
+        <article class="card"><h3>独立服务接入</h3><p>手机用抖音开播。边缘主机运行 douyinLive 和 Datahub，后端以已鉴权的 WebSocket 订阅，将评论、时间与场次写入统一事件。</p><p class="subnote"><a href="https://github.com/jwwsjlm/douyinLive/releases/tag/v2.3.2">固定验证版本</a> · <a href="https://github.com/jwwsjlm/douyinLive/blob/v2.3.2/docs/websocket-client.md">WebSocket 消息文档</a></p></article>
+        <article class="card"><h3>官方接入参考</h3><p>正式运营按平台批准范围确认数据来源、自动语音及直播形态。官方玩法的 HTTP 回调只服务获批玩法。</p><p class="subnote"><a href="https://developer.open-douyin.com/docs/resource/zh-CN/interaction/develop/douyincloud/guide">官方玩法云接入指南</a></p></article>
+      </div>
+
+      <h3 class="subsection">douyinLive 接收约定</h3>
+      <div class="table">
+        <table aria-label="douyinLive 接口约定">
+          <thead><tr><th scope="col">数据</th><th scope="col">来源字段</th><th scope="col">接收端处理</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">实时接口</th><td><code>ws://127.0.0.1:1088/ws/{直播间标识}</code></td><td>后端发起本机订阅，HTTP 健康接口用于诊断。</td></tr>
+            <tr><th scope="row">文本评论</th><td><code>method=WebcastChatMessage</code>、<code>content</code></td><td>提取非空文本，记录来源、房间、场次、可用消息 ID 与接收时间。</td></tr>
+            <tr><th scope="row">房间状态</th><td><code>type=system</code>、<code>event=live_status</code></td><td>状态单独记录。收到 <code>ROOM_ONLINE</code> 后核对当前平台场次，确认同场后接收评论。</td></tr>
+            <tr><th scope="row">断线与换场</th><td>连接状态、当前场次、消息 ID</td><td>断线退避重连，按场次和可靠消息 ID 去重，重新开播按新场次处理。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note">平台场次、下游连接和业务会话分别维护。连接异常时暂停消费与自动播报，恢复后先核对场次和授权。 <a href="douyinlive-backend-development.zh-CN.md">事件契约与会话设计</a></p>
+
+      <h3 class="subsection">其他入口与合作条件</h3>
+      <div class="table">
+        <table aria-label="弹幕接入合作候选">
+          <thead><tr><th scope="col">候选</th><th scope="col">服务方向</th><th scope="col">对接条件</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">光圈智播</th><td>自动回评、评论管理</td><td>正式事件接口、代开发和平台允许的评论交付方式。</td></tr>
+            <tr><th scope="row">全能智播</th><td>AI 语音应答、控评互动</td><td>是否能向自有后端提供逐条事件，或仅支持成品内部使用。</td></tr>
+            <tr><th scope="row">直播中控宝／蝉妈妈</th><td>关键词互动工具／直播维度企业数据 API</td><td>可作为备选咨询。逐条实时评论、延迟和数据出站待确认。</td></tr>
+            <tr><th scope="row">官方直播中控台</th><td>界面查看和回复实时评论</td><td>用作测试对照或人工回退。界面可见与后端可用分别验证。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note">官方互动工具按应用的 <code>live_comment</code> 范围使用。以开放平台的应用准入状态为准。合作接入需明确逐条评论事件、数据用途、可测试场次和撤权方式。 <a href="https://developer.open-douyin.com/docs/resource/zh-CN/live-interactive-tools/introduction/interactive-tools-guide">互动工具接入指南</a> · <a href="https://fuwu.jinritemai.com/solutions?from=tab&amp;pageId=1">抖店服务市场</a></p>
+
+      <h3 class="subsection">用一个测试直播间验证</h3>
+      <ol class="test-steps">
+        <li><strong>准备两台手机和一台电脑。</strong> A 用自有账号正常开播，B 以获准观众身份进入，C 运行 douyinLive v2.3.2 和本机接收端。</li>
+        <li><strong>发一条带编号的真实评论。</strong> B 发 <code>验证-01-折叠</code>。核对直播间可见、douyinLive 有输出、本机接收端收到。记录版本、场次、可用事件 ID 和时间。</li>
+        <li><strong>测连续接收和恢复。</strong> 测 20 条符合授权且直播端可见的评论，建议至少 19 条唯一到达、本项目接收 P95 ≤3 秒。记下重复和乱序，验证重连时旧事件不进实时队列、下播后停止消费。</li>
+        <li><strong>验证新场隔离。</strong> 结束后重新开播，确认新评论能收到。把直播间没显示、douyinLive 未输出、后端未接收分别记录。</li>
+      </ol>
+      <p class="subnote">官方插件的私密直播调试步骤和授权服务商的联调要求见接入细则。 <a href="android-live-assistant-plan.zh-CN.md">Markdown 接入与验收</a> · <a href="https://developer.open-douyin.com/docs/resource/zh-CN/live-interactive-tools/development/ide/live-debug/">官方真机调试</a></p>
+    </section>
+
+<section id="system" aria-labelledby="system-title">
+      <h2 id="system-title">系统架构与产品模块</h2>
+      <p class="lede">平台管理员和商户使用各自账号登录 Web，进入平台管理后台或商户报表。商户使用同一账号直接登录 Android，选择授权房间，设置 FAQ、语音和 USB，并在 App 中启停助播。</p>
+      <ol class="flow" aria-label="从抖音弹幕到观众听到回复">
+        <li><strong>真实弹幕</strong><small>douyinLive 或获准事件接口</small></li>
+        <li><strong>场次与知识</strong><small>房间校验 · FAQ · 依据审查</small></li>
+        <li><strong>回复与合成</strong><small>讲解句末让位 · TTS</small></li>
+        <li><strong>播放与回送</strong><small>设备队列 · Android · UAC / MCU</small></li>
+        <li><strong>直播采音</strong><small>抖音麦克风 · 观众侧出声</small></li>
+      </ol>
+      <div class="grid">
+        <article class="card"><h3>账号与终端会话</h3><p>复用 Datahub JWT 与工作区 RBAC。服务端校验商户状态与有效期、获准房间、数据用途及当前商户终端会话。</p></article>
+        <article class="card"><h3>Android 直播助手</h3><p>选择房间，编辑讲解、FAQ 和音色，检查 USB，查看播报回执，支持启动、暂停、恢复、接管和结束助播。</p></article>
+        <article class="card"><h3>智能体与知识库</h3><p>先用已审 FAQ 和规则；组合问题再检索已发布事实，生成带依据的拟回复。证据不足、内容风险和超时进入人工或静默。</p></article>
+        <article class="card"><h3>TTS 与播放调度</h3><p>高频讲解和 FAQ 提前合成，短回复按需合成。单路排队，合格问答可在句末切入。切商品、撤权和换场后，旧任务失效。</p></article>
+        <article class="card"><h3>手机、USB 与画面</h3><p>Android 通过 AudioTrack 播到 UAC，USB 设备向 MCU 发送 <code>AUDIO_OUTPUT = 1</code>。硬件经 <code>AUDIO_INPUT = 2</code> 回送到 UAC 麦克风，抖音采音并推流。</p></article>
+        <article class="card"><h3>Web 后台与报表</h3><p>管理员创建商户账号，设定或调整有效期，停用、启用和重置密码，查看平台汇总。商户登录后查看自己的场次、播报、设备状态和复盘。</p></article>
+      </div>
+      <p class="note">账号到期、停用或重置密码时，服务端撤销会话并停止派发。在线终端收到状态后停声，失联终端按本地会话有效期停声。用户重新登录并确认开场后可恢复助播，旧任务失效。Android 也支持本机急停，真人麦由独立混音链路保留。首版由授权人员在抖音 App 独立结束直播。 <a href="https://source.android.com/docs/core/audio/usb">Android USB 音频</a></p>
+    </section>
+
+    <section id="choices" aria-labelledby="choices-title">
+      <h2 id="choices-title">技术选型</h2>
+      <p class="lede">首版按单工作区、单房间和单设备运行。替换方案按使用规模、数据要求、延迟与平台许可启用。</p>
+      <div class="table">
+        <table aria-labelledby="choices-title">
+          <thead><tr><th scope="col">模块</th><th scope="col">首版方案</th><th scope="col">备选及使用条件</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Web 管理与报表</th><td data-label="首版">复用 Datahub ES modules、Hash 路由和 REST。平台管理商户并查看汇总，商户查询自己的报表</td><td data-label="备选">SSE 用于细粒度实时更新。独立 SaaS 后台或复杂组件可用 Vue 3 + TypeScript + Vite。</td></tr>
+            <tr><th scope="row">用户鉴权</th><td data-label="首版">Datahub JWT 和直播工作区 RBAC。校验商户状态与有效期，Android 使用同一商户账号并建立终端会话</td><td data-label="备选">独立 Web 使用 HttpOnly Cookie 会话时加入 CSRF 防护。企业客户接入 OIDC、SSO 与 MFA。</td></tr>
+            <tr><th scope="row">后端与任务</th><td data-label="首版">FastAPI + SQLAlchemy + Alembic，单节点 SQLite 与持久化任务</td><td data-label="备选">多人和多 worker 上 PostgreSQL。独立吞吐或消息重放有需求时评估 Redis Streams。</td></tr>
+            <tr><th scope="row">评论来源</th><td data-label="首版">获准房间的 douyinLive v2.3.2 + 本机 WebSocket</td><td data-label="备选">官方或获准服务商适配同一事件契约，按资质、字段、授权期限和协议选择。</td></tr>
+            <tr><th scope="row">直播智能体</th><td data-label="首版">已审 FAQ + 规则；后续接单步检索改写</td><td data-label="备选">直调模型便于控制延迟。扣子工作流便于运营编排。本地模型适合严格的数据出站要求。 <a href="https://docs.coze.cn/developer_guides_workflow_run">扣子工作流 API</a></td></tr>
+            <tr><th scope="row">语音合成</th><td data-label="首版">预生成话术 + MiniMax HTTP 动态短句；Android 离线音色或预置音频降级</td><td data-label="备选">首音耗时成为瓶颈时考虑火山双向流式。对离线和数据本地有要求时评估端侧合成。 <a href="https://platform.minimax.io/docs/api-reference/speech-t2a-http">MiniMax</a> · <a href="https://docs.volcengine.com/docs/doubao-voice/bidirectional-streaming-text-to-speech-websocket?lang=zh">火山引擎</a></td></tr>
+            <tr><th scope="row">终端与推流</th><td data-label="首版">Kotlin 和 Compose。Android 管理直播设置、USB 和助播，WSS 接收任务，HTTPS 下载音频，手机抖音拍摄</td><td data-label="备选">同机音频受限时用第二台 Android 或 PC 播放，加声卡回输。多机位与素材统一由获准的直播伴侣采集。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="subnote">直播接口使用 <code>/api/v1/live</code> 前缀。平台管理接口负责开户、有效期、停用、启用、密码重置与统计。商户 Web 查询自有报表，Android 管理房间、FAQ、语音和助播，终端会话用于领取任务、下载媒体并回传状态。 <a href="douyinlive-backend-development.zh-CN.md">技术设计与开发路线</a></p>
+    </section>
+
+<section id="roadmap" aria-labelledby="roadmap-title">
+      <h2 id="roadmap-title">开发路线与验收</h2>
+      <p class="lede">G0 与后端领域设计可并行。P0 在恢复 Android 与硬件开发后实施。P1 交付首个端到端版本，之后逐步加入智能体、远程运营和获准的无人值守。</p>
+      <div class="grid timeline">
+        <article class="card phase">
+          <h3>G0 · 弹幕接收</h3>
+          <p>固定 douyinLive 版本、配置、事件契约和日志。在自有获准的场次对接真实文本评论。</p>
+          <p class="acceptance"><strong>验收</strong>　核对评论正文、接收时间、重连和换场。正式接入按授权范围启用。</p>
+        </article>
+        <article class="card phase">
+          <h3>P0 · 管理员与终端基础</h3>
+          <p>交付商户开户和资格管理、Android 登录后的终端登记、USB 路由及本机急停。</p>
+          <p class="acceptance"><strong>验收</strong>　验证开户、有效期、停用、启用、密码重置及会话撤销。离线检查回送、本地回录、插拔、供电和后台播放。</p>
+        </article>
+        <article class="card phase">
+          <h3>P1 · 真弹幕 MVP</h3>
+          <p>交付平台运营统计、商户 Web 自有报表，以及 Android 房间、FAQ、语音和助播控制。先开启影子模式，再开放值守自动互动。</p>
+          <p class="acceptance"><strong>验收</strong>　Android 启停助播，观众听到真实评论触发的回答并恢复讲解。覆盖跨商户隔离、任务过期与重复播放。</p>
+        </article>
+        <article class="card phase">
+          <h3>P2 · 自动互动试点</h3>
+          <p>上线受控检索和智能体改写、音色降级、告警和场次复盘。</p>
+          <p class="acceptance"><strong>验收</strong>　多场核对引用依据、语音延迟和失败降级。覆盖模型超时、USB 掉线和授权撤销。</p>
+        </article>
+        <article class="card phase">
+          <h3>P3 · 远程与无人值守</h3>
+          <p>支持多直播间和独立 worker。按平台许可加入自动讲解、Web 远程巡检、授权 Android 接管与有效停播。</p>
+          <p class="acceptance"><strong>验收</strong>　按账号、类目、画面和运行方式开启。演练失联、断电、自动停声和整场停播。</p>
+        </article>
+      </div>
+      <p class="note">试点目标按路径测量。预缓存 FAQ 从事件入站到开始送音 P95 ≤3 秒，观众侧可听 P95 ≤8 秒并按分发链路校准。动态生成单设预算。本机急停目标 ≤2 秒，过期任务补播目标为 0。</p>
+    </section>
+
+<section id="business" aria-labelledby="business-title">
+      <h2 id="business-title">部署与运营</h2>
+      <div class="grid">
+        <article class="card"><h3>单点部署</h3><p>边缘主机运行 Datahub 和 douyinLive，采集服务仅开放本机或私网。现场准备回输硬件、监看终端和人工接管入口。</p></article>
+        <article class="card"><h3>多房间部署</h3><p>集中保存账号、知识、审计和配额。边缘进程维护评论源连接，按商户和房间校验终端会话。按工作区统计 TTS 和存储成本。</p></article>
+        <article class="card"><h3>数据与发布</h3><p>控制评论字段、模型出站与留存期限。权限撤销停止接收和播报。上线前确认 AI 标识、直播画面、值守与停播要求。</p></article>
+      </div>
+      <p class="subnote"><a href="https://trust.douyin.com/article/2781758768696590?channel=safety&amp;enter_from=channel_page">抖音直播治理公告</a> · <a href="https://www.nrta.gov.cn/art/2025/3/14/art_113_70340.html">生成合成内容标识办法</a></p>
+    </section>
+
+    <section id="references" aria-labelledby="references-title">
+      <h2 id="references-title">来源与详细方案</h2>
+      <ul class="references">
+        <li><a href="douyinlive-backend-development.zh-CN.md">技术设计与开发路线 · Markdown</a></li>
+        <li><a href="android-live-assistant-plan.zh-CN.md">产品范围与弹幕接入细则 · Markdown</a></li>
+        <li><a href="https://developer.open-douyin.com/docs/resource/zh-CN/live-interactive-tools/development/tutorial">抖音手机端开发指南</a></li>
+        <li><a href="https://developer.open-douyin.com/forum/bulletin/post/65558bc1a19da9c4b64cc615">旧评论接口回收通知</a></li>
+        <li><a href="https://developer.open-douyin.com/docs/resource/zh-CN/live-interactive-tools/development/douyin-cloud/live-interaction-guide-dycloud/">互动工具抖音云指南</a></li>
+        <li><a href="https://www.samr.gov.cn/zw/zfxxgk/fdzdgknr/fgs/art/2026/art_ce66ea61fcec4583b5dbd677f470088b.html">直播电商监督管理办法</a></li>
+      </ul>
+    </section>
+  </main>
+
+  <footer class="wrap">抖音无人直播助手 · 技术设计 · 2026-11-29</footer>
+</body>
+</html>

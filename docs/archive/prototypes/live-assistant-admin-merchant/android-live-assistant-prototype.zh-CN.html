@@ -1,0 +1,1486 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>直播助手 · 多端原型</title>
+<meta name="description" content="管理员创建和管理直播用户并分析运行数据。直播用户可独立登录 Android 操控助播。">
+<style>
+  :root {
+    color-scheme: light;
+    --bg: #f2f6f3;
+    --ink: #182f29;
+    --muted: #50645b;
+    --line: #dae5de;
+    --surface: #fff;
+    --accent: #175a42;
+    --mint: #def2e4;
+    --soft: #eef7f0;
+    --caution: #824a14;
+    --sans: "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+  }
+  *, *::before, *::after { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.58 var(--sans); }
+  h1, h2, p, dl, dd { margin: 0; }
+  h1, h2 { line-height: 1.23; }
+  button, input, select { font: inherit; }
+  button { cursor: pointer; }
+  button:disabled { cursor: default; opacity: .55; }
+  a { color: var(--accent); text-underline-offset: .22em; }
+  :focus-visible { outline: 3px solid #438163; outline-offset: 3px; }
+  .web-wrap { width: min(1140px, calc(100% - 48px)); margin-inline: auto; }
+  .web-header { background: #fff; border-bottom: 1px solid var(--line); }
+  .web-header .web-wrap { min-height: 62px; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .web-brand { display: inline-flex; align-items: center; gap: 9px; color: var(--ink); font-weight: 760; text-decoration: none; }
+  .web-brand-mark { width: 32px; height: 32px; flex: none; display: grid; place-items: center; border-radius: 8px; background: var(--ink); color: #b9edcd; }
+  .web-brand-mark svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+  .web-header-right { display: flex; align-items: center; gap: 11px; }
+  .web-header-right > span { color: var(--muted); font-size: 12px; }
+  .web-btn { min-height: 39px; padding: 7px 13px; display: inline-flex; align-items: center; justify-content: center; border: 1px solid #c8dacd; border-radius: 7px; background: #fff; color: var(--ink); font-weight: 700; text-decoration: none; white-space: nowrap; }
+  .web-btn:hover { background: var(--soft); }
+  .web-btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .web-btn.primary:hover { background: #104b36; }
+  .web-btn.small { min-height: 32px; padding: 4px 9px; font-size: 12px; }
+  .web-demo { display: inline-flex; color: #79603a; background: #fcf1de; border-radius: 5px; padding: 3px 7px; font-size: 11px; white-space: nowrap; }
+  .login-area { padding: clamp(24px, 6vw, 77px) 0; }
+  .login-frame { display: grid; grid-template-columns: minmax(0, .95fr) minmax(0, 1.05fr); align-items: stretch; max-width: 925px; margin: auto; border: 1px solid var(--line); border-radius: 15px; overflow: hidden; background: #fff; box-shadow: 0 18px 65px #1f472511; }
+  .login-intro { background: #15382d; color: #f4fbf5; padding: clamp(20px, 4vw, 42px); }
+  .login-intro h2 { font-size: clamp(27px, 4vw, 40px); max-width: 13em; letter-spacing: -.055em; }
+  .login-intro>p { margin-top: 13px; color: #c5ddd0; max-width: 24em; }
+  .login-access { display: grid; gap: 0; margin-top: 25px; }
+  .login-access>div { display: grid; grid-template-columns: 5.5em 1fr; align-items: center; gap: 8px; border-top: 1px solid #386152; padding: 10px 0; }
+  .login-access dt { font-weight: 720; }
+  .login-access dd { color: #d4e4d9; font-size: 12px; }
+  .login-content { padding: clamp(20px, 4vw, 41px); }
+  .login-content h1 { font-size: 28px; letter-spacing: -.045em; }
+  .login-content>p { margin-top: 5px; color: var(--muted); }
+  .login-form { margin-top: 17px; display: grid; gap: 11px; }
+  .login-form label { display: grid; gap: 4px; font-weight: 640; }
+  .login-form input, .filter-date select { width: 100%; border: 1px solid #c8d9cc; background: #f8fbf8; color: var(--ink); border-radius: 7px; min-height: 40px; padding: 7px 9px; }
+  .login-form .primary { margin-top: 3px; }
+  .login-error { color: #9e3830; font-size: 13px; }
+  .demo-accounts { border-top: 1px solid var(--line); margin-top: 17px; padding-top: 12px; }
+  .demo-accounts p { color: var(--muted); font-size: 12px; margin-bottom: 7px; }
+  .demo-accounts div { display: flex; flex-wrap: wrap; gap: 5px; }
+  .web-dashboard { padding: 27px 0 38px; }
+  .data-heading { display: flex; align-items: end; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+  .data-heading h1 { font-size: clamp(28px, 4vw, 40px); font-weight: 760; letter-spacing: -.05em; }
+  .data-heading p { color: var(--muted); margin-top: 5px; }
+  .filter-date { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 12px; white-space: nowrap; }
+  .filter-date select { min-height: 35px; width: auto; color: var(--ink); font-size: 13px; padding: 4px 6px; }
+  .panel { border: 1px solid var(--line); border-radius: 11px; background: #fff; min-width: 0; }
+  .data-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 12px; }
+  .data-metric { padding: 13px 14px; }
+  .data-metric dt { color: var(--muted); font-size: 12px; }
+  .data-metric dd { margin-top: 3px; font-size: clamp(23px, 3vw, 29px); font-weight: 755; line-height: 1.2; font-variant-numeric: tabular-nums; letter-spacing: -.04em; }
+  .data-layout { display: grid; grid-template-columns: minmax(0, 2fr) minmax(255px, .78fr); gap: 12px; align-items: start; }
+  .panel-label { min-height: 60px; padding: 13px 15px; border-bottom: 1px solid var(--line); }
+  .panel-label h2 { font-size: 17px; }
+  .panel-label p { margin-top: 3px; color: var(--muted); font-size: 12px; }
+  .table-scroll { overflow-x: auto; }
+  .data-table { border-collapse: collapse; width: 100%; min-width: 598px; text-align: left; }
+  .data-table td, .data-table th { padding: 10px 12px; vertical-align: middle; }
+  .data-table th { background: #f4f8f4; color: var(--muted); font-size: 12px; white-space: nowrap; }
+  .data-table td { border-top: 1px solid var(--line); }
+  .data-table td:first-child { font-weight: 680; }
+  .report-open { padding: 4px 2px; border: 0; background: none; color: var(--accent); text-decoration: underline; text-underline-offset: 3px; font-weight: 700; white-space: nowrap; }
+  .data-trail { padding: 5px 15px 11px; }
+  .data-trail>div { display: flex; justify-content: space-between; gap: 9px; align-items: start; padding: 9px 0; }
+  .data-trail>div+div { border-top: 1px solid var(--line); }
+  .data-trail dt { color: var(--muted); flex-shrink: 0; }
+  .data-trail dd { text-align: end; font-weight: 690; overflow-wrap: anywhere; }
+  .data-pill { display: inline-block; padding: 3px 6px; border-radius: 5px; background: var(--mint); color: #226143; font-size: 11px; font-weight: 700; white-space: nowrap; }
+  .data-pill.warn { color: var(--caution); background: #fbefdc; }
+  .data-pill.neutral { color: var(--muted); background: #eaf0ec; }
+  .report-foot { color: var(--muted); padding: 9px 15px; border-top: 1px solid var(--line); font-size: 12px; }
+  .source-foot { margin-top: 13px; color: var(--muted); font-size: 12px; }
+  .web-detail { width: min(455px, calc(100% - 24px)); border: 1px solid var(--line); border-radius: 11px; padding: 0; color: var(--ink); }
+  .web-detail::backdrop { background: #18362aa0; }
+  .web-detail .panel-label { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .admin-nav { display: flex; gap: 9px; padding-top: 14px; border-bottom: 1px solid var(--line); }
+  .admin-nav a { padding: 10px 12px; color: var(--muted); text-decoration: none; border-bottom: 3px solid transparent; white-space: nowrap; }
+  .admin-nav a[aria-current] { color: var(--accent); border-color: var(--accent); font-weight: 760; }
+  .admin-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .admin-tools input, .admin-tools select, .manage-field input { min-height: 37px; padding: 7px 9px; border: 1px solid #c8d9cc; border-radius: 7px; background: #f8fbf8; color: var(--ink); }
+  .admin-tools input { width: min(225px, 100%); }
+  .admin-tools select { max-width: 100%; }
+  #report-user { max-width: min(250px, 62vw); }
+  .admin-manage { padding: 14px 15px 16px; display: grid; gap: 12px; }
+  .manage-fields { display: grid; gap: 10px; }
+  .admin-manage .data-trail { padding: 0; }
+  .manage-field { display: grid; gap: 4px; color: var(--muted); }
+  .manage-field input { width: 100%; color: var(--ink); }
+  .manage-controls { display: flex; flex-wrap: wrap; gap: 7px; justify-content: flex-end; }
+  .manage-controls .danger, .web-btn.danger { color: #a23d35; border-color: #e9d3d0; }
+  .manage-error { color: #9e3830; font-size: 13px; }
+  .manage-secret { display: block; padding: 12px; border-radius: 7px; background: var(--soft); font: 700 21px/1.35 system-ui, sans-serif; letter-spacing: .08em; overflow-wrap: anywhere; }
+  .manage-audit { margin-top: 12px; padding: 9px; border-radius: 7px; background: var(--soft); }
+  .manage-audit summary { cursor: pointer; font-weight: 650; }
+  .manage-audit p { padding-top: 6px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+  .muted { color: var(--muted); }
+  .trend { margin-bottom: 12px; }
+  .trend-legend { display: flex; flex-wrap: wrap; gap: 8px 20px; color: var(--muted); padding: 10px 15px 0; font-size: 12px; }
+  .trend-mark { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 5px; background: #216447; }
+  .trend-mark.reply { background: #9ac8ac; }
+  .trend-chart { display: grid; grid-template-columns: repeat(var(--points), minmax(0, 1fr)); gap: 5px; padding: 10px 12px 14px; }
+  .trend-day { min-width: 0; display: grid; text-align: center; gap: 4px; color: var(--muted); font-size: 11px; }
+  .trend-bars { height: 100px; display: flex; gap: 4px; align-items: end; justify-content: center; border-bottom: 1px solid var(--line); background: repeating-linear-gradient(to top, #eef4ee 0 1px, transparent 1px 25px); }
+  .trend-bars i { display: block; width: min(24%, 18px); height: var(--level); background: #216447; border-radius: 3px 3px 0 0; }
+  .trend-bars i+i { background: #9ac8ac; }
+  .trend-day strong { font-weight: 650; color: var(--ink); }
+  #user-table .data-table { min-width: 640px; }
+  @media (max-width: 880px) { .data-layout { grid-template-columns: minmax(0, 1fr); } }
+  @media (max-width: 650px) {
+    .web-wrap { width: calc(100% - 24px); }
+    .web-header .web-wrap { flex-wrap: wrap; gap: 7px; padding-block: 7px; }
+    .web-header-right { flex-wrap: wrap; gap: 7px; }
+    .web-header-right > span:not(.web-demo) { display: none; }
+    .login-frame { grid-template-columns: 1fr; }
+    .login-intro { order: 2; }
+    .login-intro h2, .login-intro>p { display: none; }
+    .login-access { margin-top: 0; }
+    .login-access>div:first-child { border-top: 0; }
+    .data-heading { align-items: start; flex-direction: column; }
+    .data-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+    .data-metric { padding: 9px 10px; }
+  }
+</style>
+<style>
+    .android-app {
+      --android-bg: #f5f7f3;
+      --android-ink: #17352b;
+      --android-mint: #d6f0df;
+      --android-muted: #51645c;
+      --android-line: #dce6de;
+      --android-danger: #8a3335;
+      min-height: 100svh;
+      padding: 18px 12px;
+      background: #edf2ec;
+      color: var(--android-ink);
+      font-family: Roboto, "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif;
+    }
+    .android-app [hidden] { display: none !important; }
+    .android-shell {
+      box-sizing: border-box;
+      width: min(100%, 410px);
+      min-height: min(830px, calc(100svh - 36px));
+      display: flex;
+      flex-direction: column;
+      margin-inline: auto;
+      border: 5px solid #263f35;
+      border-radius: 37px;
+      background: var(--android-bg);
+      box-shadow: 0 16px 42px #17352b20;
+    }
+    .android-statusbar { display: flex; justify-content: space-between; align-items: center; padding: 15px 22px 4px; font-size: 12px; }
+    .android-view { display: flex; flex: 1 0 auto; flex-direction: column; }
+    .android-login { padding: clamp(36px, 7vh, 68px) 22px 20px; }
+    .android-app-mark { display: grid; width: 60px; height: 60px; place-items: center; margin-bottom: 19px; border-radius: 21px; background: var(--android-mint); color: var(--android-ink); }
+    .android-app-mark svg, .android-cell-icon svg, .android-chevron, .android-nav svg, .android-icon-button svg {
+      width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round;
+    }
+    .android-app-mark svg { width: 31px; height: 31px; }
+    .android-login-head h1 { margin: 0; font-size: 36px; line-height: 1.12; letter-spacing: -.045em; }
+    .android-login-head p { margin: 11px 0 28px; color: var(--android-muted); font-size: 14px; line-height: 1.55; }
+    .android-form { display: grid; gap: 8px; }
+    .android-form label { margin-top: 4px; font-size: 13px; font-weight: 700; }
+    .android-form :is(input, select, textarea), .android-room select {
+      box-sizing: border-box;
+      width: 100%;
+      min-height: 47px;
+      padding: 10px 12px;
+      border: 1px solid #bfcfc2;
+      border-radius: 12px;
+      background: #fff;
+      color: var(--android-ink);
+      font: inherit;
+      font-size: 16px;
+    }
+    .android-form textarea { resize: vertical; line-height: 1.55; }
+    .android-login .android-primary { margin-top: 13px; }
+    .android-login-footer { display: grid; justify-items: start; gap: 1px; margin-top: 13px; }
+    .android-credentials { display: flex; align-items: center; gap: 11px; margin: 0; padding: 10px 12px; border-radius: 11px; background: #e5efe7; color: var(--android-ink); font-size: 12px; }
+    .android-credentials code { font-size: 12px; }
+    .android-feedback { margin: 4px 0 0; color: var(--android-muted); font-size: 12px; line-height: 1.5; }
+    .android-feedback:empty { display: none; }
+    .android-feedback[role="alert"] { color: var(--android-danger); }
+    .android-topbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; min-height: 80px; padding: 8px 19px 10px; }
+    .android-topbar h1 { margin: 0; font-size: 28px; line-height: 1.15; letter-spacing: -.045em; }
+    .android-topbar p { margin: 0 0 4px; color: var(--android-muted); font-size: 12px; }
+    .android-topbar-back { justify-content: flex-start; padding-left: 12px; }
+    .android-icon-button { display: grid; place-items: center; width: 42px; height: 42px; padding: 0; border: 0; border-radius: 50%; background: #e7eee7; color: var(--android-ink); cursor: pointer; }
+    .android-pill { flex-shrink: 0; padding: 6px 9px; border-radius: 18px; background: #e6eee6; color: var(--android-ink); font-size: 11px; font-weight: 650; }
+    .android-pill[data-state="running"] { background: var(--android-mint); }
+    .android-pill[data-state="paused"] { background: #f5e8d8; color: #774b25; }
+    .android-content { flex: 1 0 auto; padding: 0 17px 14px; }
+    .android-room { display: grid; gap: 6px; padding: 13px; border-radius: 17px; background: var(--android-mint); }
+    .android-room label, .android-room > span { color: #3a604b; font-size: 12px; font-weight: 650; }
+    .android-room-title, .android-room-option { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .android-room-title .android-link { min-height: 27px; padding: 0 4px; font-size: 11px; }
+    .android-room-option { margin-top: 3px; padding: 6px 7px 6px 9px; border-radius: 10px; background: #eff8f0; color: var(--android-ink); font-size: 12px; }
+    .android-room-option small { display: block; margin-top: 3px; color: var(--android-muted); font-size: 10px; }
+    .android-room select { min-height: 41px; padding: 7px 8px; border-color: #9bbda8; border-radius: 10px; background-color: #f5fbf7; font-size: 14px; font-weight: 700; }
+    .android-device-lead { padding: 16px; }
+    .android-device-lead strong { font-size: 22px; overflow-wrap: anywhere; }
+    .android-device-lead small { color: var(--android-muted); font-size: 12px; }
+    .android-cell-list, .android-details, .android-speech, .android-faq-form, .android-voice { margin: 11px 0; border: 1px solid var(--android-line); border-radius: 16px; background: #fff; }
+    .android-cell { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 47px; padding: 7px 10px; border: 0; border-radius: inherit; background: transparent; color: var(--android-ink); text-align: start; font: inherit; font-size: 13px; }
+    .android-cell + .android-cell { border-top: 1px solid #e9efe9; }
+    button.android-cell { cursor: pointer; }
+    .android-cell-icon { display: grid; flex: 0 0 27px; height: 27px; place-items: center; border-radius: 8px; background: #eaf3eb; }
+    .android-cell-icon svg, .android-chevron { width: 16px; height: 16px; }
+    .android-cell small { margin-left: auto; color: var(--android-muted); font-size: 11px; text-align: end; }
+    .android-chevron { flex-shrink: 0; }
+    .android-speech, .android-faq-form, .android-voice { padding: 13px; }
+    .android-speech-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .android-speech-head h2 { margin: 0; font-size: 14px; }
+    .android-speech-head > span { color: var(--android-muted); font-size: 11px; }
+    .android-speaking { margin: 9px 0 5px; font-size: 14px; line-height: 1.55; }
+    .android-question, .android-voice p { margin: 5px 0 0; color: var(--android-muted); font-size: 12px; line-height: 1.45; }
+    .android-speech .android-link { margin: 3px 0 -4px -7px; }
+    .android-stage-note { margin: 8px 2px 0; color: var(--android-muted); font-size: 12px; line-height: 1.55; }
+    .android-live-controls { position: sticky; z-index: 2; bottom: 62px; display: grid; gap: 4px; margin-top: auto; padding: 5px 17px 8px; background: var(--android-bg); }
+    .android-live-extra, .android-inline-actions { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 8px; }
+    .android-primary, .android-outline, .android-link { box-sizing: border-box; border: 0; border-radius: 23px; background: transparent; color: var(--android-ink); font: inherit; font-size: 13px; font-weight: 700; text-align: center; text-decoration: none; cursor: pointer; }
+    .android-primary { width: 100%; min-height: 45px; padding: 9px 15px; background: var(--android-ink); color: #fff; font-size: 14px; }
+    .android-compact { width: auto; min-height: 40px; }
+    .android-primary[data-tone="pause"] { background: #e4eee5; color: var(--android-ink); box-shadow: inset 0 0 0 1px #a9c4af; }
+    .android-primary:disabled { background: #e0e9e0; color: #596d62; cursor: default; }
+    .android-link { display: inline-grid; place-items: center; min-height: 36px; padding: 4px 7px; color: #24654b; }
+    .android-link:disabled { color: #61756a; cursor: default; }
+    .android-danger { color: var(--android-danger); }
+    .android-outline { display: grid; place-items: center; width: 100%; min-height: 44px; padding: 8px 12px; border: 1px solid #baccc0; background: #f9fcf8; }
+    .android-usb-sim { margin: 13px 0 4px; }
+    .android-mine-link { margin-top: 9px; }
+    .android-details { padding: 0 12px; }
+    .android-details div { display: flex; justify-content: space-between; align-items: center; gap: 11px; min-height: 42px; padding: 7px 0; font-size: 13px; }
+    .android-details div + div { border-top: 1px solid #e9efe9; }
+    .android-details dt { color: var(--android-muted); }
+    .android-details dd { margin: 0; font-weight: 650; text-align: end; }
+    .android-faq-form { margin-top: 0; }
+    .android-faq-actions { justify-content: end; margin-top: 4px; }
+    .android-nav { position: sticky; z-index: 3; bottom: 0; display: grid; grid-template-columns: repeat(3, 1fr); padding: 4px 10px; border-top: 1px solid var(--android-line); background: var(--android-bg); }
+    .android-nav button { display: grid; justify-items: center; align-content: center; gap: 4px; min-height: 51px; padding: 3px 8px; border: 0; border-radius: 12px; background: transparent; color: var(--android-muted); font: inherit; font-size: 11px; cursor: pointer; }
+    .android-nav button[aria-current="page"] { color: var(--android-ink); font-weight: 750; }
+    .android-nav button[aria-current="page"] svg { border-radius: 12px; background: var(--android-mint); box-shadow: 0 0 0 3px var(--android-mint), 7px 0 0 3px var(--android-mint), -7px 0 0 3px var(--android-mint); }
+    .android-gesturebar { padding: 6px 12px max(7px, env(safe-area-inset-bottom, 0px)); }
+    .android-gesturebar span { display: block; width: 43px; height: 4px; margin-inline: auto; border-radius: 8px; background: #52665a; }
+    .android-app :is(button, input, select, textarea, a):focus-visible { outline: 2px solid #287554; outline-offset: 2px; }
+    @media (max-width: 620px) {
+      .android-app { width: 100%; margin-inline: 0; padding: 0; background: var(--android-bg); }
+      .android-shell { width: 100%; min-height: 100svh; border: 0; border-radius: 0; box-shadow: none; }
+    }
+  </style>
+</head>
+<body>
+<div data-surface="web">
+  <header class="web-header">
+    <div class="web-wrap">
+      <a href="#login" class="web-brand"><span class="web-brand-mark"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h3l3-6 4 12 3-9 2 3h3"/></svg></span>直播助手数据端</a>
+      <div class="web-header-right">
+        <span class="web-demo">原型 · 模拟账号</span>
+        <a class="web-btn small" href="#android" id="go-android">Android 原型</a>
+        <span id="whoami" hidden></span>
+        <button class="web-btn small" id="web-sign-out" hidden type="button">退出登录</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="web-wrap">
+    <nav class="admin-nav" id="admin-nav" aria-label="管理员功能" hidden>
+      <a href="#admin">平台总览</a><a href="#admin/users">用户管理</a><a href="#admin/analytics">数据分析</a>
+    </nav>
+    <section class="login-area" id="web-login" aria-labelledby="login-title">
+      <div class="login-frame">
+        <aside class="login-intro">
+          <h2>账号管理与<br>直播数据</h2>
+          <p>管理员开通账号并查看平台数据。直播用户在 Android 完成现场配置和助播。</p>
+          <dl class="login-access">
+            <div><dt>平台管理员</dt><dd>管理账号、查看场次和分析异常</dd></div>
+            <div><dt>直播用户</dt><dd>本店直播场次、回复与异常记录</dd></div>
+          </dl>
+        </aside>
+        <div class="login-content">
+          <h1 id="login-title">账号登录</h1>
+          <p>使用开通时分配的账号登录数据端。</p>
+          <form class="login-form" id="web-login-form">
+            <label>账号<input id="web-account" name="account" autocomplete="username" placeholder="输入账号" required></label>
+            <label>密码<input id="web-password" name="password" type="password" autocomplete="current-password" placeholder="输入密码" required></label>
+            <p class="login-error" id="web-login-error" role="alert" hidden></p>
+            <button class="web-btn primary" type="submit">登录</button>
+          </form>
+          <div class="demo-accounts">
+            <p>填入演示账号后，点击「登录」。</p>
+            <div>
+              <button class="web-btn small" type="button" data-fill="admin_demo">平台管理员</button>
+              <button class="web-btn small" type="button" data-fill="merchant_demo">直播用户</button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <p class="source-foot"><a href="live-assistant-product-design.zh-CN.md">产品设计文档</a></p>
+    </section>
+
+    <section class="web-dashboard" id="admin-users" hidden aria-labelledby="users-title">
+      <header class="data-heading">
+        <div><h1 id="users-title">用户管理</h1><p>开通直播账号、查看资格并处理密码和停用。</p></div>
+        <button class="web-btn primary" id="create-user" type="button">创建用户</button>
+      </header>
+      <article class="panel" id="user-table">
+        <header class="panel-label">
+          <div class="admin-tools">
+            <input type="search" id="user-search" aria-label="搜索用户" placeholder="搜索账号或工作区">
+            <select id="user-filter" aria-label="账号状态">
+              <option value="all">全部状态</option><option value="active">有效</option><option value="expired">已过期</option><option value="disabled">已停用</option>
+            </select>
+          </div>
+        </header>
+        <div class="table-scroll"><table class="data-table" aria-label="直播用户">
+          <thead><tr><th scope="col">账号</th><th scope="col">工作区</th><th scope="col">状态</th><th scope="col">有效期至</th><th scope="col">最近活动</th><th scope="col">操作</th></tr></thead>
+          <tbody id="user-rows"></tbody>
+        </table></div>
+        <p id="user-count" class="report-foot" role="status"></p>
+      </article>
+    </section>
+
+    <section class="web-dashboard" id="web-dashboard" hidden aria-labelledby="data-title">
+      <header class="data-heading">
+        <div><h1 id="data-title"></h1><p id="data-scope"></p></div>
+        <div class="admin-tools">
+          <label class="filter-date" id="report-user-filter" hidden>用户 <select id="report-user"></select></label>
+          <label class="filter-date">时间范围
+            <select id="date-range"><option value="7">近 7 天</option><option value="30">近 30 天</option></select>
+          </label>
+        </div>
+      </header>
+      <dl id="data-metrics" class="data-metrics"></dl>
+      <article class="panel trend" id="report-trend" hidden>
+        <header class="panel-label"><h2>助播趋势</h2><p>近 7 天逐日显示，近 30 天每 5 天汇总。两种指标分别缩放。</p></header>
+        <p class="trend-legend"><span><i class="trend-mark"></i>助播场次</span><span><i class="trend-mark reply"></i>已播答复</span></p>
+        <div class="trend-chart" id="trend-chart"></div>
+      </article>
+      <div class="data-layout">
+        <article class="panel">
+          <header class="panel-label"><h2 id="table-title"></h2><p id="table-subheading"></p></header>
+          <div class="table-scroll"><table class="data-table" aria-labelledby="table-title"><thead id="data-columns"></thead><tbody id="data-rows"></tbody></table></div>
+          <p class="report-foot" id="range-label"></p>
+        </article>
+        <article class="panel">
+          <header class="panel-label"><h2 id="detail-card-title"></h2><p id="detail-card-subtitle"></p></header>
+          <dl class="data-trail" id="role-summary"></dl>
+        </article>
+      </div>
+    </section>
+  </main>
+</div>
+
+<section data-surface="android" class="android-app" hidden aria-label="Android 直播助手">
+  <div class="android-shell">
+    <div class="android-statusbar" aria-hidden="true">
+      <b>9:41</b>
+      <svg viewBox="0 0 60 16" width="60" height="16" fill="none">
+        <path d="M2 12v-2m4 2V7m4 5V4m4 8V2M21 6a10 10 0 0 1 14 0m-11 3a6 6 0 0 1 8 0m-6 3a3 3 0 0 1 4 0" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+        <rect x="40" y="4" width="16" height="8" rx="2" stroke="currentColor"/>
+        <rect x="42" y="6" width="12" height="4" rx="1" fill="currentColor"/>
+        <path d="M58 7v2" stroke="currentColor" stroke-linecap="round"/>
+      </svg>
+    </div>
+
+    <section class="android-view android-login" data-android-view="login">
+      <header class="android-login-head">
+        <div class="android-app-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M3 12h2m2-4v8m5-12v16m5-12v8m2-4h2"/></svg>
+        </div>
+        <h1 tabindex="-1">直播助手</h1>
+        <p>登录后选择直播间，在手机上开始助播。</p>
+      </header>
+      <form class="android-form" data-android-form="login">
+        <label for="android-username">账号</label>
+        <input id="android-username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="请输入商户账号" required>
+        <label for="android-password">密码</label>
+        <input id="android-password" name="password" type="password" autocomplete="current-password" placeholder="请输入密码" required>
+        <button class="android-primary" type="submit">登录</button>
+        <p class="android-feedback" data-android-field="auth-error" role="alert" hidden></p>
+      </form>
+      <div class="android-login-footer">
+        <button type="button" class="android-link" data-android-action="credentials" aria-controls="android-credentials" aria-expanded="false">显示演示账号</button>
+        <p id="android-credentials" class="android-credentials" hidden><code>merchant_demo</code><span>密码 <code>demo123</code></span></p>
+        <a class="android-link" href="#login">打开网页数据端</a>
+      </div>
+    </section>
+
+    <section class="android-view" data-android-view="live" hidden>
+      <header class="android-topbar">
+        <div><p>直播助手</p><h1 tabindex="-1">直播</h1></div>
+        <span class="android-pill" data-android-field="phase" aria-live="polite">待开始</span>
+      </header>
+      <div class="android-content">
+        <div class="android-room">
+          <div class="android-room-title">
+            <label for="android-room">授权直播间</label>
+            <button class="android-link" type="button" data-android-action="room-options" aria-controls="android-room-option" aria-expanded="false">添加直播间</button>
+          </div>
+          <select id="android-room" data-android-input="room">
+            <option value="outdoor">溪野户外 · 装备直播间</option>
+            <option value="new">溪野户外 · 新品体验场</option>
+          </select>
+          <div id="android-room-option" class="android-room-option" hidden>
+            <span>溪野户外 · 周末露营专场<small>预置授权 · 演示</small></span>
+            <button class="android-link" type="button" data-android-action="add-room">添加</button>
+          </div>
+          <p class="android-feedback" data-android-field="room-feedback" role="status"></p>
+        </div>
+        <div class="android-cell-list" aria-label="开播准备">
+          <div class="android-cell">
+            <span class="android-cell-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 5h16v12H9l-5 3v-3zM8 9h8m-8 4h5"/></svg></span>
+            <span>评论接入</span><small data-android-field="comments">已授权</small>
+          </div>
+          <button type="button" class="android-cell" data-android-action="device">
+            <span class="android-cell-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 18V4m-3 3 3-3 3 3M8 11v3l4 2m4-6v4l-4 2"/><circle cx="12" cy="19" r="1.8"/></svg></span>
+            <span>USB 音频</span><small data-android-field="usb">USB Audio 已接入</small>
+            <svg class="android-chevron" aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>
+          </button>
+        </div>
+        <article class="android-speech" aria-labelledby="android-current-title">
+          <div class="android-speech-head"><h2 id="android-current-title">当前播报</h2><span>待播 0 条</span></div>
+          <p class="android-speaking" data-android-field="speech" aria-live="polite">等待直播间评论。</p>
+          <p class="android-question" data-android-field="question" hidden></p>
+          <button type="button" class="android-link" data-android-action="simulate" hidden>模拟弹幕</button>
+        </article>
+        <p class="android-stage-note" data-android-field="notice">在抖音开启直播后，就可以开始助播。</p>
+      </div>
+      <div class="android-live-controls">
+        <div class="android-live-extra" data-android-extra hidden>
+          <button type="button" class="android-link" data-android-action="takeover">人工接管</button>
+          <button type="button" class="android-link android-danger" data-android-action="end">结束助播</button>
+        </div>
+        <button type="button" class="android-primary" data-android-action="play">开始助播</button>
+      </div>
+    </section>
+
+    <section class="android-view" data-android-view="device" hidden>
+      <header class="android-topbar android-topbar-back">
+        <button type="button" class="android-icon-button" data-android-action="back" aria-label="返回直播"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></svg></button>
+        <h1 tabindex="-1">设备检查</h1>
+      </header>
+      <div class="android-content">
+        <div class="android-room android-device-lead"><span>本机音频输出</span><strong data-android-field="device-title">USB Audio</strong></div>
+        <dl class="android-details">
+          <div><dt>设备连接</dt><dd data-android-field="device-state">已连接</dd></div>
+          <div><dt>实际路由</dt><dd data-android-field="route">USB Audio</dd></div>
+          <div><dt>观众端可听</dt><dd>待人工确认</dd></div>
+        </dl>
+        <article class="android-speech">
+          <div class="android-speech-head"><h2>声音测试</h2><span>演示</span></div>
+          <p class="android-question" data-android-field="test" role="status">尚未测试。</p>
+          <div class="android-inline-actions">
+            <button class="android-link" type="button" data-android-action="test">测试声音</button>
+            <button class="android-link" type="button" data-android-action="detect">重新检测</button>
+          </div>
+        </article>
+        <button class="android-outline android-usb-sim" type="button" data-android-action="usb">模拟拔出 USB</button>
+        <p class="android-stage-note">声音暂停时，请先确认 USB 路由和直播场次，再回到直播页恢复。</p>
+      </div>
+    </section>
+
+    <section class="android-view" data-android-view="faq" hidden>
+      <header class="android-topbar"><div><p>话术与声音</p><h1 tabindex="-1">常用回复</h1></div></header>
+      <div class="android-content">
+        <form class="android-form android-faq-form" data-android-form="faq">
+          <label for="android-faq-choice">选择问答</label>
+          <select id="android-faq-choice" data-android-input="faq">
+            <option value="outdoor">帐篷可容纳几个人</option>
+            <option value="new">新品什么时候发货</option>
+          </select>
+          <label for="android-answer">回复内容</label>
+          <textarea id="android-answer" name="answer" rows="4" maxlength="180" required></textarea>
+          <div class="android-inline-actions android-faq-actions">
+            <button class="android-link" type="button" data-android-action="preview">预览话术</button>
+            <button class="android-primary android-compact" type="submit">发布回复</button>
+          </div>
+          <p class="android-feedback" data-android-field="faq-feedback" role="status"></p>
+        </form>
+        <div class="android-voice android-form">
+          <label for="android-voice">当前音色</label>
+          <select id="android-voice" data-android-input="voice">
+            <option value="clear">清澈女声</option>
+            <option value="steady">沉稳男声</option>
+            <option value="natural">自然女声</option>
+          </select>
+          <p data-android-field="voice-feedback" role="status">新回复使用所选音色。</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="android-view" data-android-view="mine" hidden>
+      <header class="android-topbar"><div><p>商户工作区</p><h1 tabindex="-1">我的</h1></div></header>
+      <div class="android-content">
+        <div class="android-room android-device-lead"><span>已登录账号</span><strong data-android-field="merchant">溪野户外</strong><small data-android-field="username">merchant_demo</small></div>
+        <dl class="android-details">
+          <div><dt>使用资格</dt><dd>有效</dd></div>
+          <div><dt>最近场次</dt><dd data-android-field="recent">暂无已结束场次</dd></div>
+        </dl>
+        <a class="android-outline android-mine-link" href="#login">打开网页数据端</a>
+        <button type="button" class="android-outline android-mine-link android-danger" data-android-action="logout">退出登录</button>
+      </div>
+    </section>
+
+    <nav class="android-nav" data-android-nav aria-label="Android 应用导航" hidden>
+      <button type="button" data-android-tab="live" aria-current="page"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="m10 9 5 3-5 3z"/></svg><span>直播</span></button>
+      <button type="button" data-android-tab="faq"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 4h14v13H9l-4 4V4zM8 8h8m-8 4h6"/></svg><span>回复</span></button>
+      <button type="button" data-android-tab="mine"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.2"/><path d="M5 20v-2a7 7 0 0 1 14 0v2"/></svg><span>我的</span></button>
+    </nav>
+    <div class="android-gesturebar" aria-hidden="true"><span></span></div>
+  </div>
+
+
+
+
+</section>
+<dialog class="web-detail" id="web-detail" aria-labelledby="detail-title">
+  <header class="panel-label"><h2 id="detail-title"></h2><form method="dialog"><button class="web-btn small">关闭</button></form></header>
+  <dl id="detail-fields" class="data-trail"></dl>
+</dialog>
+<dialog class="web-detail" id="manage-dialog" aria-labelledby="manage-title">
+  <header class="panel-label"><h2 id="manage-title">用户管理</h2><button class="web-btn small" id="close-manage" type="button">关闭</button></header>
+  <form class="admin-manage" id="manage-form" autocomplete="off">
+    <div id="manage-body"></div>
+    <div id="manage-fields" class="manage-fields"></div>
+    <p id="manage-error" class="manage-error" role="alert" hidden></p>
+    <div id="manage-controls" class="manage-controls"></div>
+  </form>
+</dialog>
+<script>
+(() => {
+  "use strict";
+  const get = selector => document.querySelector(selector);
+  const all = selector => [...document.querySelectorAll(selector)];
+  const make = (tag, text, className) => {
+    const node = document.createElement(tag);
+    if (text !== undefined) node.textContent = text;
+    if (className) node.className = className;
+    return node;
+  };
+  const fill = (selector, value) => { get(selector).textContent = value; };
+  const TODAY = "2026-11-29";
+  const STORAGE = "live-assistant-admin-prototype-v1";
+  const DEMO_PASSWORD = "demo123";
+  const ADMIN = { username: "admin_demo", name: "平台管理员", role: "admin", revision: 0 };
+  const STAGES = { running: "助播中", paused: "已暂停", ended: "已结束", interrupted: "已中断" };
+  const USER_STATES = { active: "有效", expired: "已过期", disabled: "已停用" };
+  const dataSeed = {
+    version: 1,
+    users: [
+      { username: "merchant_demo", name: "溪野户外", enabled: true, until: "2027-01-29", lastActivity: "11-29 16:20", revision: 0, demo: true },
+      { username: "shanan_demo", name: "山岸器物", enabled: true, until: "2026-12-03", lastActivity: "11-27 18:10", revision: 0 },
+      { username: "sentu_demo", name: "森途露营", enabled: true, until: "2026-11-22", lastActivity: "11-19 19:30", revision: 0 },
+      { username: "yuanshan_demo", name: "远山集合店", enabled: false, until: "2027-01-01", lastActivity: "11-14 19:00", revision: 0 }
+    ],
+    sessions: [
+      ["s-1", "merchant_demo", "装备直播间", "2026-11-29", "16:20", 36, []],
+      ["s-2", "merchant_demo", "装备直播间", "2026-11-27", "19:18", 32, ["USB 中断"]],
+      ["s-3", "merchant_demo", "新品体验场", "2026-11-25", "13:02", 28, []],
+      ["s-4", "merchant_demo", "装备直播间", "2026-11-23", "17:40", 40, []],
+      ["s-5", "shanan_demo", "品牌答疑场", "2026-11-27", "18:10", 23, ["评论断连"]],
+      ["s-6", "shanan_demo", "展示直播间", "2026-11-24", "17:35", 15, []],
+      ["s-7", "merchant_demo", "装备直播间", "2026-11-18", "19:05", 31, ["USB 中断", "USB 中断"]],
+      ["s-8", "sentu_demo", "商品答疑场", "2026-11-19", "19:30", 19, []],
+      ["s-9", "yuanshan_demo", "购物直播间", "2026-11-14", "19:00", 14, ["评论断连"]]
+    ].map(([id, username, room, date, time, replies, errors]) => ({ id, username, room, date, time, replies, errors, stage: "ended" })),
+    audits: [{ username: "merchant_demo", action: "创建用户", actor: "admin_demo", date: "2026-11-10", time: "10:30" }]
+  };
+
+  function loadData() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(STORAGE));
+      if (saved?.version === 1) return saved;
+    } catch { /* The file preview also supports memory-only mode. */ }
+    return structuredClone(dataSeed);
+  }
+  const data = loadData();
+  const reports = new Map();
+  const activeIds = new Map();
+  let webAccount = null;
+  let adminPage = "admin";
+  let displayRows = [];
+  let writeAction;
+  const manage = get("#manage-dialog");
+
+  function persist() {
+    try { localStorage.setItem(STORAGE, JSON.stringify(data)); }
+    catch { /* Continue the current preview even if storage is unavailable. */ }
+  }
+  for (const session of data.sessions) {
+    if (session.stage === "running" || session.stage === "paused") {
+      session.stage = "interrupted";
+      session.errors.push("终端会话中断");
+    }
+  }
+  persist();
+
+  const findUser = username => data.users.find(user => user.username === username);
+  const stateOf = user => !user.enabled ? "disabled" : user.until < TODAY ? "expired" : "active";
+  const actor = () => webAccount?.username ?? ADMIN.username;
+  const nowTime = () => new Date().toTimeString().slice(0, 5);
+  const keyOf = input => String(input ?? "").trim().toLowerCase();
+  const randomHex = count => [...crypto.getRandomValues(new Uint8Array(count))].map(value => value.toString(16).padStart(2, "0")).join("");
+  const shiftDay = offset => {
+    const date = new Date(TODAY + "T00:00:00Z");
+    date.setUTCDate(date.getUTCDate() + offset);
+    return date.toISOString().slice(0, 10);
+  };
+  const pill = (text, tone = "") => make("span", text, "data-pill " + tone);
+  const button = (text, action, username, style = "web-btn small") => {
+    const node = make("button", text, style);
+    node.type = "button";
+    node.dataset.manage = action;
+    if (username) node.dataset.username = username;
+    return node;
+  };
+
+  async function digest(salt, password) {
+    const bytes = new TextEncoder().encode(salt + ":" + password);
+    const hash = await crypto.subtle.digest("SHA-256", bytes);
+    return [...new Uint8Array(hash)].map(byte => byte.toString(16).padStart(2, "0")).join("");
+  }
+
+  async function signIn(username, password, channel) {
+    const key = keyOf(username);
+    const user = findUser(key);
+    if (key === ADMIN.username && password === DEMO_PASSWORD) {
+      return channel === "android" ? { ok: false, error: "请使用直播用户账号登录 Android。" } : { ok: true, account: ADMIN };
+    }
+    const revision = user?.revision;
+    const valid = user?.credential ? await digest(user.salt, password) === user.credential : user?.demo && password === DEMO_PASSWORD;
+    if (!valid || revision !== user.revision) return { ok: false, error: "账号或密码有误，请重新输入。" };
+    const state = stateOf(user);
+    if (state !== "active") return { ok: false, error: state === "disabled" ? "该账号已停用，请联系管理员。" : "服务资格已到期，请联系管理员。" };
+    return { ok: true, account: { username: user.username, name: user.name, role: "merchant", revision } };
+  }
+
+  function latestSession(username) {
+    return data.sessions.find(session => session.id === activeIds.get(username));
+  }
+
+  function endActive(username, stage, reason) {
+    const session = latestSession(username);
+    if (!session) return;
+    session.stage = stage;
+    if (reason) session.errors.push(reason);
+    activeIds.delete(username);
+  }
+
+  function report(update) {
+    const username = keyOf(update.username);
+    const user = findUser(username);
+    if (!user || stateOf(user) !== "active" && update.status !== "offline") return;
+    const previous = reports.get(username);
+    reports.set(username, { ...update, at: nowTime() });
+    if (update.event === "sign-in" || update.status === "running") user.lastActivity = TODAY.slice(5) + " " + nowTime();
+
+    if (update.event === "start" && !activeIds.has(username)) {
+      const id = "s-" + randomHex(6);
+      activeIds.set(username, id);
+      data.sessions.push({ id, username, room: update.room, date: TODAY, time: nowTime(), replies: 0, errors: [], stage: "running" });
+    }
+    const session = latestSession(username);
+    if (session) {
+      if (update.event === "answer") session.replies = Math.max(session.replies, Number(update.replies) || 0);
+      if (update.event === "usb" && previous?.usb && !update.usb) session.errors.push("USB 中断");
+      if (update.status === "running" || update.status === "paused") session.stage = update.status;
+      if (update.event === "end") endActive(username, "ended");
+      if (update.event === "logout" || update.event === "room") endActive(username, "ended");
+    }
+    persist();
+    renderActive();
+  }
+
+  function revoke(user, reason) {
+    user.revision++;
+    endActive(user.username, "interrupted", reason);
+    reports.set(user.username, { status: "offline", room: "", replies: 0, usb: false, at: nowTime() });
+    persist();
+    window.dispatchEvent(new CustomEvent("live-account-revoked", { detail: { username: user.username, reason } }));
+    if (webAccount?.username === user.username) signOut(reason);
+  }
+
+  window.liveAssistantDemo = { signIn, report };
+
+  function pairRow(label, value) {
+    const node = make("div");
+    node.append(make("dt", label), make("dd", value));
+    return node;
+  }
+  function setFacts(selector, rows) { get(selector).replaceChildren(...rows.map(([label, value]) => pairRow(label, value))); }
+  function tableRow(cells) {
+    const row = make("tr");
+    for (const value of cells) {
+      const cell = make("td");
+      cell.append(value);
+      row.append(cell);
+    }
+    return row;
+  }
+  function emptyRow(columns, message) {
+    const row = tableRow([message]);
+    row.firstChild.colSpan = columns;
+    return row;
+  }
+
+  function querySessions(range, username = "") {
+    const start = shiftDay(1 - range);
+    return data.sessions.filter(item => item.date >= start && item.date <= TODAY && (!username || item.username === username))
+      .sort((a, b) => (b.date + b.time).localeCompare(a.date + a.time));
+  }
+  const sumReplies = records => records.reduce((sum, item) => sum + item.replies, 0);
+  const faultsIn = records => records.filter(item => item.errors.length).length;
+  const online = username => Boolean(reports.get(username) && reports.get(username).status !== "offline");
+
+  function renderUsers() {
+    const query = keyOf(get("#user-search").value);
+    const status = get("#user-filter").value;
+    const users = data.users.filter(user => (status === "all" || stateOf(user) === status) && (user.username.includes(query) || user.name.toLowerCase().includes(query)));
+    const rows = users.map(user => tableRow([
+      user.username, user.name, pill(USER_STATES[stateOf(user)], stateOf(user) === "active" ? "" : "warn"),
+      user.until, user.lastActivity || "暂无", button("查看", "detail", user.username, "report-open")
+    ]));
+    get("#user-rows").replaceChildren(...(rows.length ? rows : [emptyRow(6, "没有符合条件的用户。")]));
+    fill("#user-count", "显示 " + users.length + " 个用户，共 " + data.users.length + " 个");
+  }
+
+  function renderTrend(records, range) {
+    const size = range === 7 ? 1 : 5;
+    const groups = Array.from({ length: range / size }, (_, index) => {
+      const offset = 1 - range + index * size;
+      const start = shiftDay(offset);
+      const end = shiftDay(offset + size - 1);
+      const list = records.filter(item => item.date >= start && item.date <= end);
+      return { label: start.slice(5).replace("-", "/"), count: list.length, replies: sumReplies(list) };
+    });
+    const maxCount = Math.max(1, ...groups.map(item => item.count));
+    const maxReplies = Math.max(1, ...groups.map(item => item.replies));
+    const chart = get("#trend-chart");
+    chart.style.setProperty("--points", groups.length);
+    chart.replaceChildren(...groups.map(group => {
+      const day = make("div", undefined, "trend-day");
+      const bars = make("div", undefined, "trend-bars");
+      bars.setAttribute("aria-hidden", "true");
+      const count = make("i");
+      const reply = make("i");
+      count.style.setProperty("--level", 100 * group.count / maxCount + "%");
+      reply.style.setProperty("--level", 100 * group.replies / maxReplies + "%");
+      bars.append(count, reply);
+      const numbers = make("strong", group.count + " / " + group.replies);
+      numbers.setAttribute("aria-label", group.count + " 场助播，" + group.replies + " 条答复");
+      day.append(bars, make("span", group.label), numbers);
+      return day;
+    }));
+  }
+
+  function populateReportUsers() {
+    const filter = get("#report-user");
+    const chosen = filter.value;
+    const option = (value, label) => new Option(label, value);
+    filter.replaceChildren(option("", "全部用户"), ...data.users.map(user => option(user.username, user.name + " · " + user.username)));
+    if (findUser(chosen)) filter.value = chosen;
+  }
+
+  function renderDashboard() {
+    if (!webAccount) return;
+    const admin = webAccount.role === "admin";
+    const analysis = admin && adminPage === "admin/analytics";
+    const range = Number(get("#date-range").value);
+    populateReportUsers();
+    const owner = admin ? analysis ? get("#report-user").value : "" : webAccount.username;
+    const records = querySessions(range, owner);
+    const actives = new Set(records.map(item => item.username)).size;
+    get("#report-user-filter").hidden = !analysis;
+    get("#report-trend").hidden = !analysis;
+    fill("#data-title", analysis ? "数据分析" : admin ? "平台总览" : "我的直播数据");
+    fill("#data-scope", admin ? analysis ? "按时间和用户查看助播、播报与设备异常" : "当前账号和近期直播运行概况" : webAccount.name + " · 本工作区数据");
+    fill("#table-title", admin && !analysis ? "最近助播" : "场次明细");
+    fill("#table-subheading", admin ? "与当前筛选相符的会话记录" : "显示本账号的助播结果");
+    fill("#range-label", "统计时间 " + shiftDay(1 - range) + " 至 " + TODAY + " · 模拟数据");
+
+    const metrics = admin
+      ? analysis
+        ? [["活跃用户", actives], ["助播场次", records.length], ["已播答复", sumReplies(records)], ["异常场次", faultsIn(records)]]
+        : [["当前有效用户", data.users.filter(user => stateOf(user) === "active").length], ["活跃用户", actives], ["助播场次", records.length], ["异常场次", faultsIn(records)]]
+      : [["助播场次", records.length], ["已播答复", sumReplies(records)], ["异常场次", faultsIn(records)], ["在线设备", online(webAccount.username) ? 1 : 0]];
+    setFacts("#data-metrics", metrics);
+    all("#data-metrics > div").forEach(node => { node.className = "panel data-metric"; });
+
+    const headers = [...(admin ? ["用户"] : []), "直播间", "开场时间", "状态", "已播答复", "异常", "详情"];
+    const heading = make("tr");
+    for (const label of headers) {
+      const column = make("th", label);
+      column.scope = "col";
+      heading.append(column);
+    }
+    get("#data-columns").replaceChildren(heading);
+    displayRows = admin && !analysis ? records.slice(0, 5) : records;
+    const rows = displayRows.map((session, index) => {
+      const open = make("button", "查看", "report-open");
+      open.type = "button";
+      open.dataset.report = index;
+      const columns = admin ? [findUser(session.username)?.name || session.username] : [];
+      return tableRow([...columns, session.room, session.date.slice(5) + " " + session.time,
+        pill(STAGES[session.stage], session.stage === "interrupted" || session.stage === "paused" ? "warn" : ""), session.replies, session.errors.length, open]);
+    });
+    get("#data-rows").replaceChildren(...(rows.length ? rows : [emptyRow(headers.length, "该时段还没有助播场次。")]));
+
+    if (analysis) {
+      fill("#detail-card-title", "运行异常");
+      fill("#detail-card-subtitle", "按发生次数分类，单场可发生多次");
+      const errors = records.flatMap(session => session.errors);
+      const types = [...new Set(errors)];
+      setFacts("#role-summary", types.length ? types.map(type => [type, errors.filter(error => error === type).length]) : [["本范围", "暂无异常"]]);
+      renderTrend(records, range);
+    } else if (admin) {
+      fill("#detail-card-title", "当前账号与设备");
+      fill("#detail-card-subtitle", "显示当前资格状态和终端上报");
+      setFacts("#role-summary", [
+        ["待续期", data.users.filter(user => stateOf(user) === "active" && user.until <= shiftDay(14)).length],
+        ["已过期", data.users.filter(user => stateOf(user) === "expired").length],
+        ["已停用", data.users.filter(user => stateOf(user) === "disabled").length],
+        ["在线设备", data.users.filter(user => online(user.username)).length]
+      ]);
+    } else {
+      const current = reports.get(webAccount.username);
+      fill("#detail-card-title", "Android 当前上报");
+      fill("#detail-card-subtitle", "本账号的现场状态");
+      setFacts("#role-summary", [
+        ["助播状态", current?.status === "offline" || !current ? "离线" : STAGES[current.status] || "待开始"],
+        ["最近上报", current?.at || "—"],
+        ["当前房间", current?.room || "—"],
+        ["USB", !current || current.status === "offline" ? "未上报" : current.usb ? "已连接" : "未连接"],
+        ["本场答复", current?.replies ?? "—"],
+        ["最近口播", current?.lastSpeech || "—"]
+      ]);
+    }
+  }
+
+  function renderActive() {
+    if (!webAccount) return;
+    if (webAccount.role === "admin" && adminPage === "admin/users") renderUsers();
+    else renderDashboard();
+  }
+
+  function showSurface() {
+    const requested = location.hash.slice(1);
+    const android = requested === "android";
+    get('[data-surface="web"]').hidden = android;
+    get('[data-surface="android"]').hidden = !android;
+    document.body.classList.toggle("phone-surface-active", android);
+    const detail = get("#web-detail");
+    if (detail.open) detail.close();
+    if (manage.open) manage.close();
+    if (!android) {
+      const admin = webAccount?.role === "admin";
+      adminPage = ["admin/users", "admin/analytics"].includes(requested) && admin ? requested : "admin";
+      const target = admin ? adminPage : webAccount ? "merchant" : "login";
+      if (location.hash !== "#" + target) history.replaceState(null, "", "#" + target);
+      get("#web-login").hidden = Boolean(webAccount);
+      get("#web-dashboard").hidden = !webAccount || admin && adminPage === "admin/users";
+      get("#admin-users").hidden = !admin || adminPage !== "admin/users";
+      get("#admin-nav").hidden = !admin;
+      all("#admin-nav a").forEach(link => {
+        if (link.hash === "#" + target) link.setAttribute("aria-current", "page");
+        else link.removeAttribute("aria-current");
+      });
+      get("#whoami").hidden = !webAccount;
+      get("#web-sign-out").hidden = !webAccount;
+      if (webAccount) fill("#whoami", webAccount.username + " · " + webAccount.name);
+      renderActive();
+    }
+    window.scrollTo(0, 0);
+  }
+
+  function flashLogin(message) {
+    const feedback = get("#web-login-error");
+    feedback.hidden = !message;
+    feedback.textContent = message;
+  }
+
+  function signOut(message = "") {
+    webAccount = null;
+    displayRows = [];
+    ["#data-rows", "#detail-fields", "#data-metrics", "#role-summary", "#user-rows"].forEach(selector => get(selector).replaceChildren());
+    flashLogin(message);
+    showSurface();
+    if (location.hash !== "#android") get("#web-account").focus();
+  }
+
+  function logAction(user, action, reason = "") {
+    data.audits.unshift({ username: user.username, action, actor: actor(), date: TODAY, time: nowTime(), reason });
+    persist();
+    renderActive();
+  }
+
+  function field(label, name, value, { type = "text", min, maxlength } = {}) {
+    const wrapper = make("label", label, "manage-field");
+    const input = make("input");
+    input.name = name;
+    input.type = type;
+    input.value = value;
+    input.required = true;
+    if (min) input.min = min;
+    if (maxlength) input.maxLength = maxlength;
+    wrapper.append(input);
+    return wrapper;
+  }
+
+  function openManage(title, { content = [], fields = [], controls = [], submit = null, label = "保存" } = {}) {
+    fill("#manage-title", title);
+    get("#manage-body").replaceChildren(...content);
+    get("#manage-fields").replaceChildren(...fields);
+    get("#manage-fields").hidden = !fields.length;
+    get("#manage-error").hidden = true;
+    get("#manage-controls").replaceChildren(...controls);
+    writeAction = submit;
+    if (submit) {
+      const save = make("button", label, "web-btn primary");
+      save.type = "submit";
+      get("#manage-controls").append(save);
+    }
+    if (!manage.open) manage.showModal();
+  }
+
+  function credentials(user, password, resetting = false) {
+    const info = make("p", "登录账号 " + user.username + "。请将初始密码交给直播用户。关闭后只可通过重置重新生成。");
+    const secret = make("input", undefined, "manage-secret");
+    secret.id = "initial-password";
+    secret.value = password;
+    secret.readOnly = true;
+    secret.setAttribute("aria-label", "初始密码");
+    const wrap = make("label", "初始密码", "manage-field");
+    wrap.append(secret);
+    openManage(resetting ? "密码已重置" : "用户已创建", {
+      content: [info], fields: [wrap], controls: [button("复制密码", "copy"), button("完成", "close", null, "web-btn primary")]
+    });
+  }
+
+  async function changeCredential(user) {
+    const password = "Live-" + randomHex(7);
+    const salt = randomHex(12);
+    user.credential = await digest(salt, password);
+    user.salt = salt;
+    delete user.demo;
+    return password;
+  }
+
+  function createUser() {
+    openManage("创建用户", {
+      content: [make("p", "创建后，使用该账号登录 Android 即可进入工作区。", "muted")],
+      fields: [field("登录账号", "username", "", { maxlength: 24 }), field("工作区名称", "name", "", { maxlength: 40 }), field("服务有效期至", "until", shiftDay(60), { type: "date", min: TODAY })],
+      label: "创建用户",
+      async submit(values) {
+        const username = keyOf(values.username);
+        const name = values.name.trim();
+        if (!/^[a-z][a-z0-9_]{3,23}$/.test(username)) return "账号须以字母开头，使用 4–24 位字母、数字或下划线。";
+        if (username === ADMIN.username || findUser(username)) return "登录账号已存在。";
+        if (!name || values.until < TODAY) return "请输入工作区名称并选择有效的日期。";
+        const user = { username, name, until: values.until, enabled: true, lastActivity: "", revision: 0 };
+        const password = await changeCredential(user);
+        if (findUser(username)) return "登录账号已存在。";
+        data.users.unshift(user);
+        logAction(user, "创建用户");
+        credentials(user, password);
+      }
+    });
+  }
+
+  function showUser(user) {
+    const stats = querySessions(7, user.username);
+    const info = make("dl", undefined, "data-trail");
+    info.append(...[
+      ["登录账号", user.username], ["工作区", user.name], ["资格状态", USER_STATES[stateOf(user)]], ["服务有效期至", user.until],
+      ["最近活动", user.lastActivity || "暂无"], ["近 7 天场次", stats.length], ["近 7 天已播答复", sumReplies(stats)]
+    ].map(([k, v]) => pairRow(k, v)));
+    const audits = data.audits.filter(item => item.username === user.username).slice(0, 5);
+    const history = make("details", undefined, "manage-audit");
+    history.append(make("summary", "管理记录"));
+    history.append(...(audits.length
+      ? audits.map(item => make("p", item.action + " · " + item.actor + " · " + item.date + " " + item.time + (item.reason ? " · " + item.reason : "")))
+      : [make("p", "暂无管理记录。")]));
+    openManage(user.name, {
+      content: [info, history],
+      controls: [
+        button("数据分析", "analyse", user.username),
+        button("修改有效期", "extend", user.username),
+        button("重置密码", "reset", user.username),
+        button(user.enabled ? "停用" : "启用", "toggle", user.username, "web-btn small" + (user.enabled ? " danger" : ""))
+      ]
+    });
+  }
+
+  function changeValidity(user) {
+    openManage("修改服务有效期", {
+      fields: [field("服务有效期至", "until", user.until < TODAY ? TODAY : user.until, { type: "date", min: TODAY })],
+      submit(values) {
+        if (values.until < TODAY) return "有效期须为今天或之后。";
+        user.until = values.until;
+        logAction(user, "修改有效期");
+        showUser(user);
+      }
+    });
+  }
+
+  function confirmAction(user, action) {
+    const reset = action === "reset";
+    const enable = action === "toggle" && !user.enabled;
+    const title = reset ? "重置密码" : enable ? "启用用户" : "停用用户";
+    const consequence = reset ? "当前登录将退出。完成后会展示新的初始密码。" : enable ? "用户可在资格有效后重新登录。" : "用户会退出并停止助播。历史记录继续保留。";
+    openManage(title, {
+      content: [make("p", user.name + " · " + consequence)],
+      fields: [field("操作原因", "reason", "", { maxlength: 80 })],
+      label: title,
+      async submit(values) {
+        const reason = values.reason.trim();
+        if (!reason) return "请填写操作原因。";
+        if (reset) {
+          const password = await changeCredential(user);
+          revoke(user, "密码已重置，请使用新密码登录。");
+          logAction(user, "重置密码", reason);
+          credentials(user, password, true);
+        } else {
+          user.enabled = enable;
+          if (!enable) revoke(user, "账号已停用，请联系管理员。");
+          logAction(user, enable ? "启用用户" : "停用用户", reason);
+          showUser(user);
+        }
+      }
+    });
+  }
+
+  document.addEventListener("click", async event => {
+    const target = event.target.closest("[data-manage]");
+    if (!target || webAccount?.role !== "admin") return;
+    const action = target.dataset.manage;
+    if (action === "close") { manage.close(); return; }
+    if (action === "copy") {
+      const secret = get("#initial-password");
+      secret.select();
+      try {
+        await navigator.clipboard.writeText(secret.value);
+        target.textContent = "已复制";
+      } catch { target.textContent = "已选中，可手动复制"; }
+      return;
+    }
+    const user = findUser(target.dataset.username);
+    if (!user) return;
+    if (action === "detail") showUser(user);
+    if (action === "extend") changeValidity(user);
+    if (action === "reset" || action === "toggle") confirmAction(user, action);
+    if (action === "analyse") {
+      manage.close();
+      populateReportUsers();
+      get("#report-user").value = user.username;
+      location.hash = "admin/analytics";
+    }
+  });
+
+  get("#manage-form").addEventListener("submit", async event => {
+    event.preventDefault();
+    if (!writeAction || webAccount?.role !== "admin") return;
+    const save = event.submitter;
+    if (save?.disabled) return;
+    if (save) save.disabled = true;
+    let error;
+    try { error = await writeAction(Object.fromEntries(new FormData(event.currentTarget))); }
+    catch { error = "操作未完成，确认浏览器可运行本地原型后重试。"; }
+    if (error) {
+      fill("#manage-error", error);
+      get("#manage-error").hidden = false;
+    }
+    if (save) save.disabled = false;
+  });
+  get("#close-manage").addEventListener("click", () => manage.close());
+  manage.addEventListener("close", () => {
+    writeAction = null;
+    get("#manage-fields").replaceChildren();
+  });
+  get("#create-user").addEventListener("click", () => { if (webAccount?.role === "admin") createUser(); });
+  get("#user-search").addEventListener("input", renderUsers);
+  get("#user-filter").addEventListener("change", renderUsers);
+  get("#date-range").addEventListener("change", renderDashboard);
+  get("#report-user").addEventListener("change", renderDashboard);
+  get("#data-rows").addEventListener("click", event => {
+    const target = event.target.closest("[data-report]");
+    if (!target || !webAccount) return;
+    const session = displayRows[Number(target.dataset.report)];
+    if (!session) return;
+    fill("#detail-title", session.room);
+    setFacts("#detail-fields", [
+      ["用户", findUser(session.username)?.name || session.username],
+      ["开始时间", session.date + " " + session.time], ["状态", STAGES[session.stage]],
+      ["已播答复", session.replies], ["异常概况", session.errors.join("、") || "暂无"]
+    ]);
+    get("#web-detail").showModal();
+  });
+
+  const loginForm = get("#web-login-form");
+  loginForm.addEventListener("submit", async event => {
+    event.preventDefault();
+    const submit = loginForm.querySelector('[type="submit"]');
+    if (submit.disabled) return;
+    submit.disabled = true;
+    try {
+      const result = await signIn(get("#web-account").value, get("#web-password").value, "web");
+      if (!result.ok) { flashLogin(result.error); return; }
+      flashLogin("");
+      webAccount = result.account;
+      get("#date-range").value = "7";
+      get("#report-user").value = "";
+      loginForm.reset();
+      showSurface();
+    } catch { flashLogin("登录未完成，请重试。"); }
+    finally { submit.disabled = false; }
+  });
+  get("#web-sign-out").addEventListener("click", () => signOut());
+  get(".demo-accounts").addEventListener("click", event => {
+    const fillButton = event.target.closest("button[data-fill]");
+    if (!fillButton) return;
+    get("#web-account").value = fillButton.dataset.fill;
+    get("#web-password").value = DEMO_PASSWORD;
+    flashLogin("");
+    loginForm.querySelector('[type="submit"]').focus();
+  });
+  window.addEventListener("hashchange", showSurface);
+  showSurface();
+})();
+</script>
+<script>
+    (() => {
+      const root = document.querySelector('[data-surface="android"]');
+      const demo = window.liveAssistantDemo;
+      if (!root || !demo) return;
+
+      const views = [...root.querySelectorAll('[data-android-view]')];
+      const tabs = [...root.querySelectorAll('[data-android-tab]')];
+      const fields = Object.fromEntries([...root.querySelectorAll('[data-android-field]')]
+        .map((field) => [field.dataset.androidField, field]));
+      const getAction = (name) => root.querySelector('[data-android-action="' + name + '"]');
+      const login = root.querySelector('[data-android-form="login"]');
+      const faq = root.querySelector('[data-android-form="faq"]');
+      const roomPicker = root.querySelector('[data-android-input="room"]');
+      const faqPicker = root.querySelector('[data-android-input="faq"]');
+      const voice = root.querySelector('[data-android-input="voice"]');
+      const nav = root.querySelector('[data-android-nav]');
+      const extra = root.querySelector('[data-android-extra]');
+      const credentials = root.querySelector('#android-credentials');
+      const roomOption = root.querySelector('#android-room-option');
+      const loginButton = login.querySelector('button[type="submit"]');
+
+      const defaultReplies = {
+        outdoor: { question: '这顶帐篷可以住几个人？', answer: '这顶帐篷适合两人使用，收纳后可放进背包。' },
+        new: { question: '新品什么时候发货？', answer: '发货时间请看商品页，付款前可以查看预计送达日期。' },
+        camp: { question: '露营灯可以露天使用吗？', answer: '可以在露营时使用。防水等级和使用限制请以商品页说明为准。' },
+      };
+      const roomLabels = { outdoor: '装备直播间', new: '新品专场', camp: '周末露营专场' };
+      const faqLabels = { outdoor: '帐篷可容纳几个人', new: '新品什么时候发货', camp: '露营灯的室外使用' };
+      const profiles = new Map();
+      let pendingLogin = null;
+      let account = null;
+      let profile = null;
+      let screen = 'login';
+      let phase = 'idle';
+      let reason = '';
+      let usb = true;
+      let answers = 0;
+      let lastSpeech = '';
+      let lastQuestion = '';
+      let recent = '暂无已结束场次';
+
+      function roomName() {
+        return roomPicker.selectedOptions[0].textContent;
+      }
+
+      function report(event, status = phase) {
+        if (!account) return;
+        demo.report({ username: account.username, event, status, room: roomName(), replies: answers, usb, lastSpeech });
+      }
+
+      function configureAccount() {
+        const merchantName = account.name || account.merchantName || account.displayName || account.username;
+        if (!profiles.has(account.username)) {
+          const replies = Object.fromEntries(Object.entries(defaultReplies).map(([key, entry]) => [key, { ...entry }]));
+          profiles.set(account.username, { replies, room: 'outdoor', faq: 'outdoor', voice: 'clear', camp: false, recent: '暂无已结束场次' });
+        }
+        profile = profiles.get(account.username);
+        const roomKeys = profile.camp ? ['outdoor', 'new', 'camp'] : ['outdoor', 'new'];
+        roomPicker.replaceChildren(...roomKeys.map((key) => new Option(merchantName + ' · ' + roomLabels[key], key)));
+        faqPicker.replaceChildren(...roomKeys.map((key) => new Option(faqLabels[key], key)));
+        roomPicker.value = profile.room;
+        faqPicker.value = profile.faq;
+        voice.value = profile.voice;
+        faq.elements.answer.value = profile.replies[profile.faq].answer;
+        fields.merchant.textContent = merchantName;
+        fields.username.textContent = account.username;
+        fields['room-feedback'].textContent = '';
+        fields['faq-feedback'].textContent = '';
+        fields['voice-feedback'].textContent = '新回复使用所选音色。';
+        fields.test.textContent = '尚未测试。';
+        roomOption.hidden = true;
+        roomOption.querySelector('span').firstChild.textContent = merchantName + ' · ' + roomLabels.camp;
+        const addRoom = getAction('room-options');
+        addRoom.hidden = profile.camp;
+        addRoom.setAttribute('aria-expanded', 'false');
+        recent = profile.recent;
+        phase = 'idle';
+        reason = '';
+        usb = true;
+        answers = 0;
+        lastSpeech = '';
+        lastQuestion = '';
+      }
+
+      function showAuthError(message) {
+        fields['auth-error'].textContent = message;
+        fields['auth-error'].hidden = !message;
+      }
+
+      function signOut(message = '') {
+        if (!account) return;
+        if (answers) profile.recent = '已播报 ' + answers + ' 条';
+        report('logout', 'offline');
+        account = null;
+        profile = null;
+        phase = 'idle';
+        reason = '';
+        answers = 0;
+        lastSpeech = '';
+        lastQuestion = '';
+        recent = '暂无已结束场次';
+        login.reset();
+        showAuthError(message);
+        show('login');
+      }
+
+      function render() {
+        const running = phase === 'running';
+        const paused = phase === 'paused';
+        for (const view of views) view.hidden = view.dataset.androidView !== screen;
+        nav.hidden = !account;
+        for (const tab of tabs) {
+          if (tab.dataset.androidTab === screen || tab.dataset.androidTab === 'live' && screen === 'device') {
+            tab.setAttribute('aria-current', 'page');
+          } else {
+            tab.removeAttribute('aria-current');
+          }
+        }
+
+        fields.phase.textContent = ({ idle: '待开始', running: '助播中', paused: '待恢复', ended: '已结束' })[phase];
+        fields.phase.dataset.state = phase;
+        fields.comments.textContent = running ? '接收中 · 演示' : '已授权';
+        fields.usb.textContent = usb ? 'USB Audio 已接入' : 'USB 已断开';
+        fields.speech.textContent = running && lastQuestion ? lastSpeech : '等待直播间评论。';
+        fields.question.hidden = !running || !lastQuestion;
+        fields.question.textContent = lastQuestion ? '收到评论 ' + lastQuestion : '';
+        fields.notice.textContent = reason || '在抖音开启直播后，就可以开始助播。';
+        fields['device-title'].textContent = usb ? 'USB Audio' : 'USB 未连接';
+        fields['device-state'].textContent = usb ? '已连接' : '已断开';
+        fields.route.textContent = usb ? 'USB Audio' : '暂停输出';
+        fields.recent.textContent = recent;
+
+        const play = getAction('play');
+        play.textContent = running ? '暂停助播' : paused ? '恢复助播' : '开始助播';
+        play.dataset.tone = running ? 'pause' : 'start';
+        play.disabled = !running && !usb;
+        extra.hidden = !running && !paused;
+        getAction('takeover').hidden = !running;
+        getAction('simulate').hidden = !running;
+        getAction('test').disabled = !usb || running;
+        getAction('usb').textContent = usb ? '模拟拔出 USB' : '模拟接入 USB';
+      }
+
+      function show(next) {
+        screen = account ? next : 'login';
+        render();
+        root.querySelector('[data-android-view="' + screen + '"] h1').focus({ preventScroll: true });
+      }
+
+      function refresh(event) {
+        render();
+        report(event);
+      }
+
+      function stopSpeaking(message) {
+        phase = 'paused';
+        reason = message;
+        lastQuestion = '';
+      }
+
+      root.addEventListener('click', (event) => {
+        const tab = event.target.closest('[data-android-tab]');
+        if (tab) {
+          show(tab.dataset.androidTab);
+          return;
+        }
+        const button = event.target.closest('[data-android-action]');
+        if (!button) return;
+        if (!account && button.dataset.androidAction !== 'credentials') return;
+        let reportEvent = button.dataset.androidAction;
+
+        switch (button.dataset.androidAction) {
+          case 'credentials':
+            credentials.hidden = !credentials.hidden;
+            button.setAttribute('aria-expanded', String(!credentials.hidden));
+            button.textContent = credentials.hidden ? '显示演示账号' : '隐藏演示账号';
+            return;
+          case 'back': show('live'); return;
+          case 'device': show('device'); return;
+          case 'room-options':
+            roomOption.hidden = !roomOption.hidden;
+            button.setAttribute('aria-expanded', String(!roomOption.hidden));
+            return;
+          case 'add-room':
+            profile.camp = true;
+            roomPicker.add(new Option(roomOption.querySelector('span').firstChild.textContent, 'camp'));
+            faqPicker.add(new Option(faqLabels.camp, 'camp'));
+            roomOption.hidden = true;
+            getAction('room-options').hidden = true;
+            fields['room-feedback'].textContent = '直播间已添加，可在上方选择。';
+            roomPicker.focus();
+            return;
+          case 'play':
+            if (phase === 'running') {
+              stopSpeaking('助播已暂停。直播声音可由现场人员接管。');
+              reportEvent = 'pause';
+            } else if (usb) {
+              if (phase === 'ended') {
+                answers = 0;
+                lastSpeech = '';
+              }
+              phase = 'running';
+              reason = '助播正在接收当前场次的新评论。';
+              lastQuestion = '';
+              reportEvent = 'start';
+            } else {
+              return;
+            }
+            break;
+          case 'takeover':
+            stopSpeaking('已切到人工接管。恢复后只接收新任务。');
+            reportEvent = 'pause';
+            break;
+          case 'end':
+            phase = 'ended';
+            reason = '本场助播已结束。';
+            recent = '已播报 ' + answers + ' 条';
+            profile.recent = recent;
+            lastQuestion = '';
+            break;
+          case 'simulate': {
+            if (phase !== 'running' || !usb) return;
+            const message = profile.replies[roomPicker.value];
+            lastQuestion = message.question;
+            lastSpeech = message.answer;
+            answers += 1;
+            reportEvent = 'answer';
+            break;
+          }
+          case 'usb':
+            usb = !usb;
+            if (!usb) {
+              if (phase === 'running') stopSpeaking('USB 已断开，已停止播报。');
+              else reason = 'USB 已断开，请检查音频设备。';
+              fields.test.textContent = 'USB 已断开。';
+            } else {
+              reason = phase === 'paused' ? 'USB 已恢复。确认场次后可恢复助播。' : '';
+              fields.test.textContent = 'USB 已接入，可重新检测。';
+            }
+            break;
+          case 'test':
+            if (usb && phase !== 'running') fields.test.textContent = '模拟测试完成，输出路由为 USB Audio。';
+            return;
+          case 'detect':
+            fields.test.textContent = usb ? '已识别 USB Audio。' : '未识别到 USB 设备。';
+            return;
+          case 'preview':
+            fields['faq-feedback'].textContent = faq.elements.answer.value.trim() || '先填写回复内容。';
+            return;
+          case 'logout': signOut(); return;
+          default: return;
+        }
+        refresh(reportEvent);
+      });
+
+      login.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        if (pendingLogin || account) return;
+        const username = login.elements.username.value.trim().toLowerCase();
+        const password = login.elements.password.value;
+        const request = { username, revoked: '' };
+        pendingLogin = request;
+        loginButton.disabled = true;
+        login.setAttribute('aria-busy', 'true');
+        showAuthError('');
+        let result;
+        try {
+          result = await demo.signIn(username, password, 'android');
+        } catch {
+          result = { ok: false, error: '暂时无法登录，请重试。' };
+        } finally {
+          pendingLogin = null;
+          loginButton.disabled = false;
+          login.removeAttribute('aria-busy');
+        }
+        if (request.revoked || !result?.ok) {
+          showAuthError(request.revoked || result?.error || '请核对商户账号和密码。');
+          return;
+        }
+        account = { ...result.account, username: result.account?.username || username };
+        configureAccount();
+        login.reset();
+        show('live');
+        report('sign-in');
+      });
+
+      window.addEventListener('live-account-revoked', (event) => {
+        const username = event.detail?.username?.toLowerCase();
+        if (!username) return;
+        const message = event.detail.reason || '商户账号已停用，请联系管理员。';
+        if (pendingLogin?.username === username) pendingLogin.revoked = message;
+        if (account?.username.toLowerCase() === username) signOut(message);
+      });
+
+      faq.addEventListener('submit', (event) => {
+        event.preventDefault();
+        if (!profile) return;
+        const answer = faq.elements.answer.value.trim();
+        if (!answer) {
+          fields['faq-feedback'].textContent = '先填写回复内容。';
+          return;
+        }
+        profile.replies[faqPicker.value].answer = answer;
+        fields['faq-feedback'].textContent = '已发布。此后的评论将使用这条回复。';
+      });
+
+      roomPicker.addEventListener('change', () => {
+        if (!profile) return;
+        profile.room = roomPicker.value;
+        phase = 'idle';
+        reason = usb ? '已切换直播间。确认开播后开始助播。' : 'USB 已断开，请检查音频设备。';
+        answers = 0;
+        lastSpeech = '';
+        lastQuestion = '';
+        refresh('room');
+      });
+      faqPicker.addEventListener('change', () => {
+        if (!profile) return;
+        profile.faq = faqPicker.value;
+        faq.elements.answer.value = profile.replies[profile.faq].answer;
+        fields['faq-feedback'].textContent = '';
+      });
+      voice.addEventListener('change', () => {
+        if (!profile) return;
+        profile.voice = voice.value;
+        fields['voice-feedback'].textContent = '已选择' + voice.selectedOptions[0].textContent + '，用于下一条回复。';
+      });
+      render();
+    })();
+  </script>
+</body>
+</html>

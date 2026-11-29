@@ -23,3 +23,7 @@
 | 管理员 Web | [平台总览](prototype-images/admin/admin-overview.png) · [用户管理](prototype-images/admin/admin-users.png) · [创建用户](prototype-images/admin/admin-create.png) · [用户详情与管理记录](prototype-images/admin/admin-user-detail.png) · [数据分析](prototype-images/admin/admin-analytics.png) |
 | 直播用户 Web | [直播配置](prototype-images/merchant/merchant-setup.png) · [数据统计](prototype-images/merchant/merchant-stats.png) · [单场明细](prototype-images/merchant/merchant-session-detail.png) |
 | Android | [账号登录](prototype-images/android/android-login.png) · [新用户的直播操作](prototype-images/android/android-new-account.png) · [设备检查](prototype-images/android/android-device.png) · [双端共享配置](prototype-images/android/android-shared-config.png) · [使用网页发布的回复](prototype-images/android/android-uses-web-reply.png) |
+
+## 历史版本
+
+[历代原型与早期设计文档](archive/README.md)收录了初版、角色与账号改版、管理员与商户联动，以及离线语音演示计划。

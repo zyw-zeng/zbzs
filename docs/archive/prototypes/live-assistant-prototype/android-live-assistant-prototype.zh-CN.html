@@ -1,0 +1,1222 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="抖音无人直播助手网页场控台与 Android 播放端交互原型">
+<title>抖音无人直播助手 · 交互原型</title>
+<style>
+  :root {
+    color-scheme: light;
+    --bg: #f3f6f3;
+    --surface: #fff;
+    --ink: #152526;
+    --muted: #506465;
+    --light-text: #778b88;
+    --line: #dce6e1;
+    --accent: #087e78;
+    --accent-deep: #065c57;
+    --mint: #e3f4ec;
+    --nav: #102826;
+    --amber: #8b5009;
+    --danger: #ac3131;
+    --font: "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+  }
+  *, *::before, *::after { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.63 var(--font); }
+  h1, h2, h3, p, dl, dd { margin: 0; }
+  h1, h2, h3 { line-height: 1.3; }
+  h1 { font-size: clamp(26px, 3vw, 36px); font-weight: 760; letter-spacing: -.05em; }
+  h2 { font-size: 17px; font-weight: 730; }
+  h3 { font-size: 15px; }
+  small { font-size: .84em; }
+  a { color: var(--accent-deep); text-underline-offset: .25em; }
+  button, select, input { font: inherit; }
+  button { cursor: pointer; }
+  button[disabled] { cursor: default; opacity: .52; }
+  :focus-visible { outline: 3px solid #109592; outline-offset: 3px; }
+  .icons { width: 0; height: 0; position: absolute; }
+  .icon { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; vertical-align: middle; }
+  .layout { display: grid; grid-template-columns: 214px minmax(0, 1fr); min-height: 100vh; }
+  .sidebar { position: sticky; top: 0; height: 100dvh; background: var(--nav); color: #f1f7f3; padding: 24px 14px 18px; display: flex; flex-direction: column; gap: 25px; }
+  .brand { display: flex; align-items: center; gap: 10px; padding: 0 5px; }
+  .brand-mark { width: 36px; height: 36px; flex: none; display: grid; place-items: center; border-radius: 10px; color: #073932; background: #a4eccb; }
+  .brand-mark .icon { width: 23px; height: 23px; }
+  .brand-word { font-weight: 750; font-size: 15px; white-space: nowrap; }
+  .workspace { display: flex; gap: 9px; align-items: center; padding: 10px; border: 1px solid #36524e; border-radius: 8px; color: #d5e8e0; }
+  .workspace-letter { flex: none; display: grid; place-items: center; width: 26px; height: 26px; border-radius: 6px; background: #235047; color: #c8f0de; font-size: 12px; font-weight: 700; }
+  .nav-caption { color: #a1bcb4; font-size: 11px; padding: 0 9px; margin-bottom: 6px; }
+  .nav-links { display: grid; gap: 4px; }
+  .nav-link { display: flex; gap: 10px; align-items: center; padding: 10px; border-radius: 8px; color: #c4d8d2; text-decoration: none; white-space: nowrap; }
+  .nav-link:hover { color: #fff; background: #1d3b37; }
+  .nav-link[aria-current="page"] { color: #dbfff0; background: #204a41; font-weight: 700; }
+  .nav-link[aria-current="page"] .icon { color: #8bf1c7; }
+  .sidebar-foot { margin-top: auto; padding-top: 10px; border-top: 1px solid #34504b; }
+  .main { min-width: 0; }
+  .topbar { height: 66px; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 0 28px; background: var(--surface); border-bottom: 1px solid var(--line); }
+  .crumb, .topbar-right { display: flex; align-items: center; gap: 10px; }
+  .crumb { color: var(--muted); }
+  .crumb strong { color: var(--ink); }
+  .crumb .icon { width: 14px; height: 14px; }
+  .prototype-tag { color: #855c22; background: #fff5e1; padding: 4px 9px; border-radius: 5px; white-space: nowrap; font-size: 12px; }
+  .avatar { width: 31px; height: 31px; border-radius: 50%; display: grid; place-items: center; flex: none; background: #dbeee2; color: #175b45; font-size: 12px; font-weight: 750; }
+  .screen { max-width: 1680px; margin: auto; padding: 24px 28px 36px; }
+  .page-heading { display: flex; align-items: end; justify-content: space-between; gap: 14px 22px; margin-bottom: 20px; }
+  .page-heading > div:first-child { min-width: 0; }
+  .eyebrow { color: var(--accent-deep); font-weight: 730; font-size: 12px; margin-bottom: 4px; }
+  .page-subtitle { color: var(--muted); margin-top: 5px; }
+  .heading-actions { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 7px; }
+  .btn { min-height: 38px; padding: 6px 12px; display: inline-flex; justify-content: center; align-items: center; gap: 6px; border: 1px solid #cddcd4; background: var(--surface); color: var(--ink); border-radius: 8px; font-weight: 680; line-height: 1.4; white-space: nowrap; text-decoration: none; }
+  .btn:hover:not([disabled]) { background: #eef6f1; }
+  .btn-primary { background: var(--accent-deep); border-color: var(--accent-deep); color: #fff; }
+  .btn-primary:hover:not([disabled]) { background: #064742; }
+  .btn-danger { color: var(--danger); border-color: #e8c9c6; background: #fff5f4; }
+  .btn-danger:hover:not([disabled]) { background: #fce8e5; }
+  .btn-small { min-height: 32px; padding: 4px 9px; font-size: 12px; }
+  .btn-small .icon { width: 15px; height: 15px; }
+  .badge { display: inline-flex; align-items: center; gap: 5px; width: max-content; max-width: 100%; border-radius: 5px; background: #eef3f1; color: #4d6660; padding: 3px 7px; font-size: 11px; line-height: 1.4; font-weight: 680; white-space: nowrap; }
+  .badge-good { background: #def2e7; color: #166342; }
+  .badge-warn { background: #fff0d9; color: #815013; }
+  .badge-neutral { background: #edf2f0; color: #4d6660; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex: none; background: currentColor; }
+  .panel { min-width: 0; border: 1px solid var(--line); border-radius: 11px; background: var(--surface); }
+  .panel-head { padding: 15px 16px; display: flex; gap: 8px; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--line); }
+  .panel-head h2 { display: flex; align-items: center; gap: 7px; }
+  .panel-head h2 .icon { color: var(--accent); }
+  .muted { color: var(--muted); }
+  .health { display: grid; grid-template-columns: 1.12fr 1fr 1.06fr 1fr; margin-bottom: 14px; }
+  .health-cell { min-width: 0; display: flex; align-items: center; gap: 10px; padding: 13px 14px; }
+  .health-cell + .health-cell { border-left: 1px solid var(--line); }
+  .health-icon { flex: none; display: grid; place-items: center; width: 32px; height: 32px; border-radius: 8px; background: #e6f2ea; color: #196652; }
+  .health-cell dt { color: var(--muted); font-size: 12px; }
+  .health-cell dd { font-size: 13px; font-weight: 750; overflow-wrap: anywhere; }
+  .notice { background: #e7f4eb; border: 1px solid #cde6d5; border-radius: 8px; padding: 9px 12px; margin-bottom: 14px; color: #235741; display: flex; align-items: center; gap: 8px; }
+  .notice.warn { background: #fff2de; border-color: #f1d8b0; color: #7b4c17; }
+  .metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 14px; }
+  .metric { display: grid; gap: 2px; padding: 12px 14px; }
+  .metric-top { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 12px; }
+  .metric-top .icon { width: 15px; height: 15px; color: var(--accent); }
+  .metric strong { font-size: 25px; font-weight: 750; line-height: 1.3; font-variant-numeric: tabular-nums; letter-spacing: -.045em; }
+  .metric strong small { font-size: 12px; color: var(--muted); letter-spacing: 0; }
+  .desk { display: grid; grid-template-columns: 1.14fr 1fr .98fr; gap: 12px; align-items: start; }
+  .desk > .panel { height: 100%; }
+  .filter { display: flex; gap: 4px; padding: 10px 10px 8px; flex-wrap: wrap; }
+  .filter button { color: var(--muted); background: transparent; font-size: 12px; border: 0; border-radius: 5px; padding: 4px 7px; }
+  .filter button[aria-pressed="true"] { color: var(--accent-deep); background: var(--mint); font-weight: 740; }
+  .comment-list { display: grid; gap: 4px; padding: 0 9px 9px; }
+  .comment { display: grid; grid-template-columns: 26px minmax(0, 1fr) auto; gap: 3px 7px; align-items: center; text-align: left; padding: 8px 7px; width: 100%; border: 1px solid transparent; border-bottom-color: #eef3f0; border-radius: 5px; background: #fff; color: var(--ink); }
+  .comment:hover { background: #f5faf7; }
+  .comment[aria-pressed="true"] { background: #eff8f2; border: 1px solid #b8dcca; box-shadow: inset 3px 0 #2f9d79; }
+  .comment-avatar { grid-row: 1 / 3; align-self: start; display: grid; place-items: center; width: 25px; height: 25px; border-radius: 50%; color: #365e54; background: #e2efe7; font-size: 11px; }
+  .comment-meta { color: var(--muted); font-size: 11px; }
+  .comment-meta time { margin-left: 4px; font-variant-numeric: tabular-nums; }
+  .comment-body { grid-column: 2 / 4; overflow-wrap: anywhere; line-height: 1.42; }
+  .empty { padding: 15px; color: var(--muted); }
+  .reply-body, .playback-body { display: grid; gap: 11px; padding: 13px; }
+  .detail-label { display: flex; align-items: center; justify-content: space-between; gap: 6px; color: var(--muted); font-size: 12px; }
+  .reply-quote { margin: 3px 0 0; font-size: 14px; font-weight: 700; overflow-wrap: anywhere; }
+  .spoken { min-height: 70px; border: 1px solid #d4e8dc; background: #f2f8f4; border-radius: 8px; padding: 9px 10px; }
+  .spoken p + p { margin-top: 4px; }
+  .fact { display: flex; gap: 7px; align-items: start; border: 1px solid #e2eae6; border-radius: 7px; padding: 8px; }
+  .fact .icon { color: var(--accent); width: 16px; height: 16px; margin-top: 2px; }
+  .fact strong { font-size: 12px; display: block; }
+  .reply-controls { display: flex; gap: 6px; flex-wrap: wrap; }
+  .now { padding: 10px; border-radius: 8px; background: #113a34; color: #f0faf4; }
+  .now .detail-label { color: #c5e4d8; }
+  .now h3 { margin-top: 4px; }
+  .progress-line { background: #335d54; border-radius: 99px; height: 5px; margin: 9px 0 4px; overflow: hidden; }
+  .progress-line span { display: block; width: 38%; background: #75e5b4; height: 100%; }
+  .now-time { display: flex; justify-content: space-between; color: #d2e7dd; font-size: 11px; gap: 5px; }
+  .queue { list-style: none; padding: 0; margin: 0; min-height: 30px; }
+  .queue li { display: flex; gap: 7px; align-items: center; font-size: 12px; padding: 5px 0; }
+  .queue li + li { border-top: 1px solid #eef3f0; }
+  .queue li .mark { flex: none; width: 19px; height: 19px; background: #eef4ef; border-radius: 5px; display: grid; place-items: center; color: var(--muted); }
+  .queue li span:nth-child(2) { flex: 1; }
+  .playback-footer { border-top: 1px solid var(--line); padding-top: 7px; font-size: 11px; color: var(--muted); }
+  .playback-footer .btn { margin-top: 6px; }
+  .activity { margin-top: 12px; }
+  .events { display: grid; padding: 5px 14px; list-style: none; margin: 0; }
+  .events li { display: grid; grid-template-columns: 67px 110px 1fr; gap: 9px; padding: 6px 0; color: var(--muted); font-size: 12px; }
+  .events li + li { border-top: 1px solid #edf2ef; }
+  .events time { font-variant-numeric: tabular-nums; }
+  .events strong { color: var(--ink); }
+  .setup-grid { display: grid; grid-template-columns: 1.25fr 1fr; gap: 14px; align-items: start; }
+  .setup-body { display: grid; padding: 16px; gap: 15px; }
+  .field-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 13px; }
+  .field { display: grid; gap: 5px; color: var(--muted); font-size: 12px; }
+  .field select { min-width: 0; width: 100%; color: var(--ink); background: #f8fbf9; border: 1px solid #d6e3db; border-radius: 7px; padding: 8px; }
+  .checklist { margin: 0; padding: 0; list-style: none; }
+  .checklist li { display: flex; justify-content: space-between; gap: 8px; align-items: center; padding: 9px 0; }
+  .checklist li + li { border-top: 1px solid var(--line); }
+  .checklist li div { min-width: 0; }
+  .checklist li p { color: var(--muted); font-size: 12px; }
+  dialog { width: min(480px, calc(100% - 28px)); border: 1px solid #c8dcd3; border-radius: 13px; padding: 0; color: var(--ink); box-shadow: 0 18px 64px #14292535; }
+  dialog::backdrop { background: #0d2422a8; }
+  .dialog-body { display: grid; gap: 12px; padding: 17px; }
+  .dialog-body footer { display: flex; justify-content: end; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
+  .mode-options { display: grid; gap: 8px; }
+  .mode-option { display: flex; align-items: center; gap: 9px; text-align: left; justify-content: space-between; white-space: normal; }
+  .mode-option strong { display: block; }
+  .mode-option small { display: block; color: var(--muted); font-weight: 400; }
+  .toast { position: fixed; bottom: 18px; right: 18px; z-index: 2; max-width: min(360px, calc(100% - 36px)); background: #153d35; color: #fff; padding: 9px 14px; border-radius: 8px; box-shadow: 0 4px 20px #162b2233; }
+  @media (max-width: 1250px) {
+    .layout { grid-template-columns: 185px minmax(0, 1fr); }
+    .screen { padding-inline: 19px; }
+    .topbar { padding-inline: 19px; }
+  }
+  @media (max-width: 1060px) {
+    .desk { grid-template-columns: 1fr 1fr; }
+    .desk > :last-child { grid-column: 1 / -1; }
+    .health { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .health-cell:nth-of-type(3) { border-left: 0; }
+    .health-cell:nth-of-type(n+3) { border-top: 1px solid var(--line); }
+  }
+  @media (max-width: 720px) {
+    .layout { display: block; }
+    .sidebar { position: static; height: auto; padding: 12px; gap: 9px; }
+    .workspace, .nav-caption, .sidebar-foot { display: none; }
+    .nav-links { display: flex; flex-wrap: wrap; gap: 2px; }
+    .nav-link { font-size: 12px; padding: 6px 7px; }
+    .nav-link .icon { width: 14px; height: 14px; }
+    .topbar { height: 45px; padding-inline: 13px; }
+    .topbar .profile-name, .crumb .root-name, .crumb .icon { display: none; }
+    .topbar-right { gap: 5px; }
+    .screen { padding: 16px 12px 24px; }
+    .page-heading { align-items: start; flex-direction: column; margin-bottom: 13px; }
+    .heading-actions { justify-content: start; }
+    .metrics { grid-template-columns: 1fr 1fr; }
+    .desk, .setup-grid { grid-template-columns: 1fr; }
+    .desk > :last-child { grid-column: auto; }
+    .events li { grid-template-columns: 63px minmax(0, 1fr); }
+    .events li > span { grid-column: 2; }
+    .health-cell { padding: 9px; gap: 6px; }
+    .health-icon { width: 25px; height: 25px; }
+    .health-icon .icon { width: 15px; height: 15px; }
+  }
+  @media (max-width: 360px) {
+    .field-grid { grid-template-columns: 1fr; }
+  }
+</style>
+<style>
+  .secondary-grid { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(250px, 1fr); gap: 18px; align-items: start; }
+  .secondary-stack { display: grid; gap: 18px; }
+  .secondary-body { padding: 0 20px 20px; }
+  .secondary-item { display: flex; align-items: center; gap: 12px; min-width: 0; }
+  .secondary-item > :nth-child(2) { flex: 1; min-width: 0; }
+  .secondary-symbol { display: grid; flex: 0 0 38px; height: 38px; place-items: center; border-radius: 11px; background: #eaf5f2; color: #087e78; }
+  .secondary-item strong, .secondary-table strong { display: block; font-size: 14px; }
+  .secondary-muted { margin: 4px 0 0; color: #5b6d6a; font-size: 12px; line-height: 1.55; }
+  .secondary-lines { margin: 15px 0 0; }
+  .secondary-lines > div { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 11px 0; border-bottom: 1px solid #e8eeeb; font-size: 13px; }
+  .secondary-lines > div:last-child { border-bottom: 0; padding-bottom: 0; }
+  .secondary-lines dt { color: #5b6d6a; }
+  .secondary-lines dd { margin: 0; text-align: right; font-weight: 600; }
+  .secondary-pair { margin-top: 16px; padding: 13px 15px; border: 1px dashed #b7d9d3; border-radius: 11px; background: #f4faf8; }
+  .secondary-pair code { margin-left: 9px; color: #087e78; font-size: 15px; font-weight: 700; letter-spacing: .05em; }
+  .secondary-table-wrap { overflow-x: auto; }
+  .secondary-table { width: 100%; border-collapse: collapse; font-size: 13px; text-align: left; }
+  .secondary-table th, .secondary-table td { padding: 12px 13px; border-bottom: 1px solid #e8eeeb; vertical-align: middle; }
+  .secondary-table th { color: #5b6d6a; font-size: 12px; font-weight: 650; white-space: nowrap; }
+  .secondary-table tr:last-child td { border-bottom: 0; }
+  .secondary-table td:last-child { white-space: nowrap; }
+  .secondary-version { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 16px; border-radius: 13px; background: #f1f8f6; }
+  .secondary-version strong { display: block; font-size: 18px; }
+  .secondary-timeline { list-style: none; padding: 0; margin: 0; }
+  .secondary-timeline li { position: relative; margin-left: 7px; padding: 0 0 15px 16px; border-left: 1px solid #dce8e4; }
+  .secondary-timeline li::before { position: absolute; top: 5px; left: -5px; width: 9px; height: 9px; border: 2px solid #fff; border-radius: 50%; background: #087e78; content: ''; }
+  .secondary-timeline li:last-child { padding-bottom: 0; border-color: transparent; }
+  .secondary-timeline strong { display: block; font-size: 13px; }
+  .secondary-timeline p { margin: 3px 0 0; }
+  .secondary-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-bottom: 18px; }
+  .secondary-metric { min-height: 97px; padding: 14px 17px; }
+  .secondary-metric dt { color: #5b6d6a; font-size: 12px; }
+  .secondary-metric dd { margin: 5px 0 0; color: #152526; font-size: 26px; font-weight: 730; font-variant-numeric: tabular-nums; }
+  .secondary-chart { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 8px; list-style: none; margin: 0; padding: 6px 4px 0; }
+  .secondary-chart li { display: grid; grid-template-rows: 102px auto; gap: 6px; align-items: end; text-align: center; }
+  .secondary-bar { width: 100%; max-width: 35px; height: var(--height); margin: 0 auto; padding-top: 5px; border-radius: 5px 5px 2px 2px; background: #d8ebe6; color: #315e58; font-size: 10px; }
+  .secondary-bar-high { background: #087e78; color: #fff; }
+  .secondary-chart time { font-size: 10px; color: #5b6d6a; font-variant-numeric: tabular-nums; }
+  @media (max-width: 900px) { .secondary-grid { grid-template-columns: minmax(0, 1fr); } }
+  @media (max-width: 560px) {
+    .secondary-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .secondary-body { padding-right: 14px; padding-left: 14px; }
+    .secondary-table { min-width: 465px; }
+    .secondary-chart { gap: 4px; }
+  }
+</style>
+<style>
+    .phone-preview-layout {
+      display: grid;
+      grid-template-columns: minmax(320px, 1.05fr) minmax(300px, 1fr);
+      gap: 20px;
+      align-items: start;
+    }
+    .phone-preview-badge { gap: 7px; white-space: nowrap; }
+    .phone-preview-badge > span {
+      height: 7px;
+      width: 7px;
+      background: #087e78;
+      border-radius: 50%;
+    }
+    .phone-preview-stage {
+      display: grid;
+      justify-items: center;
+      gap: 17px;
+      padding: 22px clamp(16px, 4vw, 42px) 20px;
+      border: 1px solid #e1e5db;
+      border-radius: 24px;
+      color: #526663;
+      background: radial-gradient(ellipse at 50% 19%, #fcfbf4, transparent 67%), #eeeee4;
+    }
+    .phone-preview-stage-label {
+      display: flex;
+      align-items: center;
+      justify-self: start;
+      gap: 7px;
+      color: #485c55;
+      font-size: 12px;
+      font-weight: 650;
+    }
+    .phone-preview-stage-label .icon { width: 15px; height: 15px; }
+    .phone-preview-stage-caption { margin: 0; font-size: 11px; }
+    .phone-preview-device {
+      box-sizing: border-box;
+      width: min(100%, 290px);
+      display: grid;
+      gap: 12px;
+      padding: 13px 14px 17px;
+      border: 8px solid #192c2c;
+      border-radius: 33px;
+      color: #152526;
+      background: #f4f7f5;
+      box-shadow: 0 20px 36px #29433d28, 0 1px 0 2px #162b2a33;
+    }
+    .phone-preview-camera {
+      width: 62px;
+      height: 12px;
+      margin: -6px auto 0;
+      border-radius: 12px;
+      background: #192c2c;
+    }
+    .phone-preview-header, .phone-preview-usb, .phone-preview-current-heading,
+    .phone-preview-queue, .phone-preview-route, .phone-preview-panel-heading {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+    }
+    .phone-preview-header { min-width: 0; }
+    .phone-preview-header h2 { margin: 0; font-size: 15px; line-height: 1.3; }
+    .phone-preview-header p { margin: 2px 0 0; font-size: 11px; color: #516563; }
+    .phone-preview-app-icon, .phone-preview-usb-icon, .phone-preview-panel-icon,
+    .phone-preview-chain-icon {
+      display: grid;
+      flex: 0 0 auto;
+      place-items: center;
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      color: #086a64;
+      background: #e1f0e9;
+    }
+    .phone-preview-app-icon { color: white; background: #087e78; }
+    .phone-preview-device .icon { width: 16px; height: 16px; }
+    .phone-preview-status {
+      margin-inline-start: auto;
+      padding: 4px 7px;
+      border-radius: 7px;
+      background: #e7eeeb;
+      color: #3f5653;
+      font-size: 10px;
+      text-align: center;
+    }
+    .phone-preview-session {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      align-items: end;
+      gap: 3px 6px;
+      padding: 14px 12px;
+      border-radius: 14px;
+      background: linear-gradient(118deg, #132b2b, #255046);
+      color: #fff;
+    }
+    .phone-preview-session span {
+      grid-column: 1 / -1;
+      font-size: 10px;
+      color: #c1dbd2;
+    }
+    .phone-preview-session strong { font-size: 17px; font-weight: 650; }
+    .phone-preview-session small { color: #c1e6d6; font-size: 10px; }
+    .phone-preview-usb, .phone-preview-current, .phone-preview-queue {
+      border: 1px solid #e1e8e3;
+      border-radius: 12px;
+      background: #ffffff;
+    }
+    .phone-preview-usb { padding: 8px; }
+    .phone-preview-usb strong { display: block; font-size: 12px; }
+    .phone-preview-usb div span { color: #536662; font-size: 11px; }
+    .phone-preview-current { padding: 10px 11px; }
+    .phone-preview-current-heading, .phone-preview-queue { justify-content: space-between; }
+    .phone-preview-current h3, .phone-preview-queue h3 { margin: 0; font-size: 12px; }
+    .phone-preview-current-heading span { color: #0b665d; font-size: 10px; text-align: end; }
+    .phone-preview-current p { margin: 7px 0 9px; font-size: 12px; line-height: 1.65; }
+    .phone-preview-wave {
+      height: 18px;
+      color: #087e78;
+      background: repeating-linear-gradient(90deg, currentColor 0 2px, transparent 2px 6px);
+      opacity: 0.55;
+      clip-path: polygon(0 37%, 5% 44%, 9% 26%, 12% 56%, 17% 8%, 22% 46%, 26% 23%, 32% 43%, 37% 12%, 43% 43%, 48% 22%, 53% 40%, 58% 12%, 65% 44%, 71% 40%, 75% 13%, 81% 37%, 87% 7%, 92% 28%, 96% 42%, 100% 38%, 100% 62%, 96% 59%, 92% 78%, 87% 91%, 81% 63%, 75% 86%, 71% 62%, 65% 68%, 58% 81%, 53% 61%, 48% 78%, 43% 57%, 37% 86%, 32% 60%, 26% 87%, 22% 56%, 17% 92%, 12% 61%, 9% 79%, 5% 60%, 0 63%);
+    }
+    .phone-preview-queue { padding: 9px 11px; }
+    .phone-preview-queue p, .phone-preview-foot { margin: 0; color: #526663; font-size: 10px; }
+    .phone-preview-queue p span { padding-inline-start: 4px; color: #152526; font-weight: 650; }
+    .phone-preview-stop { justify-content: center; width: 100%; }
+    .phone-preview-foot { text-align: center; }
+    .phone-preview-side { display: grid; gap: 16px; }
+    .phone-preview-panel { padding: clamp(17px, 2.3vw, 24px); }
+    .phone-preview-panel-heading { justify-content: space-between; align-items: start; }
+    .phone-preview-panel-heading h2 { margin: 0; font-size: 18px; }
+    .phone-preview-panel-heading p { margin: 6px 0 0; color: #526663; font-size: 13px; line-height: 1.5; }
+    .phone-preview-chain { display: grid; gap: 8px; list-style: none; padding: 0; margin: 17px 0; }
+    .phone-preview-chain li {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr) auto;
+      align-items: center;
+      gap: 11px;
+      padding: 8px 10px;
+      border-radius: 11px;
+      background: #f4f7f5;
+    }
+    .phone-preview-chain strong, .phone-preview-chain small { display: block; }
+    .phone-preview-chain strong { font-size: 13px; }
+    .phone-preview-chain small { margin-top: 2px; font-size: 11px; color: #526663; }
+    .phone-preview-chain-arrow { color: #567a71; transform: rotate(90deg); }
+    .phone-preview-route { justify-content: space-between; padding-top: 12px; border-top: 1px solid #e4ebe6; font-size: 12px; }
+    .phone-preview-route span { color: #526663; }
+    .phone-preview-route strong { text-align: end; }
+    .phone-preview-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 16px 0; }
+    .phone-preview-rule {
+      display: flex;
+      align-items: flex-start;
+      gap: 9px;
+      padding: 12px;
+      border-radius: 11px;
+      background: #eaf4ef;
+      color: #254b45;
+    }
+    .phone-preview-rule .icon { flex: 0 0 auto; width: 16px; height: 16px; margin-top: 2px; }
+    .phone-preview-rule strong { display: block; font-size: 12px; }
+    .phone-preview-rule p { margin: 4px 0 0; font-size: 12px; line-height: 1.55; }
+    @media (max-width: 850px) {
+      .phone-preview-layout { grid-template-columns: minmax(0, 1fr); }
+    }
+  </style>
+</head>
+<body>
+<svg xmlns="http://www.w3.org/2000/svg" class="icons" aria-hidden="true">
+  <symbol id="i-wave" viewBox="0 0 24 24"><path d="M3 12h3l2-5 4 11 3-9 2 3h4"/></symbol>
+  <symbol id="i-live" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m10 9 5 3-5 3z"/></symbol>
+  <symbol id="i-chat" viewBox="0 0 24 24"><path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5H5l1.7-3A7.5 7.5 0 1 1 20 11.5Z"/><path d="M9 11.5h7"/></symbol>
+  <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 3c1.2 5.5 3.5 7.8 9 9-5.5 1.2-7.8 3.5-9 9-1.2-5.5-3.5-7.8-9-9 5.5-1.2 7.8-3.5 9-9Z"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 24 24"><path d="M5 7h14M5 12h14M5 17h14"/><circle cx="8" cy="7" r="2" fill="currentColor"/><circle cx="15" cy="12" r="2" fill="currentColor"/><circle cx="11" cy="17" r="2" fill="currentColor"/></symbol>
+  <symbol id="i-book" viewBox="0 0 24 24"><path d="M4 5.5h5a3 3 0 0 1 3 3v11a4 4 0 0 0-3-1.5H4zm16 0h-5a3 3 0 0 0-3 3v11a4 4 0 0 1 3-1.5h5z"/></symbol>
+  <symbol id="i-users" viewBox="0 0 24 24"><circle cx="10" cy="8" r="3"/><path d="M4 19v-1a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v1m1-13a3 3 0 0 1 0 5m1 3a4 4 0 0 1 3 4v1"/></symbol>
+  <symbol id="i-chart" viewBox="0 0 24 24"><path d="M4 4v15h16M8 15v-4m5 4V7m5 8v-5"/></symbol>
+  <symbol id="i-phone" viewBox="0 0 24 24"><rect x="6" y="3" width="12" height="18" rx="2"/><path d="M11 17h2"/></symbol>
+  <symbol id="i-link" viewBox="0 0 24 24"><path d="m10 13 4-4m-6 2-2 2a3 3 0 0 0 4 4l2-2m0-6 2-2a3 3 0 0 1 4 4l-2 2"/></symbol>
+  <symbol id="i-arrow-right" viewBox="0 0 24 24"><path d="M4 12h15m-6-6 6 6-6 6"/></symbol>
+  <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+  <symbol id="i-usb" viewBox="0 0 24 24"><path d="M12 20V4m-3 3 3-3 3 3m-3 8h4a2 2 0 0 0 2-2v-2m-6 6H8a2 2 0 0 1-2-2v-3"/><circle cx="12" cy="20" r="1.5"/><circle cx="6" cy="11" r="1.5"/><path d="M17 9h2v2h-2z"/></symbol>
+  <symbol id="i-wifi" viewBox="0 0 24 24"><path d="M4 9a12 12 0 0 1 16 0M7 12a8 8 0 0 1 10 0m-7 3a3 3 0 0 1 4 0m-2 3h.01"/></symbol>
+  <symbol id="i-volume" viewBox="0 0 24 24"><path d="M4 10h4l4-4v12l-4-4H4zM16 9a4 4 0 0 1 0 6m2-8a7 7 0 0 1 0 10"/></symbol>
+  <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1m-7 8v3m-3 0h6"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 4 3 19h18L12 4Zm0 6v4m0 2.5h.01"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 5 6v5c0 4 3 7 7 9 4-2 7-5 7-9V6z"/><path d="m9 11 2 2 4-4"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M19 9a7 7 0 1 0 0 6m0-11v5h-5"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="7" width="12" height="13" rx="2"/><path d="M16 7V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h2"/></symbol>
+  <symbol id="i-filter" viewBox="0 0 24 24"><path d="M4 6h16l-6 7v6l-4-2v-4z"/></symbol>
+</svg>
+<div class="layout">
+  <aside class="sidebar">
+    <div class="brand"><span class="brand-mark"><svg class="icon" aria-hidden="true"><use href="#i-wave"/></svg></span><span class="brand-word">无人直播助手</span></div>
+    <div class="workspace"><span class="workspace-letter">杭</span><span>杭州运营组</span></div>
+    <nav aria-label="助手导航">
+      <p class="nav-caption">运营工作区</p>
+      <div class="nav-links">
+        <a class="nav-link" href="#console" data-nav="console" aria-current="page"><svg class="icon" aria-hidden="true"><use href="#i-live"/></svg>直播场控</a>
+        <a class="nav-link" href="#setup" data-nav="setup"><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg>场次准备</a>
+        <a class="nav-link" href="#knowledge" data-nav="knowledge"><svg class="icon" aria-hidden="true"><use href="#i-book"/></svg>知识与话术</a>
+        <a class="nav-link" href="#devices" data-nav="devices"><svg class="icon" aria-hidden="true"><use href="#i-users"/></svg>账号与设备</a>
+        <a class="nav-link" href="#report" data-nav="report"><svg class="icon" aria-hidden="true"><use href="#i-chart"/></svg>场次复盘</a>
+        <a class="nav-link" href="#android" data-nav="android"><svg class="icon" aria-hidden="true"><use href="#i-phone"/></svg>Android 播放端</a>
+      </div>
+    </nav>
+    <div class="sidebar-foot"><a class="nav-link" href="android-live-assistant-plan.zh-CN.html"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg>技术方案</a></div>
+  </aside>
+  <main class="main">
+    <header class="topbar">
+      <div class="crumb"><span class="root-name">运营工作区</span><svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg><strong id="path-name">直播场控</strong></div>
+      <div class="topbar-right"><span class="prototype-tag">原型演示 · 模拟数据</span><span class="avatar" aria-hidden="true">林</span><span class="profile-name">林言 · 场控</span></div>
+    </header>
+
+    <section class="screen" data-screen="console" aria-labelledby="console-title">
+      <div class="page-heading">
+        <div><p class="eyebrow">直播场控</p><h1 id="console-title">溪野户外 · 装备直播间</h1><p class="page-subtitle">当前商品 <strong data-bind="product-label">溪野折叠露营椅</strong>　·　<span data-bind="plan-label">秋冬露营装备讲解</span></p></div>
+        <div class="heading-actions">
+          <button class="btn" type="button" data-action="mode"><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg><span data-bind="mode-label">值守自动</span></button>
+          <button class="btn" type="button" data-action="takeover" data-bind="takeover-label">人工接管</button>
+          <button class="btn btn-danger" type="button" data-action="mute"><svg class="icon" aria-hidden="true"><use href="#i-stop"/></svg><span data-bind="mute-label">停止助播</span></button>
+        </div>
+      </div>
+      <dl class="panel health" aria-label="直播链路状态">
+        <div class="health-cell"><span class="health-icon"><svg class="icon" aria-hidden="true"><use href="#i-live"/></svg></span><div><dt>抖音场次</dt><dd>直播中 · 已核对</dd></div></div>
+        <div class="health-cell"><span class="health-icon"><svg class="icon" aria-hidden="true"><use href="#i-wifi"/></svg></span><div><dt>弹幕来源</dt><dd>douyinLive · 已连接</dd></div></div>
+        <div class="health-cell"><span class="health-icon"><svg class="icon" aria-hidden="true"><use href="#i-usb"/></svg></span><div><dt>Android / USB</dt><dd data-bind="route-label">UAC 回送就绪</dd></div></div>
+        <div class="health-cell"><span class="health-icon"><svg class="icon" aria-hidden="true"><use href="#i-volume"/></svg></span><div><dt>播报状态</dt><dd data-bind="playback-label">自动播报中</dd></div></div>
+      </dl>
+      <div class="notice" id="console-notice" role="status"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg><span data-bind="notice">已启用值守自动互动，仅播报通过审核规则的回复。场控可以随时接管。</span></div>
+      <div class="metrics" aria-label="当前场次统计">
+        <article class="panel metric"><div class="metric-top"><svg class="icon" aria-hidden="true"><use href="#i-chat"/></svg>收到评论</div><strong data-bind="comment-count">128</strong></article>
+        <article class="panel metric"><div class="metric-top"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg>已播回复</div><strong data-bind="answer-count">42</strong></article>
+        <article class="panel metric"><div class="metric-top"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg>待播任务</div><strong data-bind="queue-count">2</strong></article>
+        <article class="panel metric"><div class="metric-top"><svg class="icon" aria-hidden="true"><use href="#i-wave"/></svg>FAQ 首音 P95</div><strong>2.1 <small>秒</small></strong></article>
+      </div>
+      <div class="desk">
+        <article class="panel">
+          <div class="panel-head"><h2><svg class="icon" aria-hidden="true"><use href="#i-chat"/></svg>实时弹幕</h2><button class="btn btn-small" type="button" data-action="simulate"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>模拟弹幕</button></div>
+          <div class="filter" aria-label="评论筛选">
+            <button type="button" data-filter="all" aria-pressed="true">全部</button><button type="button" data-filter="faq" aria-pressed="false">可播报</button><button type="button" data-filter="handoff" aria-pressed="false">转人工</button><button type="button" data-filter="ignore" aria-pressed="false">已跳过</button>
+          </div>
+          <div class="comment-list" id="comment-list" aria-label="弹幕列表"></div>
+        </article>
+        <article class="panel">
+          <div class="panel-head"><h2><svg class="icon" aria-hidden="true"><use href="#i-spark"/></svg>回复决策</h2><span class="badge badge-good" id="reply-state">已命中 FAQ</span></div>
+          <div class="reply-body">
+            <div><p class="detail-label">选中问题</p><p class="reply-quote" id="reply-question"></p></div>
+            <div class="spoken"><p class="detail-label" id="reply-caption">拟口播文案</p><p id="reply-copy"></p></div>
+            <div class="fact"><svg class="icon" aria-hidden="true"><use href="#i-book"/></svg><div><strong id="reply-source"></strong><p class="muted" id="reply-source-detail"></p></div></div>
+            <div class="reply-controls"><button class="btn btn-small" data-action="detail" data-detail="拟回复预览" id="reply-preview" type="button">预览</button><button class="btn btn-small btn-primary" data-action="enqueue" id="reply-enqueue" type="button">加入播报队列</button></div>
+          </div>
+        </article>
+        <article class="panel">
+          <div class="panel-head"><h2><svg class="icon" aria-hidden="true"><use href="#i-volume"/></svg>播报队列</h2><button class="btn btn-small" type="button" data-action="skip" id="skip-button">跳过当前</button></div>
+          <div class="playback-body">
+            <div class="now"><div class="detail-label"><span data-bind="now-status">正在讲解</span><svg class="icon" aria-hidden="true"><use href="#i-wave"/></svg></div><h3 data-bind="now-title">02 · 展开与收纳演示</h3><div class="progress-line" aria-hidden="true"><span id="queue-progress"></span></div><div class="now-time"><span data-bind="now-time">00:08 / 00:21</span><span>设备侧送音</span></div></div>
+            <p class="detail-label"><span>待播放</span><span><span data-bind="queue-count">2</span> 条</span></p>
+            <ol class="queue" id="playback-queue"></ol>
+            <div class="playback-footer">真人接管优先。问答在讲解句末切入，结束后续讲。<button class="btn btn-small" type="button" data-action="complete" id="complete-button">模拟播完</button></div>
+          </div>
+        </article>
+      </div>
+      <article class="panel activity">
+        <div class="panel-head"><h2><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg>最近操作</h2><a href="#report">查看场次复盘</a></div>
+        <ul class="events" id="activity-list"></ul>
+      </article>
+    </section>
+
+    <section class="screen" data-screen="setup" hidden aria-labelledby="setup-title">
+      <div class="page-heading">
+        <div><p class="eyebrow">直播配置</p><h1 id="setup-title">场次准备</h1><p class="page-subtitle">选择房间、商品和版本，确认外置音频回送后启动助播。</p></div>
+        <div class="heading-actions"><a class="btn" href="#console">返回场控</a><button class="btn btn-primary" data-action="apply" type="button"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg>应用并进入场控</button></div>
+      </div>
+      <div class="setup-grid">
+        <article class="panel">
+          <div class="panel-head"><h2><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg>场次参数</h2><span class="badge badge-neutral">示例配置</span></div>
+          <div class="setup-body field-grid">
+            <label class="field">授权直播间<select><option>溪野户外 · 装备直播间</option></select></label>
+            <label class="field">当前展示商品<select id="setup-product"><option>溪野折叠露营椅</option><option>溪野便携折叠桌</option></select></label>
+            <label class="field">知识版本<select id="setup-knowledge"><option>户外装备 FAQ · v1.3</option><option id="knowledge-v14" disabled>户外装备 FAQ · v1.4</option></select></label>
+            <label class="field">讲解计划<select id="setup-plan"><option>秋冬露营装备讲解</option><option>一分钟新品演示</option></select></label>
+            <label class="field">合成音色<select id="setup-voice"><option>云端 · 自然中文</option><option>离线 · 已审预置音频</option></select></label>
+            <label class="field">助播模式<select id="setup-mode"><option value="shadow">影子模式</option><option value="auto" selected>值守自动</option><option value="manual">人工接管</option></select></label>
+          </div>
+        </article>
+        <article class="panel">
+          <div class="panel-head"><h2><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg>开播前检查</h2></div>
+          <div class="setup-body">
+            <ul class="checklist">
+              <li><div><strong>房间和评论授权</strong><p>示例工作区已绑定</p></div><span class="badge badge-good">就绪</span></li>
+              <li><div><strong>Android 配对</strong><p>Pixel 8 · 推送通道</p></div><span class="badge badge-good">已连接</span></li>
+              <li><div><strong>USB 回送</strong><p data-bind="route-label">UAC 回送就绪</p></div><a class="btn btn-small" href="#android">检查终端</a></li>
+              <li><div><strong>语音预览</strong><p>检查已选音色与话术</p></div><button class="btn btn-small" data-action="voice" type="button">预览音色</button></li>
+            </ul>
+          </div>
+        </article>
+      </div>
+    </section>
+
+<section class="screen" data-screen="devices" hidden aria-labelledby="devices-title">
+  <div class="page-heading">
+    <div>
+      <p class="eyebrow">杭州运营组</p>
+      <h1 id="devices-title">账号与设备</h1>
+      <p class="page-subtitle">查看直播账号的授权范围、播放终端和音频路由。</p>
+    </div>
+    <div class="heading-actions">
+      <button type="button" class="btn btn-primary" data-action="pair"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>生成配对码</button>
+    </div>
+  </div>
+  <div class="secondary-grid">
+    <div class="secondary-stack">
+      <article class="panel">
+        <header class="panel-head"><h2>抖音账号</h2><span class="badge badge-neutral">演示授权</span></header>
+        <div class="secondary-body">
+          <div class="secondary-item">
+            <span class="secondary-symbol"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></span>
+            <div><strong>溪野户外·装备直播间</strong><p class="secondary-muted">归属工作区 · 杭州运营组</p></div>
+          </div>
+          <dl class="secondary-lines">
+            <div><dt>评论接入范围</dt><dd>指定房间的普通评论</dd></div>
+            <div><dt>允许的运行方式</dt><dd>人工值守 · FAQ 语音播报</dd></div>
+            <div><dt>直播开关</dt><dd>由主播在抖音内操作</dd></div>
+          </dl>
+        </div>
+      </article>
+      <article class="panel">
+        <header class="panel-head"><h2>已配对设备</h2><span class="badge badge-good">1 台在线</span></header>
+        <div class="secondary-body">
+          <div class="secondary-item">
+            <span class="secondary-symbol"><svg class="icon" aria-hidden="true"><use href="#i-phone"/></svg></span>
+            <div><strong>Pixel 8 · 主播手机</strong><p class="secondary-muted">Android 播放终端 · 2 秒前心跳</p></div>
+            <button type="button" class="btn btn-small" data-action="detail" data-detail="Pixel 8 音频路由" data-copy="终端按当前场次租约播放。拔出 USB 或实际路由变化时，终端停止待播任务。">路由详情</button>
+          </div>
+          <dl class="secondary-lines">
+            <div><dt>音频输出</dt><dd data-bind="route-label">USB 音频设备</dd></div>
+            <div><dt>回送方式</dt><dd>UAC 麦克风 · MCU 回送</dd></div>
+            <div><dt>播放任务</dt><dd>单路队列</dd></div>
+          </dl>
+          <p class="secondary-pair">新设备配对码 <code data-bind="pairing-code" aria-live="polite">待生成</code></p>
+        </div>
+      </article>
+    </div>
+    <article class="panel">
+      <header class="panel-head"><h2>工作区成员</h2><svg class="icon" aria-hidden="true"><use href="#i-users"/></svg></header>
+      <div class="secondary-body">
+        <dl class="secondary-lines">
+          <div><dt>周遥</dt><dd>工作区所有者</dd></div>
+          <div><dt>陈宁</dt><dd>场控</dd></div>
+          <div><dt>许晴</dt><dd>知识审核员</dd></div>
+        </dl>
+      </div>
+    </article>
+  </div>
+</section>
+
+<section class="screen" data-screen="knowledge" hidden aria-labelledby="knowledge-title">
+  <div class="page-heading">
+    <div>
+      <p class="eyebrow">溪野折叠露营椅</p>
+      <h1 id="knowledge-title">知识与话术</h1>
+      <p class="page-subtitle">管理可自动播报的商品事实、FAQ 和讲解顺序。</p>
+    </div>
+    <div class="heading-actions">
+      <button type="button" class="btn btn-primary" data-action="publish"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg>发布已审版本</button>
+    </div>
+  </div>
+  <div class="secondary-grid">
+    <div class="secondary-stack">
+      <article class="panel">
+        <header class="panel-head"><h2>知识版本</h2><svg class="icon" aria-hidden="true"><use href="#i-book"/></svg></header>
+        <div class="secondary-body">
+          <div class="secondary-version">
+            <div><strong>露营椅商品问答</strong><p class="secondary-muted">当前场次引用 <span data-bind="knowledge-label">户外装备 FAQ · v1.3</span></p></div>
+            <span class="badge badge-good">已发布</span>
+          </div>
+          <p class="secondary-muted" data-bind="publish-status">v1.4 已完成审核，新增椅套清洁与收纳说明。发布后可在场次准备中选用。</p>
+        </div>
+      </article>
+      <article class="panel">
+        <header class="panel-head"><h2>可播报 FAQ</h2><span class="badge badge-neutral">商品规格</span></header>
+        <div class="secondary-body secondary-table-wrap">
+          <table class="secondary-table" aria-label="可播报 FAQ 示例">
+            <thead><tr><th scope="col">用户问题</th><th scope="col">回复依据</th><th scope="col">操作</th></tr></thead>
+            <tbody>
+              <tr><td><strong>这款椅子可以折叠吗？</strong></td><td>收纳说明 §2</td><td><button type="button" class="btn btn-small" data-action="detail" data-detail="折叠方式 · FAQ" data-copy="这款椅子可折叠收纳。先从两侧合拢椅架，再把椅子放进随附的收纳袋。">预览</button></td></tr>
+              <tr><td><strong>适合多高的桌子？</strong></td><td>尺寸表 · 标准款</td><td><button type="button" class="btn btn-small" data-action="detail" data-detail="搭配桌高 · FAQ" data-copy="标准款座面离地约 38 厘米，适合搭配高度约 55 至 65 厘米的露营桌。">预览</button></td></tr>
+              <tr><td><strong>面料怎么清洁？</strong></td><td>商品护理手册 §1</td><td><button type="button" class="btn btn-small" data-action="detail" data-detail="清洁方法 · FAQ" data-copy="轻微污渍可以用微湿软布轻擦，清洁后在通风处晾干。">预览</button></td></tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+    </div>
+    <article class="panel">
+      <header class="panel-head"><h2>讲解顺序</h2><span class="badge badge-neutral">话术 v2.1</span></header>
+      <div class="secondary-body">
+        <ol class="secondary-timeline">
+          <li><strong>开场和款式说明</strong><p class="secondary-muted">20 秒 · 预置音频</p></li>
+          <li><strong>展示展开与坐姿</strong><p class="secondary-muted">38 秒 · 预置音频</p></li>
+          <li><strong>现场折叠收纳</strong><p class="secondary-muted">26 秒 · 预置音频</p></li>
+        </ol>
+        <p class="secondary-muted">已审问答可在句末插入。播完后从下一句恢复讲解。</p>
+      </div>
+    </article>
+  </div>
+</section>
+
+<section class="screen" data-screen="report" hidden aria-labelledby="report-title">
+  <div class="page-heading">
+    <div>
+      <p class="eyebrow">11 月 28 日 · 19:00–20:20</p>
+      <h1 id="report-title">场次复盘</h1>
+      <p class="page-subtitle">溪野户外·装备直播间 · 折叠露营椅讲解</p>
+    </div>
+    <div class="heading-actions"><span class="badge badge-neutral">已结束</span></div>
+  </div>
+  <dl class="secondary-metrics" aria-label="本场播报指标">
+    <div class="panel secondary-metric"><dt>接收评论</dt><dd>286<small> 条</small></dd></div>
+    <div class="panel secondary-metric"><dt>符合自动回复条件</dt><dd>42<small> 条</small></dd></div>
+    <div class="panel secondary-metric"><dt>播报完成</dt><dd>38<small> 条</small></dd></div>
+    <div class="panel secondary-metric"><dt>后端至首音 P95</dt><dd>2.8<small> 秒</small></dd></div>
+  </dl>
+  <div class="secondary-grid">
+    <article class="panel">
+      <header class="panel-head"><h2>评论走势</h2><span class="badge badge-neutral">每 10 分钟</span></header>
+      <div class="secondary-body">
+        <ol class="secondary-chart" aria-label="每 10 分钟收到的评论数">
+          <li><b class="secondary-bar" style="--height:39%">24</b><time>19:00</time></li>
+          <li><b class="secondary-bar" style="--height:61%">37</b><time>19:10</time></li>
+          <li><b class="secondary-bar secondary-bar-high" style="--height:100%">61</b><time>19:20</time></li>
+          <li><b class="secondary-bar" style="--height:89%">54</b><time>19:30</time></li>
+          <li><b class="secondary-bar" style="--height:69%">42</b><time>19:40</time></li>
+          <li><b class="secondary-bar" style="--height:52%">32</b><time>19:50</time></li>
+          <li><b class="secondary-bar" style="--height:38%">23</b><time>20:00</time></li>
+          <li><b class="secondary-bar" style="--height:22%">13</b><time>20:10</time></li>
+        </ol>
+      </div>
+    </article>
+    <article class="panel">
+      <header class="panel-head"><h2>任务处置</h2><svg class="icon" aria-hidden="true"><use href="#i-chart"/></svg></header>
+      <div class="secondary-body">
+        <dl class="secondary-lines">
+          <div><dt>终端已播完</dt><dd>38 条</dd></div>
+          <div><dt>已转人工</dt><dd>3 条</dd></div>
+          <div><dt>等待超时</dt><dd>1 条</dd></div>
+        </dl>
+        <p class="secondary-muted">播报完成来自终端回执。观众端听感由场控单独抽检。</p>
+      </div>
+    </article>
+  </div>
+  <article class="panel" style="margin-top:18px">
+    <header class="panel-head"><h2>回复记录</h2><span class="badge badge-neutral">抽样</span></header>
+    <div class="secondary-body secondary-table-wrap">
+      <table class="secondary-table" aria-label="回复记录示例">
+        <thead><tr><th scope="col">时间</th><th scope="col">评论</th><th scope="col">处置</th><th scope="col">操作</th></tr></thead>
+        <tbody>
+          <tr><td><time>19:22:41</time></td><td><strong>这款能放进随身背包吗？</strong><span class="secondary-muted">匹配已审收纳尺寸</span></td><td><span class="badge badge-good">已播完</span></td><td><button type="button" class="btn btn-small" data-action="detail" data-detail="19:22 · 收纳尺寸" data-copy="命中知识 v1.3。终端返回播放完成回执，场控抽检通过。">详情</button></td></tr>
+          <tr><td><time>19:38:16</time></td><td><strong>优惠价到几点？</strong><span class="secondary-muted">优惠时效由场控确认</span></td><td><span class="badge badge-warn">转人工</span></td><td><button type="button" class="btn btn-small" data-action="detail" data-detail="19:38 · 优惠时效" data-copy="活动时效由场控核对，未生成自动语音。">详情</button></td></tr>
+          <tr><td><time>19:57:09</time></td><td><strong>承重有多少？</strong><span class="secondary-muted">等待时超过任务有效期</span></td><td><span class="badge badge-neutral">已过期</span></td><td><button type="button" class="btn btn-small" data-action="detail" data-detail="19:57 · 任务过期" data-copy="模型未参与该条处理。任务在播放前到期，从队列移除。">详情</button></td></tr>
+        </tbody>
+      </table>
+    </div>
+  </article>
+</section>
+
+<section class="screen" data-screen="android" hidden aria-labelledby="android-title">
+  <div class="page-heading">
+    <div>
+      <h1 id="android-title">Android 播放端</h1>
+      <p class="page-subtitle">接收语音任务，通过 USB 回送进入抖音麦克风。</p>
+    </div>
+    <span class="badge phone-preview-badge"><span></span>状态模拟</span>
+  </div>
+
+  <div class="phone-preview-layout">
+    <div class="phone-preview-stage">
+      <div class="phone-preview-stage-label">
+        <svg class="icon" aria-hidden="true"><use href="#i-phone"/></svg>
+        手机界面预览
+      </div>
+
+      <article class="phone-preview-device" aria-label="Android 播放端界面示意">
+        <div class="phone-preview-camera" aria-hidden="true"></div>
+        <header class="phone-preview-header">
+          <span class="phone-preview-app-icon"><svg class="icon" aria-hidden="true"><use href="#i-volume"/></svg></span>
+          <div>
+            <h2>直播语音</h2>
+            <p>播放设备</p>
+          </div>
+          <span class="phone-preview-status" data-bind="phone-pairing">已配对</span>
+        </header>
+
+        <div class="phone-preview-session">
+          <span>当前直播场次</span>
+          <strong>溪野户外 · 装备直播间</strong>
+          <small data-bind="mode-label">值守自动</small>
+        </div>
+
+        <div class="phone-preview-usb">
+          <span class="phone-preview-usb-icon"><svg class="icon" aria-hidden="true"><use href="#i-usb"/></svg></span>
+          <div>
+            <strong>USB 音频输出</strong>
+            <span data-bind="usb-label">已连接</span>
+          </div>
+        </div>
+
+        <div class="phone-preview-current">
+          <div class="phone-preview-current-heading">
+            <h3>当前任务</h3>
+            <span data-bind="playback-label">待播放</span>
+          </div>
+          <p data-bind="now-title">02 · 展开与收纳演示</p>
+          <div class="phone-preview-wave" aria-hidden="true"></div>
+        </div>
+
+        <div class="phone-preview-queue">
+          <h3>播放队列</h3>
+          <p>等待播放 <span><span data-bind="queue-count">2</span> 条</span></p>
+        </div>
+
+        <button class="btn btn-danger phone-preview-stop" type="button" data-action="mute">
+          <svg class="icon" aria-hidden="true"><use href="#i-stop"/></svg>
+          <span data-bind="mute-label">停止 AI 播报</span>
+        </button>
+        <p class="phone-preview-foot">恢复后只播放当前场次的新任务</p>
+      </article>
+      <p class="phone-preview-stage-caption">预览中的状态与工作台同步</p>
+    </div>
+
+    <div class="phone-preview-side">
+      <article class="panel phone-preview-panel">
+        <div class="phone-preview-panel-heading">
+          <div>
+            <h2>音频链路</h2>
+            <p>确认声音从播放端进入开播手机。</p>
+          </div>
+          <span class="phone-preview-panel-icon"><svg class="icon" aria-hidden="true"><use href="#i-usb"/></svg></span>
+        </div>
+        <ol class="phone-preview-chain" aria-label="音频经过的设备">
+          <li>
+            <span class="phone-preview-chain-icon"><svg class="icon" aria-hidden="true"><use href="#i-phone"/></svg></span>
+            <div><strong>Android 播放端</strong><small>接收并播放语音</small></div>
+            <svg class="icon phone-preview-chain-arrow" aria-hidden="true"><use href="#i-arrow-right"/></svg>
+          </li>
+          <li>
+            <span class="phone-preview-chain-icon"><svg class="icon" aria-hidden="true"><use href="#i-usb"/></svg></span>
+            <div><strong>USB 音频设备与 MCU</strong><small>UAC 播放、回送与混音</small></div>
+            <svg class="icon phone-preview-chain-arrow" aria-hidden="true"><use href="#i-arrow-right"/></svg>
+          </li>
+          <li>
+            <span class="phone-preview-chain-icon"><svg class="icon" aria-hidden="true"><use href="#i-mic"/></svg></span>
+            <div><strong>抖音 App</strong><small>从 UAC 麦克风端采音</small></div>
+          </li>
+        </ol>
+        <div class="phone-preview-route">
+          <span>播放路由</span>
+          <strong data-bind="route-label" aria-live="polite">USB 音频</strong>
+        </div>
+      </article>
+
+      <article class="panel phone-preview-panel">
+        <div class="phone-preview-panel-heading">
+          <div>
+            <h2>设备操作</h2>
+            <p>在预览中切换配对和 USB 连接状态。</p>
+          </div>
+          <span class="phone-preview-panel-icon"><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg></span>
+        </div>
+        <div class="phone-preview-actions">
+          <button class="btn btn-primary" type="button" data-action="pair">
+            <svg class="icon" aria-hidden="true"><use href="#i-link"/></svg>
+            模拟配对
+          </button>
+          <button class="btn" type="button" data-action="usb">
+            <svg class="icon" aria-hidden="true"><use href="#i-usb"/></svg>
+            模拟 USB 插拔
+          </button>
+        </div>
+        <div class="phone-preview-rule">
+          <svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg>
+          <div>
+            <strong>暂停与恢复</strong>
+            <p>USB 断开时暂停播报。确认声卡和场次后可恢复，过期任务自动清除。</p>
+          </div>
+        </div>
+      </article>
+    </div>
+  </div>
+
+</section>
+  </main>
+</div>
+<dialog id="prototype-dialog" aria-labelledby="dialog-title">
+  <div class="panel-head"><h2 id="dialog-title">操作详情</h2><button class="btn btn-small" type="button" data-action="close">关闭</button></div>
+  <div class="dialog-body" id="dialog-content"></div>
+</dialog>
+<div class="toast" id="toast" role="status" hidden></div>
+<script>
+(() => {
+  "use strict";
+  const byId = id => document.getElementById(id);
+  const screens = [...document.querySelectorAll("[data-screen]")];
+  const links = [...document.querySelectorAll("[data-nav]")];
+  const bind = (name, value) => {
+    document.querySelectorAll('[data-bind="' + name + '"]').forEach(node => {
+      node.textContent = value;
+    });
+  };
+  const el = (tag, className, text) => {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  };
+  const badge = (label, tone = "neutral") => el("span", "badge badge-" + tone, label);
+
+  const modes = {
+    auto: { label: "值守自动", description: "合格 FAQ 自动进入播报队列，场控实时监看。" },
+    shadow: { label: "影子模式", description: "展示弹幕、拟回复及依据，暂停合成语音。" },
+    manual: { label: "人工接管", description: "停止自动语音，保留真人麦克风。" }
+  };
+  const label = {
+    faq: { filter: "可播报", tone: "good", decision: "已命中 FAQ" },
+    handoff: { filter: "转人工", tone: "warn", decision: "待场控处理" },
+    ignore: { filter: "已跳过", tone: "neutral", decision: "跳过回复" }
+  };
+  const samples = [
+    { user: "山野漫步", text: "这款椅子可以折叠吗？", type: "faq", copy: "这款椅子可折叠收纳。先从两侧合拢椅架，再放进随附的收纳袋。", source: "商品知识 · 收纳说明 §2", title: "折叠方式与收纳" },
+    { user: "朝露", text: "现在下单还能用券吗？", type: "handoff", copy: "请场控确认活动时效和适用商品，再通过真人话筒答复。", source: "价格与优惠 → 人工核实" },
+    { user: "西窗", text: "晚上好，刚进直播间", type: "ignore", copy: "普通问候，按本场规则保持当前讲解。", source: "直播策略 · 常规问候跳过" },
+    { user: "风从林间", text: "椅套应该怎么清洁？", type: "faq", copy: "轻微污渍可以用微湿软布轻擦，清洁后在通风处晾干。", source: "商品知识 · 护理手册 §1", title: "椅套清洁方法", minVersion: "v1.4" },
+    { user: "小路", text: "座面多高，能配露营桌吗？", type: "faq", copy: "标准款座面离地约 38 厘米，适合搭配高度约 55 至 65 厘米的露营桌。", source: "商品知识 · 尺寸表", title: "座面高度与桌子搭配" },
+    { user: "野趣", text: "这个重量大概多少？", type: "handoff", copy: "请场控确认观众问的是哪个型号，再核对商品规格。", source: "型号不明 → 人工核实" }
+  ];
+  const nextSegments = ["02 · 展开与收纳演示", "03 · 面料与维护", "04 · 桌椅搭配"];
+  const state = {
+    mode: "auto", usb: true, muted: false, paired: true, pairCode: "", published: false,
+    product: "溪野折叠露营椅", plan: "秋冬露营装备讲解", knowledge: "户外装备 FAQ · v1.3",
+    voice: "云端 · 自然中文", filter: "all", count: 128, replies: 42, id: 4, nextSample: 3, segment: 0,
+    comments: samples.slice(0, 3).map((comment, index) => ({ ...comment, id: index + 1, time: ["19:26:34", "19:26:26", "19:26:17"][index] })),
+    selected: 1,
+    current: { title: nextSegments[0], kind: "script", time: "00:08 / 00:21" },
+    queue: [{ title: "座面高度与桌子搭配", kind: "faq", time: "00:00 / 00:07" }, { title: "收纳袋使用说明", kind: "faq", time: "00:00 / 00:08" }],
+    events: [
+      { time: "19:26:34", type: "FAQ 命中", text: "折叠与收纳 · 依据 商品知识 v1.3" },
+      { time: "19:26:12", type: "设备回执", text: "上一条配置问答已完成送音 · Pixel 8" },
+      { time: "19:25:58", type: "场次核对", text: "直播间、评论授权和音频路由就绪" }
+    ]
+  };
+
+  const time = () => new Date(2026, 10, 29, 19, 26, 35 + state.id).toTimeString().slice(0, 8);
+  const active = () => state.usb && state.paired && state.mode === "auto" && !state.muted;
+  const stop = () => { state.queue = []; state.current = null; };
+  const currentComment = () => state.comments.find(comment => comment.id === state.selected);
+  let toastTimer;
+  let dialogTrigger;
+  const notify = message => {
+    const toast = byId("toast");
+    toast.textContent = message;
+    toast.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { toast.hidden = true; }, 3100);
+  };
+
+  function log(type, text) {
+    state.events.unshift({ time: time(), type, text });
+    state.events = state.events.slice(0, 6);
+  }
+
+  function activateScreen() {
+    const requested = location.hash.slice(1);
+    const page = links.some(link => link.dataset.nav === requested) ? requested : "console";
+    screens.forEach(screen => { screen.hidden = screen.dataset.screen !== page; });
+    links.forEach(link => {
+      if (link.dataset.nav === page) {
+        link.setAttribute("aria-current", "page");
+        byId("path-name").textContent = link.textContent.trim();
+      } else link.removeAttribute("aria-current");
+    });
+    window.scrollTo(0, 0);
+  }
+
+  function renderComments() {
+    const items = state.filter === "all"
+      ? state.comments
+      : state.comments.filter(comment => comment.type === state.filter);
+    if (!items.some(comment => comment.id === state.selected)) state.selected = items[0]?.id;
+    const list = byId("comment-list");
+    const previousFocus = document.activeElement?.dataset.select;
+    list.replaceChildren(...items.slice(0, 6).map(comment => {
+      const button = el("button", "comment");
+      button.type = "button";
+      button.dataset.select = comment.id;
+      button.setAttribute("aria-pressed", String(comment.id === state.selected));
+      const avatar = el("span", "comment-avatar", comment.user[0]);
+      avatar.setAttribute("aria-hidden", "true");
+      const meta = el("span", "comment-meta", comment.user);
+      meta.append(el("time", "", comment.time));
+      const kind = comment.sent ? "已入队" : comment.resolved ? "已处理" : label[comment.type].filter;
+      button.append(avatar, meta, badge(kind, label[comment.type].tone), el("strong", "comment-body", comment.text));
+      return button;
+    }));
+    if (!items.length) list.append(el("p", "empty", "当前筛选暂无弹幕。"));
+    if (previousFocus) list.querySelector('[data-select="' + previousFocus + '"]')?.focus();
+    document.querySelectorAll("[data-filter]").forEach(button =>
+      button.setAttribute("aria-pressed", String(button.dataset.filter === state.filter)));
+  }
+
+  function renderDecision() {
+    const comment = currentComment();
+    const detail = byId("reply-state");
+    detail.className = "badge badge-" + (comment ? label[comment.type].tone : "neutral");
+    detail.textContent = comment ? label[comment.type].decision : "等待选择";
+    byId("reply-question").textContent = comment?.text ?? "请选择一条弹幕";
+    byId("reply-caption").textContent = comment?.type === "faq" ? "拟口播文案" : "建议操作";
+    byId("reply-copy").textContent = comment?.copy ?? "选中后可查看回复内容和依据。";
+    byId("reply-source").textContent = comment?.source ?? "决策依据";
+    byId("reply-source-detail").textContent = comment?.type === "faq" ? state.knowledge + " · 已审发布" : "当前场次策略";
+    const preview = byId("reply-preview");
+    preview.disabled = !comment;
+    preview.dataset.detail = comment?.type === "faq" ? "拟回复预览" : "决策详情";
+    preview.dataset.copy = comment?.copy ?? "";
+    const primary = byId("reply-enqueue");
+    primary.hidden = !comment || comment.type === "ignore";
+    primary.dataset.action = comment?.type === "handoff" ? "resolve" : "enqueue";
+    primary.textContent = comment?.type === "handoff"
+      ? (comment.resolved ? "场控已处理" : "标记人工已处理")
+      : (comment?.sent ? "已加入队列" : "加入播报队列");
+    primary.disabled = !comment || comment.resolved || comment.sent || (comment.type === "faq" && !active());
+  }
+
+  function renderQueue() {
+    const queue = byId("playback-queue");
+    queue.replaceChildren(...state.queue.map((item, index) => {
+      const entry = el("li", "");
+      entry.append(el("span", "mark", index + 1), el("span", "", item.title), badge("问答"));
+      return entry;
+    }));
+    if (!state.queue.length) queue.append(el("li", "muted", "暂无待播任务"));
+    bind("now-title", state.current?.title ?? "暂无播放任务");
+    bind("now-time", state.current?.time ?? "—");
+    bind("now-status", state.current?.kind === "faq" ? "正在播报答复" : state.current ? "正在讲解" : "播放队列已停止");
+    bind("queue-count", state.queue.length);
+    byId("queue-progress").style.width = state.current?.kind === "script" ? "38%" : state.current ? "9%" : "0%";
+    byId("skip-button").disabled = !state.current || !active();
+    byId("complete-button").disabled = !state.current || !active();
+  }
+
+  function renderEvents() {
+    byId("activity-list").replaceChildren(...state.events.map(event => {
+      const row = el("li", "");
+      row.append(el("time", "", event.time), el("strong", "", event.type), el("span", "", event.text));
+      return row;
+    }));
+  }
+
+  function render() {
+    const blocked = !state.usb || !state.paired;
+    const speaking = active();
+    const mode = modes[state.mode].label;
+    let notice = "已启用值守自动互动，仅播报通过审核规则的回复。场控可以随时接管。";
+    if (blocked) notice = "终端或 USB 回送尚未就绪。自动语音已停止，请核对设备后恢复。";
+    else if (state.mode !== "auto") notice = modes[state.mode].description;
+    else if (state.muted) notice = "助播已停止，已清空待播任务。恢复后只处理本场新任务。";
+    bind("notice", notice);
+    byId("console-notice").classList.toggle("warn", !speaking);
+    bind("mode-label", mode);
+    bind("usb-label", state.usb ? "已连接" : "未连接");
+    bind("route-label", state.usb ? "UAC 回送就绪" : "USB 已断开");
+    bind("playback-label", speaking ? (state.current ? "自动播报中" : "等待新任务") : "已停止送音");
+    bind("mute-label", state.muted ? "恢复助播" : "停止助播");
+    bind("takeover-label", state.mode === "manual" ? "恢复值守自动" : "人工接管");
+    bind("pairing-code", state.pairCode || "待生成");
+    bind("phone-pairing", state.pairCode ? "待确认配对" : state.paired ? "已配对" : "等待配对");
+    bind("product-label", state.product);
+    bind("plan-label", state.plan);
+    bind("knowledge-label", state.knowledge);
+    bind("comment-count", state.count);
+    bind("answer-count", state.replies);
+    bind("publish-status", state.published
+      ? "v1.4 已发布。可在场次准备中选用，当前场次保留原版本。"
+      : "v1.4 已完成审核，新增椅套清洁与收纳说明。发布后可在场次准备中选用。");
+    document.querySelector('[data-action="publish"]').disabled = state.published;
+    byId("knowledge-v14").disabled = !state.published;
+    byId("setup-mode").value = state.mode;
+    renderComments();
+    renderDecision();
+    renderQueue();
+    renderEvents();
+  }
+
+  function showDialog(title, content, trigger) {
+    dialogTrigger = trigger;
+    byId("dialog-title").textContent = title;
+    byId("dialog-content").replaceChildren(content);
+    byId("prototype-dialog").showModal();
+  }
+
+  function showModes(trigger) {
+    const wrapper = el("div", "mode-options");
+    Object.entries(modes).forEach(([mode, details]) => {
+      const button = el("button", "btn mode-option");
+      button.type = "button";
+      button.dataset.action = "select-mode";
+      button.dataset.mode = mode;
+      const description = el("span", "");
+      description.append(el("strong", "", details.label), el("small", "", details.description));
+      button.append(description, badge(mode === state.mode ? "当前" : "选择", mode === state.mode ? "good" : "neutral"));
+      wrapper.append(button);
+    });
+    showDialog("选择助播模式", wrapper, trigger);
+  }
+
+  function changeMode(mode) {
+    if (mode === state.mode) return;
+    if (mode === "auto" && (!state.usb || !state.paired)) {
+      notify("请先核对设备配对和 USB 回送。");
+      return;
+    }
+    state.mode = mode;
+    state.muted = false;
+    stop();
+    log("模式切换", modes[mode].label);
+    notify("已切换到" + modes[mode].label);
+  }
+
+  function enqueue(comment) {
+    if (!comment || comment.sent || comment.type !== "faq" || !active()) return;
+    if (state.queue.length >= 5) { notify("待播队列已满，请等待播报完成。"); return; }
+    const task = { title: comment.title, kind: "faq", time: "00:00 / 00:08" };
+    if (state.current) state.queue.push(task);
+    else state.current = task;
+    comment.sent = true;
+    log("播报任务", comment.title + " · " + state.voice);
+  }
+
+  function simulateComment() {
+    const sample = samples[state.nextSample++ % samples.length];
+    const comment = { ...sample, id: state.id++, time: time() };
+    if (comment.type === "faq" && (state.product !== "溪野折叠露营椅" || (comment.minVersion && !state.knowledge.endsWith(comment.minVersion)))) {
+      comment.type = "handoff";
+      comment.copy = "当前商品或知识版本缺少可引用依据，请场控核实。";
+      comment.source = "本场知识范围 · 缺少有效条目";
+    }
+    state.comments.unshift(comment);
+    state.comments = state.comments.slice(0, 18);
+    state.selected = comment.id;
+    state.filter = "all";
+    state.count++;
+    log("弹幕入站", comment.text);
+    if (comment.type === "faq") enqueue(comment);
+    notify("已收到一条模拟弹幕。");
+  }
+
+  function advance(succeeded) {
+    if (!active() || !state.current) return;
+    if (succeeded && state.current.kind === "faq") state.replies++;
+    if (state.current.kind === "script") state.segment = (state.segment + 1) % nextSegments.length;
+    log(succeeded ? "完成送音" : "跳过任务", state.current.title);
+    state.current = state.queue.shift() ?? { title: nextSegments[state.segment], kind: "script", time: "00:00 / 00:21" };
+  }
+
+  document.addEventListener("click", event => {
+    const button = event.target.closest("button");
+    if (!button || button.disabled) return;
+    if (button.dataset.select) {
+      state.selected = Number(button.dataset.select);
+      render();
+      return;
+    }
+    if (button.dataset.filter) {
+      state.filter = button.dataset.filter;
+      render();
+      return;
+    }
+    const action = button.dataset.action;
+    if (!action) return;
+    switch (action) {
+      case "simulate": simulateComment(); break;
+      case "mode": showModes(button); return;
+      case "select-mode":
+        changeMode(button.dataset.mode);
+        byId("prototype-dialog").close();
+        break;
+      case "mute":
+        if (state.muted) {
+          if (!state.usb || !state.paired || state.mode !== "auto") { notify("请确认设备并切换到值守自动。"); return; }
+          state.muted = false;
+          log("恢复助播", "开始接收本场新播放任务");
+        } else {
+          state.muted = true;
+          stop();
+          log("停止助播", "清空待播，保留真人麦克风");
+        }
+        notify(state.muted ? "已停止助播。" : "已恢复助播。");
+        break;
+      case "takeover": changeMode(state.mode === "manual" ? "auto" : "manual"); break;
+      case "skip": advance(false); break;
+      case "complete": advance(true); break;
+      case "enqueue": enqueue(currentComment()); break;
+      case "resolve": {
+        const comment = currentComment();
+        comment.resolved = true;
+        log("人工处理", comment.text);
+        notify("已标记为人工处理。");
+        break;
+      }
+      case "usb":
+        state.usb = !state.usb;
+        state.muted = true;
+        stop();
+        log("USB 路由", state.usb ? "已重新连接，等待场控确认" : "设备断开，自动静音");
+        notify(state.usb ? "USB 已重新连接，请确认后恢复助播。" : "USB 已断开，助播已停止。");
+        break;
+      case "pair":
+        if (button.closest('[data-screen="android"]')) {
+          if (!state.pairCode) { notify("当前设备已配对。可在账号与设备页面生成新配对码。"); return; }
+          state.paired = true;
+          state.pairCode = "";
+          notify("模拟配对成功。");
+        } else {
+          state.pairCode = String(428617 + state.id++).slice(-6);
+          notify("已生成模拟配对码。");
+        }
+        break;
+      case "publish":
+        state.published = true;
+        log("发布知识", "户外装备 FAQ · v1.4");
+        notify("v1.4 已发布，可在场次准备中选用。");
+        break;
+      case "apply": {
+        const mode = byId("setup-mode").value;
+        if (mode === "auto" && (!state.usb || !state.paired)) { notify("请先完成 USB 回送与设备检查。"); return; }
+        state.product = byId("setup-product").value;
+        state.plan = byId("setup-plan").value;
+        state.knowledge = byId("setup-knowledge").value;
+        state.voice = byId("setup-voice").value;
+        state.mode = mode;
+        state.muted = false;
+        state.comments = [];
+        state.selected = undefined;
+        state.filter = "all";
+        state.count = 0;
+        state.replies = 0;
+        stop();
+        log("应用场次配置", state.product + " · " + state.knowledge);
+        location.hash = "console";
+        notify("场次配置已生效。");
+        break;
+      }
+      case "voice":
+        showDialog("音色预览", el("p", "", byId("setup-voice").value + "。样例话术：欢迎来到溪野户外，接下来演示露营椅的展开与收纳。"), button);
+        return;
+      case "detail":
+        showDialog(button.dataset.detail, el("p", "", button.dataset.copy), button);
+        return;
+      case "close": byId("prototype-dialog").close(); return;
+    }
+    render();
+  });
+
+  byId("prototype-dialog").addEventListener("close", () => dialogTrigger?.focus());
+  window.addEventListener("hashchange", activateScreen);
+  activateScreen();
+  render();
+})();
+</script>
+</body>
+</html>
