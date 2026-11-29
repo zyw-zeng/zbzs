@@ -65,7 +65,7 @@ async function readEligibleRooms(api, { cursor, limit, signal }) {
   return data;
 }
 
-function showRoomForm(api, onCreated, { firstPage, selectSingle, preferDefault, signal }) {
+function showRoomForm(api, onCreated, { selectSingle, preferDefault, signal }) {
   if (signal.aborted) return;
   const identifier = el('select', { name: 'room_key', required: true });
   const label = el('input', { name: 'label', maxlength: '100' });
@@ -173,8 +173,7 @@ function showRoomForm(api, onCreated, { firstPage, selectSingle, preferDefault, 
   observer.observe(form.parentNode, { childList: true });
   dialog.addEventListener('close', disposeRead);
   signal.addEventListener('abort', disposeRead, { once: true });
-  if (firstPage) displayPage(firstPage, true);
-  else loadEligible();
+  loadEligible();
 
   function disposeRead() {
     if (isOpen()) return;
@@ -197,7 +196,6 @@ export async function renderSettings(container, api, user, signal, { faqId, audi
   let rooms = initialRooms;
   let roomRequest;
   let firstRoomRequest;
-  let firstRoomPage;
   let roomRevision = 0;
   let voices = null;
   let linkedRoomId = audioRoomId;
@@ -314,7 +312,6 @@ export async function renderSettings(container, api, user, signal, { faqId, audi
   async function loadFirstRoom() {
     firstRoomRequest?.abort();
     firstRoomRequest = null;
-    firstRoomPage = null;
     firstRoomStatus.replaceChildren();
     if (signal.aborted || !firstRoomStatus.isConnected || rooms.some((room) => room.authorized)) return;
     const controller = new AbortController();
@@ -324,7 +321,6 @@ export async function renderSettings(container, api, user, signal, { faqId, audi
     try {
       const data = await readEligibleRooms(api, { limit: 2, signal: controller.signal });
       if (!current()) return;
-      firstRoomPage = data;
       firstRoomStatus.replaceChildren(data.items.length
         ? notice('已有获准直播间待添加。点击「添加直播间」继续。')
         : empty('尚无可添加的授权直播间。请联系平台管理员核对房间授权。'));
@@ -339,10 +335,8 @@ export async function renderSettings(container, api, user, signal, { faqId, audi
   }
 
   function openRoomPicker() {
-    const selectSingle = !rooms.some((room) => room.authorized);
     showRoomForm(api, reloadRooms, {
-      firstPage: selectSingle && firstRoomPage?.items.length ? firstRoomPage : null,
-      selectSingle, preferDefault: settings.default_room_id === null, signal,
+      selectSingle: !rooms.some((room) => room.authorized), preferDefault: settings.default_room_id === null, signal,
     });
   }
 
