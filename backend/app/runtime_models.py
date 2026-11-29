@@ -28,6 +28,7 @@ class LiveSession(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    transfer_ready_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     stop_confirmation: Mapped[str | None] = mapped_column(String(32))
     narration_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     narration_position: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"))
@@ -93,6 +94,9 @@ class PlaybackTask(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     session_id: Mapped[str] = mapped_column(ForeignKey("live_sessions.id"), index=True)
     comment_id: Mapped[str] = mapped_column(ForeignKey("comment_events.id"), unique=True)
+    delivery_device_id: Mapped[str | None] = mapped_column(
+        ForeignKey("live_devices.id", name="fk_playback_tasks_delivery_device_id")
+    )
     generation: Mapped[int] = mapped_column(Integer)
     kind: Mapped[str] = mapped_column(String(24), default="reply")
     status: Mapped[str] = mapped_column(String(24), default="ready")

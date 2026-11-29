@@ -183,6 +183,7 @@ def apply_reply(db, row, result, reply, now):
     result.decision = "queued"
     db.add(PlaybackTask(
         id=id_value(), session_id=row.id, comment_id=result.id, generation=row.generation, status="queued",
+        delivery_device_id=row.device_id,
         answer=reply.answer, faq_revision=faq_revision(reply), config_revision=settings.revision, voice_profile_id=voice.id,
         expires_at=reply_deadline(as_utc(result.source_at), reply), created_at=now, audio_sha256="", audio_size=0, duration_ms=0,
     ))

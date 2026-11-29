@@ -26,8 +26,8 @@ def observed_stamp(value, now):
 def scene_receipts(scene, now):
     return (
         PlaybackTask.session_id == scene.id,
-        PlaybackReceipt.device_id == scene.device_id,
-        PlaybackReceipt.received_at >= PlaybackTask.created_at,
+        PlaybackReceipt.device_id == func.coalesce(PlaybackTask.delivery_device_id, scene.device_id),
+        PlaybackReceipt.received_at >= func.coalesce(PlaybackTask.dispatched_at, PlaybackTask.created_at),
         PlaybackReceipt.received_at <= now,
     )
 

@@ -10,7 +10,8 @@ from .contracts import ApiError
 from .db import reserve_sqlite_writer
 from .models import Installation
 from .narration_runtime import current_task_content, disable_narration, finish_sentence, prepare_sentence
-from .runtime import OCCUPIED, SIGNAL_TIMEOUT, expire_active, fixture_audio, id_value, incident, invalidate, lease_deadline, room_grant, stamp
+from .runtime import (OCCUPIED, SIGNAL_TIMEOUT, expire_active, fixture_audio, id_value, incident, invalidate,
+                      lease_deadline, room_grant, stamp, transfer_protection_active)
 from .runtime_contracts import allows_receipt, utc
 from .runtime_models import CommentEvent, DeviceSignal, LiveSession, PlaybackReceipt, PlaybackTask
 from .security import authenticate_token
@@ -27,11 +28,13 @@ def acknowledge(db, row, device_id, message, now):
     ack_seq = message.get("ack_seq")
     if not isinstance(task_id, str) or not isinstance(event_id, str) or not 1 <= len(event_id) <= 64 or type(ack_seq) is not int or not 0 <= ack_seq < 2**31:
         return
-    if row.status != "active" or message.get("lease_id") != row.lease_id:
+    if row.status != "active" or row.device_id != device_id or message.get("lease_id") != row.lease_id:
         return
     task = db.get(PlaybackTask, task_id, with_for_update=True)
     status = payload.get("status")
     if not task or task.session_id != row.id or task.generation != row.generation or not isinstance(status, str) or not allows_receipt(task.status, status):
+        return
+    if task.delivery_device_id is not None and task.delivery_device_id != device_id:
         return
     highest = db.scalar(select(func.max(PlaybackReceipt.ack_seq)).where(PlaybackReceipt.task_id == task.id, PlaybackReceipt.device_id == device_id))
     if db.get(PlaybackReceipt, event_id) or (highest is not None and ack_seq <= highest):
@@ -86,6 +89,7 @@ def next_play(db, row, signal, now, media):
     signal.send_sequence += 1
     task.status = "dispatched"
     task.dispatched_at = dispatched_at
+    task.delivery_device_id = row.device_id
     if task.kind == "narration":
         row.narration_position += 1
     return {
@@ -135,7 +139,8 @@ def tick(app, token, connection_id, incoming, marker):
         ).with_for_update())
         if row:
             expire_active(db, row, now)
-        if row and row.status == "stopping" and kind == "stop_ack" and incoming.get("generation") == row.generation and incoming.get("session_id") == row.id:
+        if (row and row.status == "stopping" and not transfer_protection_active(row, now)
+                and kind == "stop_ack" and incoming.get("generation") == row.generation and incoming.get("session_id") == row.id):
             row.status, row.stop_confirmation, row.ended_at, row.lease_expires_at = "ended", "device_ack", now, None
         if row and row.status == "active" and row.mode == "attended":
             grant = room_grant(db, row, now)

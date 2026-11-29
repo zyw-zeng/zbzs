@@ -19,14 +19,16 @@ from sqlalchemy.orm import Session
 
 from .contracts import ApiError, success
 from .db import get_db
-from .models import Installation, Room, WorkspaceSettings, get_active_room_grant
+from .models import (
+    AuditEvent, Installation, Room, RoomGrant, User, Workspace, WorkspaceSettings, active_room_grant_filter, get_active_room_grant,
+)
 from .narration_runtime import NARRATION_ORIGIN, current_task_content, disable_narration, enable_narration, narration_current
 from .playback_snapshot import playback_snapshot
 from .reply_decisions import ReplyDecision, determine_reply
-from .runtime_contracts import OPEN_TASKS, SIGNAL_TIMEOUT, utc
+from .runtime_contracts import DEVICE_TRANSFER_EVENT, OPEN_TASKS, SIGNAL_TIMEOUT, utc
 from .runtime_models import CommentEvent, DeviceSignal, LiveIncident, LiveSession, PlaybackTask, RuntimeRequest
 from .runtime_source_config import SourceConfig
-from .security import Principal, authenticate_token, require_android, require_device
+from .security import Principal, authenticate_token, get_principal, require_android, require_device, require_merchant
 
 router = APIRouter()
 Db = Annotated[Session, Depends(get_db)]
@@ -34,6 +36,7 @@ Android = Annotated[Principal, Depends(require_android)]
 Device = Annotated[Principal, Depends(require_device)]
 Key = Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=128)]
 OCCUPIED = ("starting", "active", "paused", "stopping")
+TRANSFERABLE = ("active", "paused")
 LEASE_DURATION = timedelta(seconds=6)
 SOURCE_START_TIMEOUT = timedelta(seconds=12)
 TASK_LIFETIME = timedelta(seconds=12)
@@ -51,6 +54,11 @@ class Control(BaseModel):
     action: Literal["start", "pause", "resume", "takeover", "stop", "narration_on", "narration_off"]
     expected_generation: int = Field(ge=0)
     reason: str | None = Field(default=None, max_length=200)
+
+
+class DeviceTransfer(BaseModel):
+    device_id: str = Field(min_length=1, max_length=36)
+    expected_generation: int = Field(ge=0)
 
 
 class CommentText(BaseModel):
@@ -71,6 +79,7 @@ def session_view(row: LiveSession) -> dict:
         "device_id": row.device_id, "mode": row.mode, "status": row.status,
         "generation": row.generation, "platform_session_id": row.platform_session_id, "source": row.source,
         "started_at": stamp(row.started_at), "ended_at": stamp(row.ended_at),
+        "transfer_ready_at": stamp(row.transfer_ready_at),
         "stop_confirmation": row.stop_confirmation,
         "narration_enabled": row.narration_enabled, "narration_position": row.narration_position,
     }
@@ -92,6 +101,12 @@ def lock_installation(db: Session, actor: Principal, installation_id) -> Install
 
 def room_grant(db: Session, row: LiveSession, now: datetime):
     return get_active_room_grant(db, row.workspace_id, row.platform_room_key, now=now)
+
+
+def device_route_ready(db: Session, workspace_id: str, device_id: str, now: datetime) -> bool:
+    signal = db.get(DeviceSignal, device_id)
+    return bool(signal and signal.workspace_id == workspace_id and signal.usb_ready
+                and now - SIGNAL_TIMEOUT < utc(signal.seen_at) <= now)
 
 
 def prior_request(db: Session, actor: Principal, operation: str, key: str, payload: BaseModel):
@@ -140,8 +155,14 @@ def invalidate(db: Session, row: LiveSession, next_status: str, *, retain_lease:
     ).values(decision="handoff", reply_action="handoff", reason_code="model_cancelled"))
 
 
+def transfer_protection_active(row: LiveSession, now: datetime) -> bool:
+    return row.transfer_ready_at is not None and utc(row.transfer_ready_at) > now
+
+
 def finish_stop(row: LiveSession, now: datetime) -> bool:
-    if row.status == "stopping" and (not row.lease_expires_at or utc(row.lease_expires_at) <= now):
+    if row.status == "stopping" and not transfer_protection_active(row, now) and (
+        not row.lease_expires_at or utc(row.lease_expires_at) <= now
+    ):
         row.status = "ended"
         row.ended_at = now
         row.lease_expires_at = None
@@ -207,6 +228,28 @@ def current_session(device_id: str, request: Request, db: Db, actor: Android):
     return success(request, view, headers={"Cache-Control": "private, no-store"})
 
 
+@router.get("/app/sessions/transferable")
+def transferable_sessions(request: Request, db: Db, actor: Android,
+                          device_id: str = Query(min_length=1, max_length=36),
+                          limit: int = Query(30, ge=1, le=100)):
+    device = db.get(Installation, device_id)
+    if device is None or device.workspace_id != actor.workspace_id or device.user_id != actor.user_id:
+        raise ApiError(404, "room_or_device_not_found", "房间或设备不存在。")
+    if device.revoked_at is not None:
+        raise ApiError(403, "installation_revoked", "此安装实例已停用")
+    now = datetime.now(UTC)
+    rows = db.scalars(select(LiveSession).join(RoomGrant, and_(
+        RoomGrant.workspace_id == LiveSession.workspace_id, RoomGrant.platform == "douyin",
+        RoomGrant.room_key == LiveSession.platform_room_key,
+    )).where(
+        LiveSession.workspace_id == actor.workspace_id, LiveSession.user_id == actor.user_id,
+        LiveSession.device_id != device.id, LiveSession.mode == "attended", LiveSession.status.in_(TRANSFERABLE),
+        LiveSession.started_at.is_not(None), LiveSession.platform_session_id.is_not(None),
+        active_room_grant_filter(now), RoomGrant.allow_playback.is_(True),
+    ).order_by(LiveSession.started_at.desc(), LiveSession.id.desc()).limit(limit)).all()
+    return success(request, {"items": [session_view(row) for row in rows]}, headers={"Cache-Control": "private, no-store"})
+
+
 @router.get("/app/sessions/{session_id}")
 def get_session(session_id: str, request: Request, db: Db, actor: Android):
     row = session_for(db, actor, session_id, lock=True)
@@ -241,6 +284,60 @@ def require_narration(db, row, now):
         raise ApiError(409, "narration_unavailable", "本房间暂无已发布的话术。")
 
 
+@router.post("/app/sessions/{session_id}/device-transfer")
+def transfer_session_device(session_id: str, payload: DeviceTransfer, request: Request, db: Db, actor: Android, key: Key):
+    # Account and room revocations lock these audit parents before touching their scenes.
+    db.scalar(select(User.id).where(User.id == actor.user_id).with_for_update(read=True, key_share=True))
+    db.scalar(select(Workspace.id).where(Workspace.id == actor.workspace_id).with_for_update(read=True, key_share=True))
+    db.expire_all()
+    actor = require_android(require_merchant(get_principal(request, db)))
+    # Starting and revoking installations take this lock before locking a scene.
+    device = lock_installation(db, actor, payload.device_id)
+    if device is None:
+        raise ApiError(404, "room_or_device_not_found", "房间或设备不存在。")
+    row = session_for(db, actor, session_id, lock=True)
+    if row.user_id != actor.user_id:
+        raise ApiError(404, "session_not_found", "场次不存在。")
+    operation = "device_transfer:" + row.id
+    record, digest = prior_request(db, actor, operation, key, payload)
+    if record:
+        return success(request, session_view(row))
+    if device.revoked_at is not None:
+        raise ApiError(403, "installation_revoked", "此安装实例已停用")
+    if row.generation != payload.expected_generation:
+        raise ApiError(409, "generation_conflict", "场次代次已更新。", {"current_generation": row.generation})
+    if (row.device_id == device.id or row.mode != "attended" or row.status not in TRANSFERABLE
+            or not row.started_at or not row.platform_session_id):
+        raise ApiError(409, "transfer_not_available", "当前场次无法转移到此设备。")
+
+    now = datetime.now(UTC)
+    grant = room_grant(db, row, now)
+    if not grant or not grant.allow_playback:
+        raise ApiError(403, "room_authorization_required", "房间权限不允许当前模式。")
+    if not device_route_ready(db, row.workspace_id, device.id, now):
+        raise ApiError(409, "device_route_unavailable", "请在备用 Android 连接并确认 USB 音频路由。")
+    occupied = db.scalar(select(LiveSession.id).where(
+        LiveSession.device_id == device.id, LiveSession.status.in_(OCCUPIED),
+    ).limit(1))
+    if occupied:
+        raise ApiError(409, "device_busy", "备用设备已有场次，请结束该场次后重试。")
+
+    previous_device_id = row.device_id
+    invalidate(db, row, "paused")
+    disable_narration(db, row)
+    row.device_id = device.id
+    row.controller_session_id = actor.session_id
+    row.transfer_ready_at = now + LEASE_DURATION
+    incident(db, row, DEVICE_TRANSFER_EVENT, now)
+    db.add(AuditEvent(
+        actor_id=actor.user_id, target_id=actor.user_id, workspace_id=actor.workspace_id,
+        action="session_device_transferred", request_id=request.state.request_id,
+        changes={"session_id": row.id, "previous_device_id": previous_device_id,
+                 "device_id": device.id, "generation": row.generation},
+    ))
+    return success(request, session_view(save_request(db, actor, operation, key, digest, row, now)))
+
+
 @router.post("/app/sessions/{session_id}/controls")
 def control_session(session_id: str, payload: Control, request: Request, db: Db, actor: Android, key: Key):
     operation = "session:" + session_id
@@ -252,6 +349,8 @@ def control_session(session_id: str, payload: Control, request: Request, db: Db,
     row = session_for(db, actor, session_id, lock=True)
     if row.user_id != actor.user_id:
         raise ApiError(403, "session_control_forbidden", "该场次由其他成员控制。")
+    if row.transfer_ready_at and row.controller_session_id != actor.session_id:
+        raise ApiError(409, "session_controller_changed", "场次已转移，请使用接管设备控制。")
     record, digest = prior_request(db, actor, operation, key, payload)
     if record:
         return success(request, session_view(row), status=202 if payload.action in {"start", "stop"} else 200)
@@ -264,10 +363,15 @@ def control_session(session_id: str, payload: Control, request: Request, db: Db,
     if action in {"start", "resume"}:
         if not device:
             raise ApiError(404, "room_or_device_not_found", "房间或设备不存在。")
+        if device.id != row.device_id:
+            raise ApiError(409, "session_controller_changed", "场次已转移，请使用接管设备控制。")
         if device.revoked_at is not None:
             raise ApiError(403, "installation_revoked", "此安装实例已停用")
         if row.status != ("ready" if action == "start" else "paused"):
             raise ApiError(409, "session_state_conflict", "当前状态不允许开场或恢复。")
+        if action == "resume" and transfer_protection_active(row, now):
+            raise ApiError(409, "device_transfer_wait", "旧设备播放租约仍在等待结束。",
+                           {"transfer_ready_at": stamp(row.transfer_ready_at)})
         if ((row.source == "douyinlive" and request.app.state.runtime_source is None)
                 or (row.source == "fixture" and not request.app.state.runtime_fixture)):
             raise ApiError(409, "comment_source_unavailable", "当前未接入可用的评论源。")
@@ -276,8 +380,7 @@ def control_session(session_id: str, payload: Control, request: Request, db: Db,
         grant = room_grant(db, row, now)
         if not grant or row.mode == "attended" and not grant.allow_playback:
             raise ApiError(403, "room_authorization_required", "房间权限不允许当前模式。")
-        signal = db.get(DeviceSignal, row.device_id)
-        if row.mode == "attended" and (not signal or not signal.usb_ready or utc(signal.seen_at) <= now - SIGNAL_TIMEOUT):
+        if row.mode == "attended" and not device_route_ready(db, row.workspace_id, row.device_id, now):
             raise ApiError(409, "device_route_unavailable", "请在 Android 连接并确认 USB 音频路由。")
         stale = db.scalars(select(LiveSession).where(
             LiveSession.id != row.id, LiveSession.status == "stopping",
@@ -396,6 +499,7 @@ def fixture_comment(session_id: str, payload: CommentText, request: Request, db:
             audio = fixture_audio()
             task = PlaybackTask(
                 id=id_value(), session_id=row.id, comment_id=event.id, answer=reply.answer,
+                delivery_device_id=row.device_id,
                 generation=row.generation, faq_revision=faq_revision(reply), config_revision=settings.revision,
                 voice_profile_id=settings.voice_profile_id, expires_at=reply_deadline(now, reply), created_at=now,
                 audio_sha256=hashlib.sha256(audio).hexdigest(), audio_size=len(audio), duration_ms=350,
@@ -435,7 +539,9 @@ def device_media(media_id: str, task_id: str, request: Request, db: Db, device: 
     task = db.get(PlaybackTask, task_id) if media_id == task_id else None
     now = datetime.now(UTC)
     row = playback_session(db, task.session_id, device, now) if task else None
-    if not task or not row or task.generation != row.generation or task.status not in {"dispatched", "accepted", "playing"} or utc(task.expires_at) <= now:
+    if (not task or not row or task.generation != row.generation
+            or task.delivery_device_id not in {None, device.installation_id}
+            or task.status not in {"dispatched", "accepted", "playing"} or utc(task.expires_at) <= now):
         raise ApiError(404, "media_not_available", "音频不再可用。")
     if not current_task_content(db, row, task, now):
         raise ApiError(404, "media_not_available", "音频不再可用。")

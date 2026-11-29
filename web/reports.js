@@ -130,6 +130,16 @@ function pipelineSection(pipeline) {
       : empty('本场暂无送音链路记录。'));
 }
 
+function transferSections(transfers) {
+  if (!Array.isArray(transfers) || !transfers.length) return [];
+  return [el('section', { class: 'stack', 'data-device-transfers': true }, el('h3', {}, '设备变更'),
+    el('ol', { class: 'pipeline-stages' }, transfers.map(({ occurred_at }) => {
+      const localTime = pipelineTime(occurred_at);
+      return el('li', { class: 'observed' }, el('span', {}, '同场更换 Android 设备'),
+        localTime ? el('time', { datetime: occurred_at }, localTime) : el('span', { class: 'muted small' }, '时间暂无记录'));
+    })))];
+}
+
 function decisionSection(decisions) {
   return el('section', { class: 'stack' }, el('h3', {}, '近期评论决策'),
     Array.isArray(decisions) && decisions.length ? table(['接收时间', '评论', '决策与原因', '引用依据'], decisions.map((row) => {
@@ -284,8 +294,9 @@ export async function renderReports(container, api, mode, { overview = false, us
           ...(admin ? [['商户', data.workspace_name]] : []), ['直播间', data.room_label], ['开场时间', datetime(data.started_at)],
           ['结束时间', datetime(data.ended_at)], ['状态', pill(data.status, data.status === 'active' ? '运行中' : null)], ['已播答复', number(data.reply_count)],
           ...(data.narration_count != null ? [['已播讲解', number(data.narration_count)]] : []),
-          ['异常次数', number(data.incident_count)], ['终端', data.device_id], ['平台场次', data.platform_session_id],
-        ]), ...(!admin ? [playbackStatusSection(data, playbackWarning)] : []), pipelineSection(data.pipeline), el('h3', {}, '运行异常'),
+          ['异常次数', number(data.incident_count)], ['场次绑定终端', data.device_id], ['平台场次', data.platform_session_id],
+        ]), ...(!admin ? [playbackStatusSection(data, playbackWarning)] : []), pipelineSection(data.pipeline),
+        ...transferSections(data.device_transfers), el('h3', {}, '运行异常'),
         incidents.length ? table(['异常类型', '发生时间'], incidents.map((event) => [incidentName(event.code), datetime(event.occurred_at)])) : empty('本场暂无异常记录。'),
         ...(!admin ? [decisionSection(data.comment_decisions)] : []));
         shown = true;

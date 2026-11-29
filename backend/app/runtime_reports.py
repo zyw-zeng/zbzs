@@ -11,7 +11,7 @@ from .contracts import ApiError, success
 from .models import Entitlement, Installation, Membership, Room, User, Workspace
 from .pipeline import pipeline_snapshot
 from .runtime import Db, SIGNAL_TIMEOUT, recent_comments, session_view, stamp
-from .runtime_contracts import report_window, utc
+from .runtime_contracts import DEVICE_TRANSFER_EVENT, report_window, utc
 from .runtime_models import DeviceSignal, LiveIncident, LiveSession, PlaybackTask
 from .security import Principal, require_admin, require_merchant
 
@@ -36,7 +36,9 @@ def report_counts(db, ids):
     replies = dict(db.execute(select(PlaybackTask.session_id, func.count()).where(
         PlaybackTask.session_id.in_(ids), PlaybackTask.kind == "reply", PlaybackTask.status == "completed",
     ).group_by(PlaybackTask.session_id)).all())
-    incidents = list(db.scalars(select(LiveIncident).where(LiveIncident.session_id.in_(ids)).order_by(LiveIncident.occurred_at)))
+    incidents = list(db.scalars(select(LiveIncident).where(
+        LiveIncident.session_id.in_(ids), LiveIncident.code != DEVICE_TRANSFER_EVENT,
+    ).order_by(LiveIncident.occurred_at)))
     return replies, incidents
 
 
@@ -163,9 +165,13 @@ def report_detail(db, session_id, workspace_id):
     narration_count = db.scalar(select(func.count()).select_from(PlaybackTask).where(
         PlaybackTask.session_id == row.id, PlaybackTask.kind == "narration", PlaybackTask.status == "completed",
     ))
+    device_transfers = db.scalars(select(LiveIncident.occurred_at).where(
+        LiveIncident.session_id == row.id, LiveIncident.code == DEVICE_TRANSFER_EVENT,
+    ).order_by(LiveIncident.occurred_at, LiveIncident.id))
     detail = {**session_view(row), "workspace_name": workspace.name, "reply_count": replies.get(row.id, 0),
               "narration_count": narration_count,
               "pipeline": pipeline_snapshot(db, row),
+              "device_transfers": [{"occurred_at": stamp(occurred_at)} for occurred_at in device_transfers],
               "incident_count": len(incidents), "incidents": [{"code": item.code, "occurred_at": stamp(item.occurred_at)} for item in incidents]}
     if workspace_id is not None:
         detail["comment_decisions"] = recent_comments(db, row.id, 20)

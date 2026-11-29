@@ -132,6 +132,7 @@ def prepare_sentence(db, row, now, media, fixture_audio, *, busy):
                           "position": row.narration_position, "line_count": len(version.lines),
                           "interval_seconds": version.interval_seconds})
     task = PlaybackTask(id=new_id(), session_id=row.id, comment_id=origin.id, generation=row.generation,
+                        delivery_device_id=row.device_id,
                         kind="narration", status="queued", answer=version.lines[row.narration_position],
                         faq_revision=0, config_revision=settings.revision, voice_profile_id=voice.id,
                         expires_at=expires_at, created_at=now,

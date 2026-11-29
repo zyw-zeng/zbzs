@@ -86,7 +86,19 @@ const auditLabels = {
   'reset-password': '重置密码', reset_password: '重置密码',
   operator_provision_room: '录入房间授权', operator_revoke_room: '撤销房间授权', operator_provision_voice: '录入音色',
   merchant_revoke_installation: '停用 Android 设备',
+  session_device_transferred: '同场更换 Android 设备',
 };
+
+function auditDetail(event) {
+  const changes = event.changes || {};
+  const previous = changes.previous_device_id;
+  const next = changes.device_id;
+  const notes = event.action === 'session_device_transferred'
+    ? [previous && `原设备 ${previous.slice(-8)}`, next && `新设备 ${next.slice(-8)}`,
+      Number.isInteger(changes.generation) && `场次代次 ${changes.generation}`]
+    : [changes.room_key, changes.installation_label, changes.authorization_ref];
+  return [...notes, event.reason].filter(Boolean).join(' · ') || null;
+}
 
 export async function renderUser(container, api, id) {
   const path = `/admin/users/${encodeURIComponent(id)}`;
@@ -107,10 +119,9 @@ export async function renderUser(container, api, id) {
       const items = data.items || [];
       auditRows = cursor ? [...auditRows, ...items] : items;
       if (!auditRows.length) { audit.replaceChildren(empty('暂无管理记录。')); return; }
-      audit.replaceChildren(table(['时间', '操作', '操作人', '原因或审批编号', '结果'], auditRows.map((event) => [
+      audit.replaceChildren(table(['时间', '操作', '操作人', '操作详情', '结果'], auditRows.map((event) => [
         datetime(event.created_at || event.occurred_at), auditLabels[event.action] || event.action,
-        event.actor, [event.changes?.room_key, event.changes?.installation_label, event.changes?.authorization_ref, event.reason]
-          .filter(Boolean).join(' · ') || null,
+        event.actor, auditDetail(event),
         event.result === 'success' || !event.result ? '已完成' : event.result,
       ])));
       if (data.next_cursor) audit.append(el('div', { class: 'pager' }, button('加载更多', () => loadAudit(data.next_cursor), 'btn-small')));
