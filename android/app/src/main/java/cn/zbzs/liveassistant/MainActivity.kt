@@ -774,15 +774,8 @@ class MainActivity : Activity() {
         val items = faqs.filter { faqRoomMatches(target.id, it.text("room_id")) }
         val index = items.indexOfFirst { it.text("id") == editor.id }
         val current = items.getOrNull(index)
-        val choice = card.selector(listOf("新建问答") + items.map { it.text("question") }, index + 1)
-        card.action("打开所选问答", false) {
-            if (!currentView() || busy) return@action
-            val id = items.getOrNull(choice.selectedItemPosition - 1)?.text("id").orEmpty()
-            if (id.isEmpty()) {
-                faqEditors[target.id] = FaqEditor(publishDenied = editor.publishDenied)
-                render()
-            } else readRoomFaq(scope, target, editor, id)
-        }
+        val choice = card.selector(listOf("新建问答") + items.map { it.text("question") }, index + 1).apply { isEnabled = !busy }
+        val open = card.action("打开所选问答", false) { }
         current?.let {
             val published = it.optInt("published_revision")
             val savedDraft = it.optInt("draft_revision")
@@ -793,6 +786,24 @@ class MainActivity : Activity() {
         val answer = card.field("回复", editor.draft.answer, "已确认可播报的答复", lines = 4).apply { isEnabled = !busy }
         fun enteredDraft() = editor.draft.copy(question = question.text.toString(), answer = answer.text.toString())
         observeText(question, answer) { if (currentView() && !busy) editor.draft = enteredDraft() }
+        open.setOnClickListener {
+            val visit = foregroundAuth.foregroundVisit ?: return@setOnClickListener
+            if (!currentView() || busy || !faqEditorIsCurrent(scope, target, editor)) return@setOnClickListener
+            val id = items.getOrNull(choice.selectedItemPosition - 1)?.text("id").orEmpty()
+            val entered = enteredDraft()
+            editor.draft = entered
+            fun openSelected() {
+                if (!currentView() || busy || foregroundAuth.foregroundVisit != visit ||
+                    !faqEditorIsCurrent(scope, target, editor) || editor.draft !== entered) return
+                if (id.isEmpty()) {
+                    faqEditors[target.id] = FaqEditor(publishDenied = editor.publishDenied)
+                    render()
+                } else readRoomFaq(scope, target, editor, id)
+            }
+            if (entered.hasUnsavedChanges()) {
+                confirm("放弃未保存的填写？", "打开所选问答将替换当前表单。") { openSelected() }
+            } else openSelected()
+        }
         if (editor.draft.needsRefresh && editor.id.isNotEmpty()) {
             card.action("读取最新版本并保留我的填写", false) {
                 if (!currentView() || busy) return@action
@@ -2160,8 +2171,7 @@ class MainActivity : Activity() {
     private fun applyRoomFaq(editor: FaqEditor, reply: ApiReply, keepInput: Boolean) {
         val id = reply.data.text("id")
         editor.id = id
-        editor.draft = if (keepInput) editor.draft.copy(etag = reply.etag, needsRefresh = reply.etag == null)
-            else FaqDraft(reply.data.text("question"), reply.data.text("answer"), reply.etag, reply.etag == null)
+        editor.draft = editor.draft.withServerVersion(reply.data.text("question"), reply.data.text("answer"), reply.etag, keepInput)
         editor.saveKey = null
         editor.withdrawKey = null
         faqRead.discardPending()
@@ -4305,11 +4315,10 @@ class MainActivity : Activity() {
     private data class RoomConfiguration(val settings: ApiReply, val rooms: List<JSONObject>)
     private class FaqEditor(var publishDenied: Boolean = false) {
         var id = ""
-        var draft = FaqDraft("", "", null)
+        var draft = FaqDraft()
         var saveKey: String? = null
         var withdrawKey: ActionKey? = null
     }
-    private data class FaqDraft(val question: String, val answer: String, val etag: String?, val needsRefresh: Boolean = false)
     private class FaqRequestFailure(val scope: LoginScope, val target: FaqRoomTarget, val editor: FaqEditor,
                                     val original: IOException, val saved: ApiReply? = null) : IOException(original.message, original)
     private data class RecentComment(val id: String, val text: String, val receivedAt: String, val decision: String,
