@@ -19,7 +19,7 @@ SESSION_STATUS_REASON_CODES = frozenset({
     "source_not_found", "source_offline", "source_unavailable", "source_unknown", "platform_session_changed",
     "access_revoked", "android_logout", "authorization_revoked", "disable", "entitlement_shortened",
     "installation_revoked", "reset-password", PASSWORD_CHANGED, BACKUP_RESTORED,
-    "faq_withdrawn", "model_reply_invalidated", "narration_changed", "product_fact_changed", VOICE_DISABLED,
+    "faq_withdrawn", "model_reply_invalidated", "narration_changed", "product_fact_changed", "reply_policy_blocked", VOICE_DISABLED,
 })
 _PLAYBACK_PROGRESS = {"dispatched": "accepted", "accepted": "playing", "playing": "completed"}
 _INTERRUPTION_RECEIPTS = ("stopped", "expired", "failed")

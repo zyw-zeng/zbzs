@@ -1,9 +1,11 @@
 import { button, datetime, el, errorArea, facts, field, options, showDialog } from './ui.js';
+import { protectedCommentReasons } from './protected-comments.js';
 
 const ruleReasons = {
   faq_match: '命中已发布常用回复', product_fact_match: '命中已发布商品资料',
   ambiguous_faq: '有多条常用回复匹配', ambiguous_fact: '商品资料匹配有歧义',
   fact_expired: '匹配的商品资料已到期', no_match: '未找到可用的已审答复',
+  ...protectedCommentReasons,
 };
 const sourceTypes = { faq: '常用回复', product_fact: '商品资料' };
 const modelModes = { off: '关闭', observe: '观察（仅记录候选）', assist: '辅助（可采用已审资料）' };
@@ -14,8 +16,10 @@ const modelStatuses = {
 };
 
 function decisionDetails({ rule, model }) {
+  const protectedComment = Object.hasOwn(protectedCommentReasons, rule?.reason_code);
   if (!['speak', 'handoff'].includes(rule?.action) || !Object.hasOwn(ruleReasons, rule.reason_code)
-    || !Object.hasOwn(modelModes, model?.mode) || !Object.hasOwn(modelStatuses, model?.status)) {
+    || !Object.hasOwn(modelModes, model?.mode) || !Object.hasOwn(modelStatuses, model?.status)
+    || (protectedComment && (rule.action !== 'handoff' || rule.answer !== null || rule.evidence !== null || model.status !== 'not_applicable'))) {
     throw new Error('Invalid reply preview result');
   }
   const evidence = rule.evidence;
@@ -30,6 +34,7 @@ function decisionDetails({ rule, model }) {
     facts([['规则结果', rule.action === 'speak' ? '匹配已审答复' : '转人工'],
       ['判断依据', ruleReasons[rule.reason_code]], ...(basis ? [['引用版本', basis]] : []),
       ...(rule.expires_at ? [['答复有效期（北京时间）', datetime(rule.expires_at)]] : [])]),
+    protectedComment && el('p', { class: 'muted small' }, '这类评论转人工处理，不进入漏答复盘。'),
     answer && literalText('已审答复', answer),
     el('strong', {}, '本地模型候选'),
     facts([['已保存的模型模式', modelModes[model.mode]], ['候选判断', modelStatuses[model.status]]]),

@@ -26,7 +26,7 @@ from .models import AuthSession, Entitlement, Installation, WorkspaceSettings
 from .narration_audio import NarrationAudioKey, read_narration_audio
 from .narration_runtime import MAX_NARRATION_MS, NARRATION_ORIGIN, current_task_content, disable_narration, enabled_voice
 from .provider_usage import lock_provider_workspace, reserve_provider_call
-from .reply_decisions import ReplyDecision, current_product_evidence, determine_reply, model_question
+from .reply_decisions import ReplyDecision, current_product_evidence, determine_reply, model_question, protected_comment_reason
 from .runtime import (SIGNAL_TIMEOUT, expire_active, faq_revision, id_value, incident, invalidate, lease_deadline,
                       media_directory, reply_deadline, reply_queue_blocked, room_grant)
 from .runtime_models import CommentEvent, DeviceSignal, LiveSession, PlaybackTask
@@ -205,7 +205,6 @@ def apply_reply(db, row, result, reply, now):
 def finish_model_status(event, code, *, state="handoff", action="handoff", evidence=None):
     event.decision = state
     ReplyDecision(action, code, evidence=evidence).record(event)
-    event.reply_policy_version = 2
 
 
 def stage_model_decision(db, row, event, grant, settings, now, available):
@@ -301,6 +300,10 @@ def reserve_model_attempt(sessions, job):
         expire_active(db, row, now)
         if row.status != "active" or row.generation != event.model_generation or not allowed_model_settings(db, row, event, now):
             return "cancelled"
+        blocked = protected_comment_reason(event.text)
+        if blocked:
+            finish_model_status(event, blocked)
+            return "cancelled"
         return reserve_provider_call(db, row.workspace_id, "deepseek", deadline=job.deadline)
 
 
@@ -317,6 +320,10 @@ def finish_model_decision(sessions, job, *, candidate_id=None, error=None):
         settings = allowed_model_settings(db, row, event, now)
         if row.status != "active" or row.generation != event.model_generation or not settings:
             finish_model_status(event, "model_cancelled")
+            return
+        blocked = protected_comment_reason(event.text)
+        if blocked:
+            finish_model_status(event, blocked)
             return
         if job.deadline <= now or error:
             finish_model_status(event, "model_timeout" if job.deadline <= now else error)
@@ -336,7 +343,6 @@ def finish_model_decision(sessions, job, *, candidate_id=None, error=None):
             finish_model_status(event, "model_observed", state="shadow", action="ignore", evidence=evidence)
         else:
             apply_reply(db, row, event, replace(reply, evidence=evidence), now)
-            event.reply_policy_version = 2
 
 
 def expire_model_decisions(sessions):

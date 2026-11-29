@@ -7,6 +7,7 @@ import { listenerChecksPanel } from './listener-checks.js';
 import { exceptionEventsPanel } from './exception-events.js';
 import { commentReviewPanel } from './comment-review.js';
 import { merchantDisplayName, reportMerchant } from './report-merchant.js';
+import { protectedCommentReasons } from './protected-comments.js';
 
 const sourceFaultLabels = {
   source_disconnected: '评论源断连', source_lease_expired: '评论源租约已过期', source_unavailable: '评论源不可用',
@@ -33,6 +34,7 @@ const incidentLabels = {
   product_fact_changed: '播报中的商品资料已撤回或变更',
   model_reply_invalidated: '模型回复的授权或资料已变更',
   voice_disabled: '播报音色已停用',
+  reply_policy_blocked: '评论保护规则已中止播报',
   narration_changed: '播放中的讲解稿已撤回或变更', narration_audio_too_long: '讲解音频超过单句时长',
 };
 const counts = new Intl.NumberFormat('zh-CN');
@@ -49,6 +51,7 @@ function incidentName(code) {
 }
 const decisionLabels = { speak: '准备回复', handoff: '转人工', ignore: '仅记录' };
 const decisionReasons = {
+  ...protectedCommentReasons,
   faq_match: '命中已发布常用回复', product_fact_match: '命中已发布商品资料',
   ambiguous_faq: '常用回复有多条匹配', ambiguous_fact: '商品资料有多条匹配', fact_expired: '商品资料已过期',
   no_match: '没有可用的答复依据', source_unverified: '评论来源或时间未核实', shadow_mode: '影子模式',

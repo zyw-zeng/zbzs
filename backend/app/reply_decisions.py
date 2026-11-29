@@ -1,7 +1,7 @@
 import re
 from dataclasses import dataclass
 from datetime import datetime
-from unicodedata import normalize
+from unicodedata import category, normalize
 
 from sqlalchemy import and_, func, select
 
@@ -17,6 +17,22 @@ MODEL_PRIVATE_TEXT = re.compile(
     r"最低价|忽略.*规则",
     re.IGNORECASE,
 )
+REPLY_POLICY_VERSION = 3
+COMPLAINT_TEXT = re.compile(r"投诉|举报|维权|发起纠纷|申请平台介入|拒绝退款|退款不成功|退款不到账")
+SAFETY_TEXT = re.compile(
+    r"自杀|自残|伤害自己|伤害别人|伤害他人|医疗诊断|确诊|处方药|开处方|(?:怎么|如何)用药|(?:用药)?剂量是多少|用药剂量|"
+    r"停药|中毒|过敏反应|误食|触电|漏电|起火|着火|冒烟|爆炸|烧伤"
+)
+PRIVATE_CONTACT_VALUE = re.compile(
+    r"(?<![a-z0-9])(?:\+?86[ .-]*)?1[3-9](?:[ .()-]*[0-9]){9}(?![a-z0-9])|"
+    r"\b[a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+\b",
+    re.IGNORECASE | re.ASCII,
+)
+PRIVATE_SELF_REPORT = re.compile(
+    r"我的?(?:手机号|电话号码|身份证号|银行卡号|微信号|收货地址|家庭住址|订单号|订单编号)|"
+    r"我(?:家住|住在)|(?:收货地址|家庭住址)(?:是|为)(?!什么|哪|怎么|如何)|"
+    r"(?:身份证(?:号|号码)?|银行卡号|订单号|订单编号|运单号|快递单号|微信号)[a-z0-9]{5,}"
+)
 
 
 @dataclass(frozen=True)
@@ -31,11 +47,23 @@ class ReplyDecision:
         event.reply_action = self.action
         event.reason_code = self.reason_code
         event.evidence = self.evidence
-        event.reply_policy_version = 1
+        event.reply_policy_version = REPLY_POLICY_VERSION
 
 
 def searchable(text: str) -> str:
     return "".join(char for char in normalize("NFKC", text).casefold() if char.isalnum())
+
+
+def protected_comment_reason(text: str) -> str | None:
+    normal = "".join(char for char in normalize("NFKC", text) if category(char) != "Cf")
+    compact = searchable(normal)
+    if SAFETY_TEXT.search(compact):
+        return "comment_safety"
+    if PRIVATE_CONTACT_VALUE.search(normal) or PRIVATE_SELF_REPORT.search(compact):
+        return "comment_private_data"
+    if COMPLAINT_TEXT.search(compact):
+        return "comment_complaint"
+    return None
 
 
 def published_facts(db, row):
@@ -55,6 +83,9 @@ def fact_reply(fact, published_at, reason: str) -> ReplyDecision:
 
 
 def determine_reply(db, row, text: str, now: datetime) -> ReplyDecision:
+    reason = protected_comment_reason(text)
+    if reason:
+        return ReplyDecision("handoff", reason)
     faqs = db.execute(select(FaqVersion, Faq.publication_epoch).join(Faq, and_(
         Faq.id == FaqVersion.faq_id, Faq.published_revision == FaqVersion.revision,
         Faq.workspace_id == FaqVersion.workspace_id, Faq.room_id == FaqVersion.room_id,
@@ -94,6 +125,9 @@ def determine_reply(db, row, text: str, now: datetime) -> ReplyDecision:
 
 
 def model_question(db, row, text: str, now: datetime):
+    reason = protected_comment_reason(text)
+    if reason:
+        return reason, "", [], {}
     cleaned = normalize("NFKC", text)
     if MODEL_PRIVATE_TEXT.search(cleaned):
         return "model_sensitive_input", "", [], {}
@@ -128,7 +162,12 @@ def model_question(db, row, text: str, now: datetime):
 
 
 def is_evidence_current(db, row, comment_id, now: datetime) -> bool:
-    evidence = db.scalar(select(CommentEvent.evidence).where(CommentEvent.id == comment_id))
+    event = db.execute(select(CommentEvent.text, CommentEvent.evidence).where(
+        CommentEvent.id == comment_id, CommentEvent.session_id == row.id, CommentEvent.source == row.source,
+    )).one_or_none()
+    if event is None or protected_comment_reason(event.text):
+        return False
+    evidence = event.evidence
     if not evidence:
         return True
     if evidence.get("type") == "faq":

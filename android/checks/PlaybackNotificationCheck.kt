@@ -18,6 +18,9 @@ fun main() {
     val pause = checkNotNull(playbackSceneNotice("paused", "source_lease_expired"))
     check("暂停" in pause.summary && "评论源" in pause.summary && "抖音" in pause.detail)
     check(playbackNotificationContent(true, true, false, false, pause) == pause)
+    val protectedPause = checkNotNull(playbackSceneNotice("paused", "reply_policy_blocked"))
+    check("回复保护" in protectedPause.summary && "旧任务" in protectedPause.summary &&
+        "开播检查" in protectedPause.detail && "手动恢复" in protectedPause.detail)
     check(playbackSceneNotice("paused", "PRIVATE_TEXT")?.summary?.contains("PRIVATE_TEXT") == false)
     check(playbackSceneNotice("active", "source_lease_expired") == null)
     check(playbackSceneNotice("idle", "source_lease_expired") == null)

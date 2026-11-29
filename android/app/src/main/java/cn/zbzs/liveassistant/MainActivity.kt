@@ -3307,7 +3307,7 @@ class MainActivity : Activity() {
         "model_quota_unavailable" -> "暂时无法核对模型调用额度"
         "model_evidence_changed" -> "回复依据已更新"
         "model_cancelled" -> "模型处理已取消"
-        else -> reason
+        else -> protectedCommentReasonLabel(reason) ?: reason
     }
 
     private fun clearComments() {

@@ -20,6 +20,15 @@ fun main() {
     check(replyPreviewRuleLabel("handoff", "no_match")?.contains("人工") == true)
     check(replyPreviewRuleLabel("speak", "no_match") == null)
     check(replyPreviewRuleLabel("handoff", "unexpected") == null)
+    val protectedComments = mapOf(
+        "comment_complaint" to "涉及投诉或争议",
+        "comment_private_data" to "涉及个人信息",
+        "comment_safety" to "涉及安全风险",
+    )
+    for ((reason, expected) in protectedComments) {
+        check(replyPreviewRuleLabel("handoff", reason) == "规则建议人工处理 · $expected")
+        check(replyPreviewRuleLabel("speak", reason) == null)
+    }
 
     check(replyPreviewEvidenceLabel("faq", 3, "", "") == "已发布依据 · 常用回复 · 版本 3")
     check(replyPreviewEvidenceLabel("product_fact", 2, "水杯", "规格") == "已发布依据 · 水杯 · 规格 · 版本 2")

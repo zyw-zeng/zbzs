@@ -10,6 +10,7 @@ from .contracts import ApiError
 from .db import reserve_sqlite_writer
 from .models import Installation
 from .narration_runtime import current_task_content, disable_narration, finish_sentence, prepare_sentence, task_voice_available
+from .reply_decisions import protected_comment_reason
 from .runtime import (OCCUPIED, SIGNAL_TIMEOUT, expire_active, fixture_audio, id_value, incident, invalidate,
                       lease_deadline, room_grant, stamp, transfer_protection_active)
 from .runtime_contracts import AUDIO_FOCUS_INTERRUPTION_CODES, VOICE_DISABLED, allows_receipt, safe_status_reason_code, utc
@@ -197,7 +198,9 @@ def tick(app, token, connection_id, incoming, marker):
                     else:
                         event = db.get(CommentEvent, running.comment_id)
                         evidence = (event.evidence if event else None) or {}
-                        if evidence.get("type") == "faq":
+                        if event is not None and protected_comment_reason(event.text):
+                            reason = "reply_policy_blocked"
+                        elif evidence.get("type") == "faq":
                             reason = "faq_withdrawn"
                         elif evidence.get("selector") == "deepseek":
                             reason = "model_reply_invalidated"

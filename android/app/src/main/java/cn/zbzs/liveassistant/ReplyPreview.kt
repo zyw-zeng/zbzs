@@ -11,6 +11,13 @@ internal fun replyPreviewSnapshotTime(roomId: String, returnedRoomId: String, as
     return runCatching { OffsetDateTime.parse(asOf).toInstant() }.getOrNull()
 }
 
+internal fun protectedCommentReasonLabel(reason: String): String? = when (reason) {
+    "comment_complaint" -> "涉及投诉或争议"
+    "comment_private_data" -> "涉及个人信息"
+    "comment_safety" -> "涉及安全风险"
+    else -> null
+}
+
 internal fun replyPreviewRuleLabel(action: String, reason: String): String? = when (action) {
     "speak" -> when (reason) {
         "faq_match" -> "规则命中 · 已发布常用回复"
@@ -22,7 +29,7 @@ internal fun replyPreviewRuleLabel(action: String, reason: String): String? = wh
         "ambiguous_fact" -> "规则建议人工处理 · 匹配到多条商品事实"
         "fact_expired" -> "规则建议人工处理 · 对应商品事实已到期"
         "no_match" -> "规则建议人工处理 · 未命中已发布内容"
-        else -> null
+        else -> protectedCommentReasonLabel(reason)?.let { "规则建议人工处理 · $it" }
     }
     else -> null
 }

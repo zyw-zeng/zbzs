@@ -26,7 +26,7 @@ export function commentReviewPanel(api, endpoint, sessionId) {
   const summary = el('summary', {}, '漏答复盘');
   const element = el('details', { class: 'pipeline-trace', hidden: true }, summary,
     el('div', { class: 'pipeline-trace-body stack' },
-      el('p', { class: 'muted small' }, '查看本场没有可用答复依据的评论。可整理成常用回复草稿，发布前不会参与播报。时间为北京时间。'),
+      el('p', { class: 'muted small' }, '查看本场没有可用答复依据的评论。可整理成常用回复草稿，发布前不会参与播报。触发保护而转人工的评论不在此列。时间为北京时间。'),
       el('div', { class: 'actions' }, refresh, retry), readStatus, readError, list,
       el('div', { class: 'actions' }, more), editor, feedback));
 
@@ -101,7 +101,9 @@ export function commentReviewPanel(api, endpoint, sessionId) {
         throw new Error('返回的漏答评论与本场查询不一致，请重试。');
       }
       if (fromStart) items.clear();
-      for (const row of data.items) items.set(row.id, row);
+      for (const row of data.items) {
+        if (Object.hasOwn(reasons, row.reason_code)) items.set(row.id, row);
+      }
       cursor = data.next_cursor;
       loaded = true;
       drawRows();

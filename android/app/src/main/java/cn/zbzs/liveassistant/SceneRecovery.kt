@@ -82,6 +82,7 @@ private val sceneRecoveryReasons = mapOf(
     "narration_changed" to SceneRecoveryGuidance("播报中的讲解稿已撤回或变更", "在回复页的「空闲讲解稿」核对已发布版本，再检查开播条件。"),
     "faq_withdrawn" to SceneRecoveryGuidance("播报中的常用回复已撤回或变更", "在回复页的「共享问答」核对已发布版本，再检查开播条件。"),
     "model_reply_invalidated" to SceneRecoveryGuidance("模型回复的授权或依据已变化", "核对模型辅助模式、房间授权及已发布的回复依据。"),
+    "reply_policy_blocked" to SceneRecoveryGuidance("回复保护已停止旧任务", "处理需要人工跟进的评论，再通过开播检查手动恢复。"),
     "product_fact_changed" to SceneRecoveryGuidance("播报中的商品事实已撤回或变更", "在回复页的「商品事实」核对已发布版本，再检查开播条件。"),
     "voice_disabled" to SceneRecoveryGuidance("本场使用的音色已停用", "$CHECK_DEFAULT_VOICE 完成开播检查后手动恢复。"),
 )
