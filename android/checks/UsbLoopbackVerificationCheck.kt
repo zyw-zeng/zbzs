@@ -57,5 +57,15 @@ fun main() {
 
     check(!readiness.complete(readiness.begin(null), null))
     check(!readiness.matches(null))
+
+    val capture = UsbLoopbackInputRoute(firstRoute.second)
+    check(capture.matches(firstRoute.second))
+    check(capture.matches(firstRoute.second))
+    check(!capture.matches(nextRoute.second))
+    check(!capture.matches(firstRoute.second))
+    val newCapture = UsbLoopbackInputRoute(firstRoute.second)
+    check(newCapture.matches(firstRoute.second))
+    check(!newCapture.matches(null))
+    check(!newCapture.matches(firstRoute.second))
     println("USB loopback verification checks passed.")
 }

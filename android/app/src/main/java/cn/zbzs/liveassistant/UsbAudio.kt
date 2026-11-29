@@ -288,15 +288,27 @@ internal class UsbAudio(context: Context) {
             .setBufferSizeInBytes(maxOf(bytes, rate / 5))
             .build()
         val samples = ShortArray(rate * 3)
+        val inputRoute = UsbLoopbackInputRoute(input.id)
+        val routingChanged = AudioRouting.OnRoutingChangedListener { inputRoute.matches(it.routedDevice?.id) }
+        var observingInput = false
+        fun requireCaptureInput() {
+            if (!inputRoute.matches(record.routedDevice?.id)) throw IOException("USB 麦克风路由已变化，请重新验证")
+        }
+        fun readCapture(position: Int): Int {
+            requireCaptureInput()
+            val count = record.read(samples, position, samples.size - position, AudioRecord.READ_NON_BLOCKING)
+            requireCaptureInput()
+            if (count < 0) throw IOException("USB 麦克风录音失败")
+            return count
+        }
         val capture = FutureTask {
             var position = 0
             val until = SystemClock.elapsedRealtime() + 3500
             while (stillValid() && position < samples.size && SystemClock.elapsedRealtime() < until) {
-                val count = record.read(samples, position, samples.size - position, AudioRecord.READ_NON_BLOCKING)
-                if (count < 0) throw IOException("USB 麦克风录音失败")
+                val count = readCapture(position)
                 if (count == 0) Thread.sleep(10) else position += count
             }
-            if (record.routedDevice?.id != input.id) throw IOException("录音未使用 USB 麦克风")
+            requireCaptureInput()
             position
         }
         try {
@@ -305,8 +317,28 @@ internal class UsbAudio(context: Context) {
             }
             record.startRecording()
             if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) throw IOException("无法开始 USB 录音")
+            val inputDeadline = SystemClock.elapsedRealtime() + 750
+            while (record.routedDevice?.id != input.id) {
+                if (!stillValid()) throw IOException("回送测试已取消")
+                if (SystemClock.elapsedRealtime() >= inputDeadline) throw IOException("Android 未将录音路由到 USB 麦克风")
+                Thread.sleep(10)
+            }
+            if (!stillValid()) throw IOException("回送测试已取消")
+            record.addOnRoutingChangedListener(routingChanged, Handler(Looper.getMainLooper()))
+            observingInput = true
+            // AudioRecord may still have samples buffered from before the input route was confirmed.
+            while (readCapture(0) > 0) {
+                if (!stillValid()) throw IOException("回送测试已取消")
+                if (SystemClock.elapsedRealtime() >= inputDeadline) throw IOException("无法清空 USB 录音缓冲，请重新验证")
+            }
+            if (!stillValid()) throw IOException("回送测试已取消")
             Thread(capture, "usb-loopback-record").start()
-            playOn(output, Pcm.testTone(), { stillValid() && !capture.isCancelled })
+            playOn(output, Pcm.testTone(), {
+                if (stillValid() && !capture.isCancelled) {
+                    requireCaptureInput()
+                    true
+                } else false
+            })
             if (!stillValid()) throw IOException("回送测试已取消")
             val count = try {
                 capture.get(4, TimeUnit.SECONDS)
@@ -315,8 +347,10 @@ internal class UsbAudio(context: Context) {
             }
             if (!Pcm.containsTestTone(samples, count)) throw IOException("USB 麦克风未收到测试信号")
             if (!stillValid()) throw IOException("回送测试已取消")
+            requireCaptureInput()
             if (route().loopbackPorts != selected.loopbackPorts) throw IOException("测试期间 USB 路由已更换")
         } finally {
+            if (observingInput) record.removeOnRoutingChangedListener(routingChanged)
             capture.cancel(true)
             runCatching(record::stop)
             record.release()

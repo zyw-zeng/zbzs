@@ -22,6 +22,15 @@ internal fun usbRecoveryStep(channelOpen: Boolean, connected: Boolean, usbVerifi
     else -> UsbRecoveryStep.CONNECT_CHANNEL
 }
 
+internal class UsbLoopbackInputRoute(private val expectedDeviceId: Int) {
+    @Volatile private var changed = false
+
+    fun matches(deviceId: Int?): Boolean {
+        if (deviceId != expectedDeviceId) changed = true
+        return !changed
+    }
+}
+
 internal class UsbLoopbackVerification {
     class Attempt internal constructor(val ports: Pair<Int, Int>?)
 
