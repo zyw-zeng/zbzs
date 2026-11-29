@@ -14,7 +14,12 @@ fun main() {
         "保存" in voiceDisabled.check && "开播检查" in voiceDisabled.check && "手动恢复" in voiceDisabled.check)
     val ended = checkNotNull(sceneRecoveryGuidance("ended", "user_stopped"))
     check("发起结束助播" in ended.reason && "新的助播场次" in ended.check)
-    check(sceneRecoveryGuidance("stopping", "user_stopped") == ended)
+    val stopping = checkNotNull(sceneRecoveryGuidance("stopping", "user_stopped"))
+    check(stopping.reason == ended.reason && stopping.check.contains("等待") && !stopping.check.contains("新的助播场次"))
+    val oldPlatform = checkNotNull(sceneRecoveryGuidance("stopping", "platform_session_changed"))
+    val closedPlatform = checkNotNull(sceneRecoveryGuidance("ended", "platform_session_changed"))
+    check(oldPlatform.reason == closedPlatform.reason && oldPlatform.check.contains("停声"))
+    check(closedPlatform.check.contains("新的助播场次"))
     val restored = checkNotNull(sceneRecoveryGuidance("interrupted", "backup_restored"))
     check("备份恢复" in restored.reason && "本场已中断" in restored.reason &&
         "原场次记录" in restored.check && "手动启动新的助播场次" in restored.check)

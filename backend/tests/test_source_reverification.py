@@ -67,7 +67,7 @@ async def until(evidence):
         await asyncio.sleep(0.005)
 
 
-def test_quiet_room_gets_same_id_proof_then_silent_rollover_ends_old_work(reader_scene):
+def test_silent_rollover_releases_on_worker_expiry_without_device_or_request(reader_scene, real_source_client):
     scene = reader_scene(mode="attended")
 
     async def drive():
@@ -110,11 +110,37 @@ def test_quiet_room_gets_same_id_proof_then_silent_rollover_ends_old_work(reader
             await asyncio.gather(reader, return_exceptions=True)
 
     asyncio.run(asyncio.wait_for(drive(), timeout=2))
-    assert snapshot(scene) == ("ended", "platform_session_changed", PLATFORM_SESSION_ID, None)
+    assert snapshot(scene) == ("stopping", "platform_session_changed", PLATFORM_SESSION_ID, None)
+    issued_until = scene.initial + worker.SOURCE_LEASE
     with scene.sessions() as db:
-        assert db.get(LiveSession, scene.id).generation == scene.subscription.generation + 1
+        live = db.get(LiveSession, scene.id)
+        assert live.generation == scene.subscription.generation + 1
+        assert live.lease_id is None and live.stop_confirmation is None and as_utc(live.lease_expires_at) == issued_until
         assert db.scalar(select(PlaybackTask.status).where(PlaybackTask.session_id == scene.id)) == "stopped"
         assert db.scalar(select(LiveIncident.code).where(LiveIncident.session_id == scene.id)) == "platform_session_changed"
+
+    async def expire_in_worker():
+        media = real_source_client.app.state.runtime_media
+        holder = asyncio.create_task(worker.run_worker(scene.sessions, object(), SimpleNamespace(configured=False), media))
+        try:
+            scene.now = issued_until
+            await until(lambda: snapshot(scene)[0] == "ended")
+        finally:
+            holder.cancel()
+            await asyncio.gather(holder, return_exceptions=True)
+
+    asyncio.run(asyncio.wait_for(expire_in_worker(), timeout=3))
+    assert snapshot(scene) == ("ended", "platform_session_changed", PLATFORM_SESSION_ID, None)
+    with scene.sessions() as db:
+        live = db.get(LiveSession, scene.id)
+        assert live.stop_confirmation == "lease_expired" and as_utc(live.ended_at) == issued_until
+
+
+def test_shadow_rollover_without_playback_lease_ends_immediately(reader_scene):
+    scene = reader_scene()
+    assert worker.maintain_source(scene.sessions, scene.subscription, PLATFORM_SESSION_ID)
+    assert not worker.maintain_source(scene.sessions, scene.subscription, REPLACEMENT)
+    assert snapshot(scene) == ("ended", "platform_session_changed", PLATFORM_SESSION_ID, None)
 
 
 def test_terminal_websocket_status_immediately_cancels_inflight_http(reader_scene):
@@ -233,10 +259,19 @@ def test_fresh_explicit_platform_mismatch_cancels_playback_before_periodic_http(
         assert stream.receive_json()["type"] == "heartbeat_ack"
         data(send(client, "POST", path + "/controls", android,
                   {"action": "resume", "expected_generation": cancelled["generation"]}))
+        assert stream.receive_json()["payload"]["status"] == "starting"
         new = worker.claim_source(sessions)
         asyncio.run(worker.read_source(sessions, adapter, new))
+        stopping = data(send(client, "GET", path, android))
+        assert stopping["status"] == "stopping" and stopping["stop_confirmation"] is None
+        assert stopping["status_reason_code"] == "platform_session_changed" and stopping["platform_session_id"] == PLATFORM_SESSION_ID
+        stop_frame = stream.receive_json()
+        assert stop_frame["payload"]["status"] == "stopping" and stop_frame["lease_id"] is None
+        stream.send_json({"v": 1, "type": "stop_ack", "session_id": scene_id, "generation": stop_frame["generation"]})
+        assert stream.receive_json()["payload"]["status"] == "ended"
         ended = data(send(client, "GET", path, android))
         assert ended["status"] == "ended" and ended["status_reason_code"] == "platform_session_changed"
+        assert ended["stop_confirmation"] == "device_ack"
         assert probes == [PLATFORM_SESSION_ID, REPLACEMENT] and closed == connections
         assert send(client, "GET", media, device).status_code == 404
 

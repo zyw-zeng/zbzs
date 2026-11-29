@@ -42,6 +42,35 @@ internal fun playbackCancellation(
     return PlaybackCancellation(idle || targetsLease, acknowledgeStop)
 }
 
+internal fun playbackStopScene(
+    frame: PlaybackSceneFrame?, lastFrame: PlaybackSceneFrame?, leased: PlaybackScene?, approved: PlaybackScene?,
+    nullLease: Boolean, remainingMs: Any?,
+): PlaybackScene? {
+    val target = frame?.scene ?: return null
+    if (frame.status != "stopping" || target.id.isEmpty() || target.generation < 0 || !nullLease ||
+        remainingMs != 0 && remainingMs != 0L) return null
+    if (listOfNotNull(leased, approved).any { it.id != target.id || it.generation > target.generation }) return null
+    val last = lastFrame?.scene
+    if (last != null) {
+        val ended = lastFrame.status in terminalSceneStates
+        if (last.id == target.id && (ended || last.generation > target.generation) || last.id != target.id && !ended) return null
+    }
+    return target
+}
+
+internal class PlaybackStopAcknowledgements {
+    private var last: PlaybackScene? = null
+
+    fun acknowledge(scene: PlaybackScene, stop: () -> Unit, send: (PlaybackScene) -> Boolean) {
+        stop()
+        if (last != scene && send(scene)) last = scene
+    }
+
+    fun reset() {
+        last = null
+    }
+}
+
 internal class PlaybackDeliverySlot<T : Any> {
     var current: T? = null
 
@@ -94,6 +123,7 @@ internal class PlaybackService : Service() {
     private var connecting = false
     private var lastSequence: Long? = null
     private var lastSceneFrame: PlaybackSceneFrame? = null
+    private val stopAcknowledgements = PlaybackStopAcknowledgements()
     private var lastFinished = "尚无送音记录"
     private var noticeIssue: PlaybackNotice? = null
     private var lastNotice: PlaybackNotice? = null
@@ -239,7 +269,7 @@ internal class PlaybackService : Service() {
 
                         override fun onMessage(webSocket: WebSocket, text: String) {
                             main.post {
-                                if (ownsSocket(webSocket)) receive(text)
+                                receive(webSocket, text)
                             }
                         }
 
@@ -334,7 +364,8 @@ internal class PlaybackService : Service() {
         return current == null
     }
 
-    private fun receive(text: String) {
+    private fun receive(channel: WebSocket, text: String) {
+        if (!ownsSocket(channel)) return
         if (!credentialIsCurrent()) {
             disconnected("登录已更新，设备通道已关闭", PLAYBACK_LOGIN_CHECK)
             return
@@ -357,13 +388,19 @@ internal class PlaybackService : Service() {
                 val frame = if (type == "sync") sceneFrame(event, payload.text("status"))
                     else if (hasLease) PlaybackSceneFrame(PlaybackScene(sessionId, generation), "active") else null
                 val previous = lease
+                val stopScene = if (type == "sync") playbackStopScene(
+                    frame, lastSceneFrame, (previous ?: deliveries.current?.lease)?.scene, PlaybackStatus.sceneApproval?.scene,
+                    event.opt("lease_id") === JSONObject.NULL, payload.opt("remaining_ms"),
+                ) else null
                 val revokeApproval = frame?.let(::observeSceneFrame) == true
                 if (type == "sync") {
                     lastSequence = payload.optLong("last_seq", 0)
                     val notice = playbackSceneNotice(payload.text("status"), payload.text("status_reason_code"))
                     if (notice == null || !PlaybackStatus.armed) noticeIssue = notice
                 }
-                if (!hasLease) {
+                if (stopScene != null) {
+                    acknowledgeStop(channel, stopScene, revokeApproval)
+                } else if (!hasLease) {
                     if (revokeApproval || previous != null || deliveries.current != null) {
                         stopLeaseAudio("播放权限已撤销", revokeApproval)
                     }
@@ -391,22 +428,24 @@ internal class PlaybackService : Service() {
                     eventSession, generation, eventLease, status)
                 val frame = sceneFrame(event, status)
                 val target = PlaybackStatus.sceneApproval
+                val stopScene = if (cancellation.acknowledgeStop) playbackStopScene(
+                    frame, lastSceneFrame, (currentLease ?: deliveries.current?.lease)?.scene, target?.scene,
+                    event.opt("lease_id") === JSONObject.NULL, payload?.opt("remaining_ms"),
+                ) else null
                 val approvalTargeted = frame != null && (frame.idle || frame.scene?.id == target?.scene?.id)
-                val revokeApproval = if (frame != null && (cancellation.revoke || approvalTargeted)) {
+                val revokeApproval = if (frame != null && (cancellation.revoke || approvalTargeted || stopScene != null)) {
                     observeSceneFrame(frame)
                 } else false
-                if (!cancellation.revoke && !cancellation.acknowledgeStop && !revokeApproval) return
+                if (!cancellation.revoke && stopScene == null && !revokeApproval) return
                 payload?.let {
                     lastServerSignal = SystemClock.elapsedRealtime()
                     lastSequence = it.optLong("last_seq", lastSequence ?: 0)
                 }
-                if (cancellation.revoke || revokeApproval) {
+                if (stopScene != null) {
+                    acknowledgeStop(channel, stopScene, revokeApproval)
+                } else if (cancellation.revoke || revokeApproval) {
                     stopLeaseAudio("服务端已取消送音", revokeApproval)
                     lease = null
-                }
-                if (cancellation.acknowledgeStop) {
-                    socket?.send(json("v" to 1, "type" to "stop_ack", "session_id" to eventSession,
-                        "generation" to generation).toString())
                 }
                 if (!PlaybackStatus.armed) {
                     noticeIssue = payload?.let { playbackSceneNotice(status, it.text("status_reason_code")) }
@@ -416,6 +455,16 @@ internal class PlaybackService : Service() {
             }
             "play" -> startDelivery(event)
         }
+    }
+
+    private fun acknowledgeStop(channel: WebSocket, scene: PlaybackScene, revokeApproval: Boolean) {
+        if (!ownsSocket(channel) || !credentialIsCurrent()) return
+        stopAcknowledgements.acknowledge(scene, stop = {
+            stopLeaseAudio("服务端已取消送音", revokeApproval)
+            lease = null
+        }, send = {
+            channel.send(json("v" to 1, "type" to "stop_ack", "session_id" to it.id, "generation" to it.generation).toString())
+        })
     }
 
     private fun startDelivery(event: JSONObject) {
@@ -656,6 +705,7 @@ internal class PlaybackService : Service() {
         lastServerSignal = 0
         lastSequence = null
         lastSceneFrame = null
+        stopAcknowledgements.reset()
         connecting = false
         PlaybackStatus.connected = false
         noticeUsbReady = false

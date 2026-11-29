@@ -90,8 +90,12 @@ private val sceneRecoveryReasons = mapOf(
 internal fun sceneRecoveryGuidance(status: String, reasonCode: String): SceneRecoveryGuidance? {
     val fallback = when (status) {
         "paused" -> "打开开播检查，核对所选房间、评论源和适用的设备状态。"
-        "stopping", "ended", "failed", "interrupted" -> "打开场次诊断核对最后记录与抖音直播状态。"
+        "stopping" -> "等待原设备确认停声或保护时间结束。可打开场次诊断核对。"
+        "ended", "failed", "interrupted" -> "打开场次诊断核对最后记录与抖音直播状态。"
         else -> return null
     }
-    return sceneRecoveryReasons[reasonCode] ?: SceneRecoveryGuidance("原因待核对", fallback)
+    val identified = sceneRecoveryReasons[reasonCode]
+    return if (status == "stopping" || identified == null) {
+        SceneRecoveryGuidance(identified?.reason ?: "原因待核对", fallback)
+    } else identified
 }

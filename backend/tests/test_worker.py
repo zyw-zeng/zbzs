@@ -3,6 +3,7 @@ import hashlib
 import io
 import wave
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
 from threading import Event
 from types import SimpleNamespace
@@ -429,9 +430,23 @@ def test_real_source_worker_gates_and_cancels_playback(real_source_client, endin
     extra_id = data(extra, 201)["id"]
     data(send(client, "POST", f"/faq/{extra_id}/publish", android, etag=extra.headers["ETag"]))
 
-    with client.websocket_connect(PREFIX + "/devices/stream", headers={"Authorization": f"Bearer {device}"}) as stream:
+    with ExitStack() as sockets:
+        stream = sockets.enter_context(client.websocket_connect(PREFIX + "/devices/stream",
+                                                                  headers={"Authorization": f"Bearer {device}"}))
         stream.send_json({"v": 1, "type": "hello", "payload": {"usb_ready": True, "route": "USB"}})
         assert stream.receive_json()["payload"]["status"] == "idle"
+        if ending == "platform_rollover":
+            install = data(send(client, "POST", "/app/installations", android,
+                                {"installation_id": str(uuid4()), "label": "备用 Android"}), 201)
+            alternate = data(send(client, "POST", f"/app/installations/{install['id']}/token", android))["device_token"]
+            spare = sockets.enter_context(client.websocket_connect(PREFIX + "/devices/stream",
+                                                                     headers={"Authorization": f"Bearer {alternate}"}))
+            spare.send_json({"v": 1, "type": "hello", "payload": {"usb_ready": True, "route": "USB"}})
+            assert spare.receive_json()["payload"]["status"] == "idle"
+            original_installation = data(send(client, "GET", path, android))["device_id"]
+            ready = [data(send(client, "POST", "/app/sessions", android,
+                               {"room_id": room_id, "device_id": instance, "mode": "attended"}), 201)
+                     for instance in (original_installation, install["id"])]
         starting = data(send(client, "POST", path + "/controls", android, {
             "action": "start", "expected_generation": 0,
         }), 202)
@@ -503,7 +518,7 @@ def test_real_source_worker_gates_and_cancels_playback(real_source_client, endin
             expected = "paused"
         elif ending == "platform_rollover":
             assert not worker.maintain_source(sessions, subscription, "987654322")
-            expected = "idle"
+            expected = "stopping"
         elif ending == "authorization_revoke":
             assert provision_command([
                 "room-revoke", "--actor", "platform-admin", "--workspace", "worker-merchant",
@@ -536,13 +551,15 @@ def test_real_source_worker_gates_and_cancels_playback(real_source_client, endin
         }[ending]
         scene = data(send(client, "GET", path, android))
         assert scene["status_reason_code"] == reason
+        assert cancel["session_id"] == session_id and cancel["generation"] > play["generation"]
+        assert cancel["payload"]["status_reason_code"] == reason
         if ending == "platform_rollover":
-            assert cancel["session_id"] is None and cancel["generation"] is None
-            assert cancel["payload"]["status_reason_code"] is None
-            assert scene["status"] == "ended" and scene["platform_session_id"] == PLATFORM_SESSION_ID
-        else:
-            assert cancel["session_id"] == session_id and cancel["generation"] > play["generation"]
-            assert cancel["payload"]["status_reason_code"] == reason
+            assert scene["status"] == "stopping" and scene["platform_session_id"] == PLATFORM_SESSION_ID
+            assert scene["stop_confirmation"] is None and cancel["payload"]["remaining_ms"] == 0
+            for draft in ready:
+                blocked = send(client, "POST", f"/app/sessions/{draft['id']}/controls", android,
+                               {"action": "start", "expected_generation": 0})
+                assert (blocked.status_code, blocked.json()["error"]["code"]) == (409, "live_conflict")
         assert send(client, "GET", media_path, device).status_code == 404
 
         assert not worker.maintain_source(sessions, subscription, PLATFORM_SESSION_ID)
@@ -558,12 +575,22 @@ def test_real_source_worker_gates_and_cancels_playback(real_source_client, endin
                 assert incident is not None
         assert not (state.runtime_media / f"{late.task_id}.wav").exists()
 
-        if ending == "stop" or stops_for_authorization:
+        if ending in {"stop", "platform_rollover"} or stops_for_authorization:
             stream.send_json({"v": 1, "type": "stop_ack", "session_id": session_id, "generation": cancel["generation"]})
             assert stream.receive_json()["payload"]["status"] == "ended"
             ended = data(send(client, "GET", path, android))
             assert ended["stop_confirmation"] == "device_ack"
             assert ended["status_reason_code"] == reason
+            if ending == "platform_rollover":
+                alternate_path = f"/app/sessions/{ready[1]['id']}/controls"
+                spare.send_json({"v": 1, "type": "heartbeat", "payload": {"usb_ready": True, "route": "USB"}})
+                assert spare.receive_json()["type"] == "heartbeat_ack"
+                data(send(client, "POST", alternate_path, android, {"action": "start", "expected_generation": 0}), 202)
+                assert spare.receive_json()["payload"]["status"] == "starting"
+                replacement = worker.claim_source(sessions)
+                assert replacement.session_id == ready[1]["id"]
+                assert worker.maintain_source(sessions, replacement, "987654322")
+                assert spare.receive_json()["payload"]["status"] == "active"
             if stops_for_authorization:
                 shadow = send(client, "POST", "/app/sessions", android, {
                     "room_id": ended["room_id"], "device_id": ended["device_id"], "mode": "shadow",

@@ -623,10 +623,12 @@ class MainActivity : Activity() {
                     }.isEnabled = !busy && !awaitingDeviceTransfer(live)
                     "active", "starting" -> action("暂停助播") { issue("pause", localStop = true) }
                 }
-                action("人工接管", false) { issue("takeover", localStop = true) }
-                action("结束助播", false) {
-                    confirm("结束本场助播", "系统停止送音。直播仍由抖音端控制。") {
-                        issue("stop", localStop = true)
+                if (live.text("status") != "stopping") {
+                    action("人工接管", false) { issue("takeover", localStop = true) }
+                    action("结束助播", false) {
+                        confirm("结束本场助播", "系统停止送音。直播仍由抖音端控制。") {
+                            issue("stop", localStop = true)
+                        }
                     }
                 }
             }

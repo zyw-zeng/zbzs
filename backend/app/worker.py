@@ -28,9 +28,9 @@ from .narration_runtime import MAX_NARRATION_MS, NARRATION_ORIGIN, current_task_
 from .provider_usage import lock_provider_workspace, reserve_provider_call
 from .reply_decisions import (ReplyDecision, all_product_evidence_current, current_product_evidence, determine_reply,
                               model_question, protected_comment_reason)
-from .runtime import (SIGNAL_TIMEOUT, controller_valid_until, expire_active, faq_revision, id_value, incident, invalidate, lease_deadline,
-                      media_directory, reply_deadline, reply_queue_blocked, room_grant)
-from .runtime_models import CommentEvent, DeviceSignal, LiveSession, PlaybackTask
+from .runtime import (SIGNAL_TIMEOUT, controller_valid_until, expire_active, faq_revision, finish_stop, id_value, incident,
+                      invalidate, lease_deadline, media_directory, reply_deadline, reply_queue_blocked, request_scene_stop, room_grant)
+from .runtime_models import CommentEvent, DeviceSignal, LiveSession, PlaybackTask, occupied
 from .runtime_source_config import SourceConfig
 from .worker_db import worker_db, worker_transaction
 from .worker_health import finalize_heartbeat, publish_heartbeats
@@ -40,6 +40,7 @@ SOURCE_LEASE = timedelta(seconds=5)
 SOURCE_MAINTENANCE_INTERVAL = 1.0
 SOURCE_REVERIFY_INTERVAL = 30.0
 SOURCE_EVIDENCE_MAX_AGE = timedelta(seconds=35)
+STOP_RECONCILIATION_BATCH_SIZE = 32
 GENERATION_LEASE = timedelta(seconds=9)
 MODEL_BUDGET = timedelta(seconds=2.5)
 MODEL_ADMISSION_INTERVAL = timedelta(seconds=5)
@@ -69,6 +70,21 @@ def claim_source(sessions):
             return None
         row.source_owner = id_value()
         return Subscription(row.id, row.generation, row.source_owner, row.platform_room_key)
+
+
+def reconcile_expired_stops(sessions):
+    with worker_transaction(sessions) as db:
+        now = utc_now()
+        # Keep the existing occupied-scene index eligible as old histories grow.
+        rows = db.scalars(select(LiveSession).where(
+            occupied, LiveSession.status == "stopping",
+            or_(LiveSession.lease_expires_at.is_(None), LiveSession.lease_expires_at <= now),
+            or_(LiveSession.transfer_ready_at.is_(None), LiveSession.transfer_ready_at <= now),
+        ).order_by(LiveSession.lease_expires_at.asc().nulls_first(), LiveSession.id)
+            .limit(STOP_RECONCILIATION_BATCH_SIZE).with_for_update(skip_locked=True)).all()
+        now = utc_now()
+        for row in rows:
+            finish_stop(row, now)
 
 
 def owned_row(db, subscription):
@@ -124,8 +140,7 @@ def maintain_source(sessions, subscription, platform_session_id=None, *, evidenc
                 incident(db, row, "source_lease_expired", now)
                 return False
         if platform_session_id and row.platform_session_id not in (None, platform_session_id):
-            invalidate(db, row, "ended", reason="platform_session_changed")
-            row.ended_at = now
+            request_scene_stop(db, row, now, reason="platform_session_changed")
             incident(db, row, "platform_session_changed", now)
             return False
         if platform_session_id and row.status == "starting":
@@ -745,7 +760,12 @@ async def run_worker(sessions, adapter, tts, media, selector=None, *, identity=N
             group.create_task(synthesize(sessions, tts, media, "narration"))
             group.create_task(classify_comments(sessions, selector))
             readers = set()
+            loop = asyncio.get_running_loop()
+            next_stop_reconciliation = loop.time()
             while True:
+                if loop.time() >= next_stop_reconciliation:
+                    await worker_db(sessions, reconcile_expired_stops)
+                    next_stop_reconciliation = loop.time() + SOURCE_MAINTENANCE_INTERVAL
                 readers = {task for task in readers if not task.done()}
                 if len(readers) < 32:
                     subscription = await worker_db(sessions, claim_source)
