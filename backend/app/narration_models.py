@@ -19,6 +19,7 @@ class NarrationScript(Base):
     label: Mapped[str] = mapped_column(String(80))
     lines: Mapped[list[str]] = mapped_column(JSON)
     interval_seconds: Mapped[int]
+    playback_window: Mapped[dict[str, str] | None] = mapped_column(JSON(none_as_null=True))
     draft_revision: Mapped[int] = mapped_column(default=1)
     published_revision: Mapped[int | None]
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -41,4 +42,5 @@ class NarrationVersion(Base):
     label: Mapped[str] = mapped_column(String(80))
     lines: Mapped[list[str]] = mapped_column(JSON)
     interval_seconds: Mapped[int]
+    playback_window: Mapped[dict[str, str] | None] = mapped_column(JSON(none_as_null=True))
     published_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)

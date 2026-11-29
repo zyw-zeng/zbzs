@@ -1,5 +1,6 @@
 import hashlib
-from datetime import timedelta
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import and_, select, update
 
@@ -12,6 +13,7 @@ from .runtime_models import CommentEvent, PlaybackTask
 
 NARRATION_ORIGIN = "internal_narration"
 MAX_NARRATION_MS = 4200
+SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 
 def published_script(db, row):
@@ -67,12 +69,41 @@ def current_task_content(db, row, task, now) -> bool:
                 and narration_current(db, row))
 
 
+def _sentence_expires_at(now: datetime, window: dict[str, str] | None) -> datetime | None:
+    now = as_utc(now)
+    deadline = now + timedelta(seconds=20)
+    if window is None:
+        return deadline
+    try:
+        start = datetime.strptime(window["start"], "%H:%M").time()
+        end = datetime.strptime(window["end"], "%H:%M").time()
+    except (KeyError, TypeError, ValueError):
+        return None
+    if start == end:
+        return None
+    local = now.astimezone(SHANGHAI)
+    clock = local.time()
+    closing_day = local.date()
+    if start < end:
+        if not start <= clock < end:
+            return None
+    elif clock >= start:
+        closing_day += timedelta(days=1)
+    elif clock >= end:
+        return None
+    return min(deadline, as_utc(datetime.combine(closing_day, end, tzinfo=SHANGHAI)))
+
+
 def prepare_sentence(db, row, now, media, fixture_audio, *, busy):
-    if not row.narration_enabled:
+    if not row.narration_enabled or row.mode != "attended":
         return None
     publication = published_script(db, row)
     if not publication or publication_key(publication) != row.narration_publication:
         disable_narration(db, row)
+        return None
+    version = publication[0]
+    expires_at = _sentence_expires_at(now, version.playback_window)
+    if expires_at is None:
         return None
     existing = db.scalar(select(PlaybackTask.id).where(
         PlaybackTask.session_id == row.id, PlaybackTask.generation == row.generation,
@@ -81,7 +112,6 @@ def prepare_sentence(db, row, now, media, fixture_audio, *, busy):
     ).limit(1))
     if existing:
         return None
-    version = publication[0]
     if row.narration_position >= len(version.lines):
         if busy:
             return None
@@ -104,7 +134,7 @@ def prepare_sentence(db, row, now, media, fixture_audio, *, busy):
     task = PlaybackTask(id=new_id(), session_id=row.id, comment_id=origin.id, generation=row.generation,
                         kind="narration", status="queued", answer=version.lines[row.narration_position],
                         faq_revision=0, config_revision=settings.revision, voice_profile_id=voice.id,
-                        expires_at=now + timedelta(seconds=20), created_at=now,
+                        expires_at=expires_at, created_at=now,
                         audio_sha256="", audio_size=0, duration_ms=0)
     if row.source == "fixture":
         wav = fixture_audio()

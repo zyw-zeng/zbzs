@@ -240,6 +240,8 @@ FAQ 的决策记录发布版本和 `publication_epoch`。明确撤回时递增�
 
 每个授权房间可发布一份讲解稿，含 1 至 30 条短句，每句最多 28 字，可设 0 至 3600 秒的轮间等待。Web 和 Android 共用带版本条件的草稿、发布和撤回操作。正在运行的值守场次由 Android 明确开启讲解，并固定本次发布版本。影子场次只处理观察。每轮等待从最后一句收到终态回执开始计时。未收到回执时，等本句任务过期再开始轮间等待。
 
+讲解稿可选一个按北京时间计算的每日时段。时段含开始时刻，结束时刻为截止。结束早于开始时跨午夜。已有讲解稿默认全天。时段随草稿发布到不可变版本。已开启讲解的值守场次在时段结束后停止排入新句，等待下一次进入时段时继续原进度。每句任务期限取原有期限和本次时段截止的较早值，终端按任务期限约束送音。弹幕回复沿用本场队列。
+
 设备当前只接收一条语音。正在讲解时可以准备下一句。遇到已排队的互动回复，当前句结束后优先处理互动，接着按顺序讲解。Android「关闭空闲讲解」让当前句播完并清除后续讲解，暂停、人工接管和结束会取消当前播放及未派发任务。讲解稿撤回、换版或同版重新发布后，原发布批次的待播内容作废。已派发的话术触发场次暂停和设备取消指令。讲解次数按完成回执单独统计。
 
 ### 7.3 TTS 与媒体
@@ -385,7 +387,7 @@ Android 在确认音轨开始送音时记录 `playing`，按播放位置确认�
 | `GET/POST /rooms` | 查看当前工作区已添加的房间及授权状态，或按 `room_key` 和 `label` 加入房间。添加时再次查询有效授权。旧客户端可传已有授权记录的内部 ID `authorization_ref`。采集地址和上游凭据由部署方配置 |
 | `GET/POST /faq`、`GET/PATCH /faq/{id}`、`POST /faq/{id}/publish`、`POST /faq/{id}/withdraw` | 两端读取／创建草稿、编辑、发布和撤回。详情返回独立 `ETag`。编辑及发布状态变更使用 `If-Match`，发布和撤回用幂等键重试 |
 | `GET/POST /knowledge`、`GET/PATCH /knowledge/{id}`、`POST /knowledge/{id}/publish`、`POST /knowledge/{id}/withdraw` | 两端按房间维护商品资料。草稿和生效快照分别返回版本及到期时间。写入以 `If-Match` 防并发覆盖，创建和发布状态操作按幂等键重试 |
-| `GET/POST /narration`、`GET/PATCH /narration/{id}`、`POST /narration/{id}/publish`、`POST /narration/{id}/withdraw` | 两端按房间维护有序讲解稿和轮间等待。草稿写入与发布状态操作使用 `If-Match`，创建与发布状态操作按幂等键重试 |
+| `GET/POST /narration`、`GET/PATCH /narration/{id}`、`POST /narration/{id}/publish`、`POST /narration/{id}/withdraw` | 两端按房间维护有序讲解稿、轮间等待和每日时段。`playback_window` 和 `published_playback_window` 为 `null` 或含 `start`、`end` 的对象，时间为 `HH:mm` 且起止不同。`PATCH` 传 `null` 清除草稿时段。编辑及发布状态操作使用 `If-Match`，创建与发布状态操作按幂等键重试 |
 | `GET /voice-profiles` | 商户读取工作区可用音色及显示名 |
 | `GET /reports/{summary,trends,sessions,exceptions}`、`GET /reports/sessions/{id}` | 商户查看自身报表。`range_days=7` 或 `30`，支持可选 `room_id`，汇总、趋势和下钻采用同一过滤与口径。单场返回最近 20 条 `comment_decisions` |
 | `GET /reports/device-status` | 商户读取当前工作区 `online_devices`、`usb_ready_devices`、`latest_online_at` 和 `as_of`。快照独立于日期和房间筛选。没有在线设备时 `latest_online_at` 为空 |

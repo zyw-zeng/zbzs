@@ -4,6 +4,11 @@ import { el, options, field, button, panel, facts, empty, notice, errorArea, run
 const cadence = (seconds) => seconds === 0 ? '轮间不等待' : `每轮后等待 ${seconds} 秒`;
 const hasNewDraft = (script) => script.published_revision !== script.draft_revision;
 
+function windowText(window) {
+  if (!window) return '全天';
+  return `${window.start} 至${window.end < window.start ? '次日' : ''} ${window.end}`;
+}
+
 function versions(script) {
   return el('div', { class: 'version-badges' },
     script.published_revision != null && pill('active', `已发布 v${script.published_revision}`),
@@ -12,7 +17,9 @@ function versions(script) {
 
 function matchesDraft(script, draft) {
   return script?.label === draft.label && script.interval_seconds === draft.interval_seconds
-    && JSON.stringify(script.lines) === JSON.stringify(draft.lines);
+    && JSON.stringify(script.lines) === JSON.stringify(draft.lines)
+    && script.playback_window?.start === draft.playback_window?.start
+    && script.playback_window?.end === draft.playback_window?.end;
 }
 
 export function narrationPanel(api, getRooms, getDefaultRoom) {
@@ -44,10 +51,14 @@ export function narrationPanel(api, getRooms, getDefaultRoom) {
       edit.hidden = false;
       if (!script) { record.replaceChildren(empty('该直播间尚未配置讲解脚本。')); return; }
       record.replaceChildren(el('div', { class: 'surface-body stack' }, versions(script), facts([
-        ...(hasNewDraft(script) ? [['草稿内容', `${script.label} · ${script.lines.length} 条短句`], ['草稿节奏', cadence(script.interval_seconds)]] : []),
+        ...(hasNewDraft(script) ? [
+          ['草稿内容', `${script.label} · ${script.lines.length} 条短句`], ['草稿节奏', cadence(script.interval_seconds)],
+          ['草稿播报时段', windowText(script.playback_window)],
+        ] : []),
         ...(script.published_revision != null ? [
           ['发布内容', `${script.published_label} · ${script.published_line_count} 条短句`],
           ['发布节奏', cadence(script.published_interval_seconds)],
+          ['发布播报时段', windowText(script.published_playback_window)],
         ] : []),
       ])));
     } catch (error) {
@@ -71,6 +82,11 @@ export function narrationPanel(api, getRooms, getDefaultRoom) {
     const name = el('input', { required: true, value: current?.label || '' });
     const lines = el('textarea', { required: true, rows: '6' }, current?.lines.join('\n') || '');
     const interval = el('input', { type: 'number', required: true, min: '0', max: '3600', step: '1', value: current?.interval_seconds ?? 0 });
+    const start = el('input', { type: 'time', name: 'playback_start', step: '60', value: current?.playback_window?.start || '' });
+    const end = el('input', { type: 'time', name: 'playback_end', step: '60', value: current?.playback_window?.end || '' });
+    const playback = el('div', { class: 'stack', role: 'group', 'aria-label': '每日讲解播报时段' },
+      el('div', { class: 'toolbar' }, field('每日开始（北京时间）', start), field('每日结束（北京时间）', end)),
+      el('p', { class: 'muted small' }, '两项都留空表示全天。结束早于开始时跨到次日。时段限制在 Android 现场开启讲解后生效。'));
     const status = notice('');
     const preview = el('ol', { class: 'narration-line-preview' });
     const review = el('details', { class: 'narration-review' }, el('summary', {}, '预览草稿顺序'), preview);
@@ -82,7 +98,7 @@ export function narrationPanel(api, getRooms, getDefaultRoom) {
     const withdraw = button('撤回脚本', () => submit(withdraw, () => setPublication('withdraw')), 'btn-danger');
     const form = el('form', { class: 'form' }, el('p', { class: 'muted' }, roomLabel), status,
       field('脚本名称', name), field('讲解短句', lines, '每行一条，按从上到下播放。共 1 至 30 条短句，每条最多 28 字。'),
-      review, field('轮间等待（秒）', interval, '0 至 3600 秒。0 表示一轮播完后无需等待。'), success, error,
+      review, field('轮间等待（秒）', interval, '0 至 3600 秒。0 表示一轮播完后无需等待。'), playback, success, error,
       el('div', { class: 'actions' }, save, publish, withdraw));
     view.replaceChildren(form);
     let busy = false;
@@ -99,7 +115,8 @@ export function narrationPanel(api, getRooms, getDefaultRoom) {
     function drawStatus() {
       status.replaceChildren(current ? versions(current) : '新脚本 · 草稿尚未保存');
       if (current?.published_revision != null) status.append(el('p', { class: 'small' },
-        `${current.published_label} · ${current.published_line_count} 条 · ${cadence(current.published_interval_seconds)} · 发布于 ${datetime(current.published_at)}`));
+        `${current.published_label} · ${current.published_line_count} 条 · ${cadence(current.published_interval_seconds)} · 发布于 ${datetime(current.published_at)}`),
+      el('p', { class: 'small' }, `发布播报时段 ${windowText(current.published_playback_window)}（北京时间）`));
       publish.hidden = !current;
       publish.disabled = Boolean(current && !hasNewDraft(current));
       withdraw.hidden = current?.published_revision == null;
@@ -107,7 +124,14 @@ export function narrationPanel(api, getRooms, getDefaultRoom) {
     }
 
     function draftValues() {
-      return { label: name.value.trim(), lines: shortLines(), interval_seconds: interval.valueAsNumber };
+      let playbackWindow = null;
+      if (start.value || end.value) {
+        if (!start.value || !end.value) throw new Error('请同时填写开始和结束时间，或同时留空。');
+        if (!start.validity.valid || !end.validity.valid) throw new Error('请填写精确到分钟的开始和结束时间。');
+        if (start.value === end.value) throw new Error('开始和结束时间不能相同。全天播报请同时留空。');
+        playbackWindow = { start: start.value, end: end.value };
+      }
+      return { label: name.value.trim(), lines: shortLines(), interval_seconds: interval.valueAsNumber, playback_window: playbackWindow };
     }
 
     function getKey(fingerprint) {
@@ -127,7 +151,7 @@ export function narrationPanel(api, getRooms, getDefaultRoom) {
             if (failure.status !== 412 || !current) throw failure;
             ({ data: current, etag } = await api(`/narration/${encodeURIComponent(current.id)}`));
             await load();
-            throw new Error(`服务器草稿已更新为 v${current.draft_revision}，名称为「${current.label}」，共 ${current.lines.length} 条短句，${cadence(current.interval_seconds)}。本次输入已保留，核对后可再次保存。`);
+            throw new Error(`服务器草稿已更新为 v${current.draft_revision}，名称为「${current.label}」，共 ${current.lines.length} 条短句，${cadence(current.interval_seconds)}，播报时段 ${windowText(current.playback_window)}（北京时间）。本次输入已保留，核对后可再次保存。`);
           }
         });
       } finally { busy = false; save.disabled = false; drawStatus(); }

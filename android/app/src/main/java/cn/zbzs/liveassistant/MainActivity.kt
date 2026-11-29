@@ -732,17 +732,29 @@ class MainActivity : Activity() {
         if (publishedRevision > 0 && saved != null) {
             card.description("已发布 v$publishedRevision · ${saved.text("published_label")} · " +
                 "${saved.optInt("published_line_count")} 句 · 间隔 ${saved.optInt("published_interval_seconds")} 秒")
+            val window = saved.optJSONObject("published_playback_window")
+            val hours = window?.let {
+                val start = it.text("start")
+                val end = it.text("end")
+                "$start 至 ${if (end < start) "次日 " else ""}$end"
+            } ?: "全天"
+            card.description("已发布播报时段  $hours（北京时间）")
         } else {
             card.description("当前没有已发布的讲解稿")
         }
         val label = card.field("讲解名称", editor.draft.label, "房间讲解的标题")
         val lines = card.field("讲解顺序", editor.draft.linesText, "每行一句，依次播报", lines = 4)
         val interval = card.field("每轮间隔（秒）", editor.draft.intervalText, "0 至 3600", InputType.TYPE_CLASS_NUMBER)
-        listOf(label, lines, interval).forEach { it.isEnabled = !busy }
+        card.description("播报时段按北京时间。两项留空表示全天，结束早于开始表示跨午夜。")
+        val timeInput = InputType.TYPE_CLASS_DATETIME or InputType.TYPE_DATETIME_VARIATION_TIME
+        val windowStart = card.field("开始时间（选填）", editor.draft.windowStartText, "HH:mm", timeInput)
+        val windowEnd = card.field("结束时间（选填）", editor.draft.windowEndText, "HH:mm", timeInput)
+        listOf(label, lines, interval, windowStart, windowEnd).forEach { it.isEnabled = !busy }
         fun readDraft(): NarrationEditor = editor.copy(
-            draft = NarrationDraft(label.text.toString(), lines.text.toString(), interval.text.toString())
+            draft = NarrationDraft(label.text.toString(), lines.text.toString(), interval.text.toString(),
+                windowStart.text.toString(), windowEnd.text.toString())
         ).also { narrationEditor = it }
-        observeText(label, lines, interval) { readDraft() }
+        observeText(label, lines, interval, windowStart, windowEnd) { readDraft() }
         if (editor.needsRefresh) {
             card.action("读取最新版本并保留填写", false) { loadNarration(readDraft().roomId) }
             return

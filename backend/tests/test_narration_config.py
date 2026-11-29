@@ -79,3 +79,43 @@ def test_narration_input_and_room_isolation(client):
     path = f"/narration/{created.json()['data']['id']}"
     assert call(client, "GET", path, other).status_code == 404
     assert call(client, "PATCH", path, web, json={"label": "没有版本"}).status_code == 428
+
+
+def test_narration_window_is_shared_published_and_can_be_cleared(client):
+    web, android, room_id = merchant_room(client, "narration-window")
+    invalid_windows = (
+        {"start": "23:00", "end": "23:00"}, {"start": "9:00", "end": "21:00"},
+        {"start": "11:00", "end": "24:00"}, {"start": "12:00"},
+        {"start": "08:00", "end": "19:00", "timezone": "GMT"},
+    )
+    for sequence, window in enumerate(invalid_windows):
+        response = call(client, "POST", "/narration", web, {"Idempotency-Key": f"window-invalid-{sequence}"},
+                        json=draft_body(room_id, playback_window=window))
+        assert response.status_code == 422
+
+    night = {"start": "22:30", "end": "06:15"}
+    draft = call(client, "POST", "/narration", web, {"Idempotency-Key": "draft-window"},
+                 json=draft_body(room_id, playback_window=night))
+    assert draft.status_code == 201, draft.text
+    assert draft.json()["data"]["playback_window"] == night
+    path = f"/narration/{draft.json()['data']['id']}"
+    publish = call(client, "POST", path + "/publish", android,
+                   {"If-Match": draft.headers["ETag"], "Idempotency-Key": "night"})
+    assert publish.status_code == 200, publish.text
+    assert publish.json()["data"]["published_playback_window"] == night
+
+    cleared = call(client, "PATCH", path, web, {"If-Match": publish.headers["ETag"]}, json={"playback_window": None})
+    assert cleared.status_code == 200, cleared.text
+    current = call(client, "GET", path, android).json()["data"]
+    assert current["playback_window"] is None and current["published_playback_window"] == night
+    stale = call(client, "PATCH", path, android, {"If-Match": publish.headers["ETag"]},
+                 json={"playback_window": {"start": "08:00", "end": "20:00"}})
+    assert stale.status_code == 412
+    all_day = call(client, "POST", path + "/publish", android,
+                   {"If-Match": cleared.headers["ETag"], "Idempotency-Key": "all-day"})
+    assert all_day.status_code == 200, all_day.text
+    assert all_day.json()["data"]["published_playback_window"] is None
+    with client.app.state.session_factory() as db:
+        snapshots = db.scalars(select(NarrationVersion).where(NarrationVersion.script_id == current["id"])
+                              .order_by(NarrationVersion.revision)).all()
+        assert [version.playback_window for version in snapshots] == [night, None]

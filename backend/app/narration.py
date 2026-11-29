@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, Query, Request
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from sqlalchemy import and_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -17,10 +17,25 @@ from .security import Principal, require_merchant
 router = APIRouter()
 
 
+DAILY_TIME = r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"
+
+
+class PlaybackWindow(Input):
+    start: str = Field(pattern=DAILY_TIME)
+    end: str = Field(pattern=DAILY_TIME)
+
+    @model_validator(mode="after")
+    def distinct_boundaries(self):
+        if self.start == self.end:
+            raise ValueError("讲解开始与结束时间不能相同")
+        return self
+
+
 class ScriptFields(Input):
     label: str | None = Field(default=None, min_length=1, max_length=80)
     lines: list[str] | None = Field(default=None, min_length=1, max_length=30)
     interval_seconds: int | None = Field(default=None, strict=True, ge=0, le=3600)
+    playback_window: PlaybackWindow | None = None
 
     @field_validator("label")
     @classmethod
@@ -51,9 +66,11 @@ def script_data(script: NarrationScript, version: NarrationVersion | None = None
     return {
         "id": script.id, "room_id": script.room_id, "label": script.label, "lines": script.lines,
         "interval_seconds": script.interval_seconds, "draft_revision": script.draft_revision,
+        "playback_window": script.playback_window,
         "published_revision": script.published_revision, "published_label": version.label if version else None,
         "published_line_count": len(version.lines) if version else None,
         "published_interval_seconds": version.interval_seconds if version else None,
+        "published_playback_window": version.playback_window if version else None,
         "published_at": iso(script.published_at), "updated_at": iso(script.updated_at),
     }
 
@@ -136,7 +153,7 @@ def edit_script(script_id: str, payload: ScriptFields, request: Request, princip
     check_version(request, script)
     authorized_room(db, script.room_id, principal.workspace_id)
     fields = payload.model_dump(exclude_unset=True)
-    if not fields or any(value is None for value in fields.values()):
+    if not fields or any(value is None for key, value in fields.items() if key != "playback_window"):
         raise ApiError(422, "invalid_narration_update", "请提交需要更新的讲解字段")
     for field, value in fields.items():
         setattr(script, field, value)
@@ -160,7 +177,8 @@ def publish_script(script_id: str, request: Request, principal: Principal = Depe
         if version is None:
             version = NarrationVersion(script_id=script.id, revision=script.draft_revision, workspace_id=script.workspace_id,
                                        room_id=script.room_id, label=script.label, lines=list(script.lines),
-                                       interval_seconds=script.interval_seconds, published_at=now)
+                                       interval_seconds=script.interval_seconds, playback_window=script.playback_window,
+                                       published_at=now)
             db.add(version)
         if script.published_revision != script.draft_revision:
             script.published_revision = script.draft_revision
