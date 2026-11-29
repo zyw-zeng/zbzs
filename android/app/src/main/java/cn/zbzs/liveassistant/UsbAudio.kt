@@ -26,28 +26,41 @@ import kotlin.math.sin
 
 internal data class UsbRoute(val output: AudioDeviceInfo?, val input: AudioDeviceInfo?) {
     val label get() = output?.productName?.toString().orEmpty()
+    val loopbackPorts get() = output?.let { out -> input?.let { out.id to it.id } }
 }
 
 internal object VerifiedRoute {
-    @Volatile private var pair: Pair<Int, Int>? = null
+    private val readiness = UsbLoopbackVerification()
+    private var observingRemovals = false
 
-    fun remember(route: UsbRoute) {
-        val output = route.output ?: return
-        val input = route.input ?: return
-        pair = output.id to input.id
-    }
+    fun begin(route: UsbRoute) = readiness.begin(route.loopbackPorts)
+    fun isPending(attempt: UsbLoopbackVerification.Attempt) = readiness.isPending(attempt)
+    fun cancel(attempt: UsbLoopbackVerification.Attempt) = readiness.cancel(attempt)
+    fun cancelPending() = readiness.cancelPending()
+    fun complete(attempt: UsbLoopbackVerification.Attempt, route: UsbRoute) = readiness.complete(attempt, route.loopbackPorts)
+    fun matches(route: UsbRoute) = readiness.matches(route.loopbackPorts)
 
-    fun matches(route: UsbRoute): Boolean {
-        val output = route.output ?: return false
-        val input = route.input ?: return false
-        return pair == (output.id to input.id)
+    @Synchronized fun observeRemovals(manager: AudioManager) {
+        if (observingRemovals) return
+        // Keep detecting USB removal while the Activity and playback service are both closed.
+        val callback = object : AudioDeviceCallback() {
+            override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+                readiness.removePorts(removedDevices.map { it.id })
+            }
+        }
+        manager.registerAudioDeviceCallback(callback, Handler(Looper.getMainLooper()))
+        observingRemovals = true
     }
 }
 
 internal class UsbAudio(context: Context) {
-    private val manager = context.getSystemService(AudioManager::class.java)
+    private val manager = context.applicationContext.getSystemService(AudioManager::class.java)
     private val routeLock = Any()
     private var activeTrack: AudioTrack? = null
+
+    init {
+        VerifiedRoute.observeRemovals(manager)
+    }
 
     fun route(): UsbRoute {
         val outputs = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).filter(::isUsb)
@@ -89,6 +102,12 @@ internal class UsbAudio(context: Context) {
     @Synchronized
     fun play(pcm: Pcm, stillValid: () -> Boolean, beforeSound: () -> Unit = {}, onPlaying: () -> Unit = {}) {
         val output = route().output ?: throw IOException("未发现 USB 音频输出")
+        playOn(output, pcm, stillValid, beforeSound, onPlaying)
+    }
+
+    @Synchronized
+    private fun playOn(output: AudioDeviceInfo, pcm: Pcm, stillValid: () -> Boolean,
+                       beforeSound: () -> Unit = {}, onPlaying: () -> Unit = {}) {
         val mask = if (pcm.channels == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
         val minimum = AudioTrack.getMinBufferSize(pcm.sampleRate, mask, AudioFormat.ENCODING_PCM_16BIT)
         if (minimum <= 0) throw IOException("系统不支持此语音格式")
@@ -176,10 +195,11 @@ internal class UsbAudio(context: Context) {
         }
     }
 
-    fun verifyLoopback(stillValid: () -> Boolean) {
-        val selected = route()
+    fun verifyLoopback(selected: UsbRoute, stillValid: () -> Boolean) {
+        if (!stillValid()) throw IOException("回送测试已取消")
         val input = selected.input ?: throw IOException("未检测到 USB 麦克风")
-        if (selected.output == null) throw IOException("未检测到 USB 音频输出")
+        val output = selected.output ?: throw IOException("未检测到 USB 音频输出")
+        if (route().loopbackPorts != selected.loopbackPorts) throw IOException("测试期间 USB 路由已更换")
         val rate = 48000
         val bytes = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         if (bytes <= 0) throw IOException("USB 麦克风录音格式不可用")
@@ -208,7 +228,7 @@ internal class UsbAudio(context: Context) {
             record.startRecording()
             if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) throw IOException("无法开始 USB 录音")
             Thread(capture, "usb-loopback-record").start()
-            play(Pcm.testTone(), { stillValid() && !capture.isCancelled })
+            playOn(output, Pcm.testTone(), { stillValid() && !capture.isCancelled })
             if (!stillValid()) throw IOException("回送测试已取消")
             val count = try {
                 capture.get(4, TimeUnit.SECONDS)
@@ -216,10 +236,8 @@ internal class UsbAudio(context: Context) {
                 throw IOException(error.cause?.message ?: "USB 麦克风录音失败", error.cause)
             }
             if (!Pcm.containsTestTone(samples, count)) throw IOException("USB 麦克风未收到测试信号")
-            if (route().input?.id != input.id || route().output?.id != selected.output.id) {
-                throw IOException("测试期间 USB 路由已更换")
-            }
-            VerifiedRoute.remember(selected)
+            if (!stillValid()) throw IOException("回送测试已取消")
+            if (route().loopbackPorts != selected.loopbackPorts) throw IOException("测试期间 USB 路由已更换")
         } finally {
             capture.cancel(true)
             runCatching(record::stop)

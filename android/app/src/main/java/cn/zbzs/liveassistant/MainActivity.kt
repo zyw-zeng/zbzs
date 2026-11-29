@@ -119,6 +119,7 @@ class MainActivity : Activity() {
     private var transferDialog: AlertDialog? = null
     private var passwordDialog: AlertDialog? = null
     private var replyPreviewDialog: AlertDialog? = null
+    private var loopbackAttempt: UsbLoopbackVerification.Attempt? = null
     @Volatile private var trialAllowed = false
     @Volatile private var voicePreview: VoicePreviewRequest? = null
     private var voicePreviewRoute: AudioDeviceCallback? = null
@@ -259,6 +260,7 @@ class MainActivity : Activity() {
         replyPreviewDialog?.dismiss()
         playbackRequestedAt = null
         cancelVoicePreview("已停止试听。")
+        cancelLoopback()
         trialAllowed = false
         usb.stop()
         super.onStop()
@@ -274,6 +276,7 @@ class MainActivity : Activity() {
         passwordDialog?.dismiss()
         replyPreviewDialog?.dismiss()
         cancelVoicePreview()
+        cancelLoopback()
         jobs.shutdown()
         commentJobs.shutdownNow()
         sourceCheckJobs.shutdownNow()
@@ -331,6 +334,7 @@ class MainActivity : Activity() {
                         notice = ""
                         if (tab != currentPage) {
                             cancelVoicePreview("已停止试听。")
+                            cancelLoopback()
                             liveViewEpoch++
                             diagnosticDialog?.dismiss()
                             audioReadinessDialog?.dismiss()
@@ -351,6 +355,7 @@ class MainActivity : Activity() {
         } else if (localDiagnostics) {
             devicePage(page)
             page.action("返回登录", false) {
+                cancelLoopback()
                 localDiagnostics = false
                 render()
             }
@@ -574,6 +579,7 @@ class MainActivity : Activity() {
             action("本机急停", false, alwaysEnabled = true) {
                 startReadinessDialog?.dismiss()
                 cancelVoicePreview("已停止试听。")
+                cancelLoopback()
                 trialAllowed = false
                 PlaybackService.stop(this@MainActivity)
                 usb.stop()
@@ -1395,6 +1401,7 @@ class MainActivity : Activity() {
                 } else verifyUsbLoopback()
             }
             action(if (loggedIn) "停止测试并关闭设备通道" else "停止测试", false, alwaysEnabled = true) {
+                cancelLoopback()
                 trialAllowed = false
                 usb.stop()
                 PlaybackService.stop(this@MainActivity)
@@ -1908,11 +1915,43 @@ class MainActivity : Activity() {
     }
 
     private fun verifyUsbLoopback() {
-        trialAllowed = true
-        submit({ usb.verifyLoopback { trialAllowed } }) {
-            notice = "已用同一部手机验证 USB 播放和麦克风回送。直播观众端仍需独立收听确认。"
+        val devicePageVisible = if (loggedIn) currentPage == "设备" else localDiagnostics
+        if (busy || !devicePageVisible || foregroundAuth.foregroundVisit == null ||
+            checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
+        if (PlaybackStatus.running) {
+            failure = "请先关闭设备通道，并让抖音释放麦克风后再验证。"
+            render()
+            return
+        }
+        val selected = usb.route()
+        val stopVersion = PlaybackStatus.stopVersion.get()
+        val attempt = VerifiedRoute.begin(selected)
+        loopbackAttempt = attempt
+        fun stillValid() = VerifiedRoute.isPending(attempt) && !PlaybackStatus.running &&
+            PlaybackStatus.stopVersion.get() == stopVersion
+
+        submit({ runCatching { usb.verifyLoopback(selected, ::stillValid) } }) { result ->
+            if (loopbackAttempt === attempt) {
+                loopbackAttempt = null
+                val current = stillValid()
+                if (current && result.isSuccess && VerifiedRoute.complete(attempt, usb.route())) {
+                    notice = "已用同一部手机验证 USB 播放和麦克风回送。直播观众端仍需独立收听确认。"
+                } else {
+                    VerifiedRoute.cancel(attempt)
+                    val error = result.exceptionOrNull()
+                    if (current && error != null) handleError(error)
+                    else failure = "回送测试已取消或 USB 路由已更换，请重新验证。"
+                }
+            }
             render()
         }
+    }
+
+    private fun cancelLoopback() {
+        val attempt = loopbackAttempt ?: return
+        loopbackAttempt = null
+        VerifiedRoute.cancel(attempt)
+        usb.stop()
     }
 
     private fun canTransferToLocalDevice(): Boolean {
@@ -3176,6 +3215,7 @@ class MainActivity : Activity() {
     private fun signOut() {
         passwordDialog?.dismiss()
         replyPreviewDialog?.dismiss()
+        cancelLoopback()
         cancelVoicePreview()
         selectedPreviewVoice = ""
         previousDefaultVoice = ""

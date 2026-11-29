@@ -152,6 +152,7 @@ internal class PlaybackService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        VerifiedRoute.cancelPending()
         if (PlaybackStatus.running && device != requested) disconnected("已切换安装实例", null)
         device = requested
         val content = notificationContent()
