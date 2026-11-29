@@ -1,5 +1,6 @@
 """Consume the documented downstream interface of an independently operated douyinLive service."""
 
+import asyncio
 import json
 import re
 from collections.abc import AsyncIterator
@@ -135,20 +136,27 @@ class DouyinLiveAdapter:
 
     async def probe(self, live_id: str) -> RoomProbe:
         live_id = _room_key(live_id)
+        raw = bytearray()
         try:
-            async with httpx.AsyncClient(transport=self._transport, trust_env=False, timeout=self._timeout,
-                                         follow_redirects=False) as client:
-                response = await client.get(f"{self.http_base_url}/api/v1/rooms/{live_id}", headers=self._headers)
-        except httpx.HTTPError:
+            async with (asyncio.timeout(self._timeout),
+                        httpx.AsyncClient(transport=self._transport, trust_env=False, timeout=self._timeout,
+                                          follow_redirects=False) as client,
+                        client.stream("GET", f"{self.http_base_url}/api/v1/rooms/{live_id}",
+                                      headers=self._headers) as response):
+                if response.status_code == 404:
+                    return RoomProbe("not_found", None, False)
+                if response.status_code == 503:
+                    return RoomProbe("unknown", None, False)
+                if response.status_code != 200:
+                    raise SourceUnavailable("douyinLive room probe was rejected")
+                async for chunk in response.aiter_bytes():
+                    if len(raw) + len(chunk) > MAX_FRAME_BYTES:
+                        raise SourceUnavailable("douyinLive room probe was rejected")
+                    raw.extend(chunk)
+        except (httpx.HTTPError, TimeoutError):
             raise SourceUnavailable("douyinLive room probe failed") from None
-        if response.status_code == 404:
-            return RoomProbe("not_found", None, False)
-        if response.status_code == 503:
-            return RoomProbe("unknown", None, False)
-        if response.status_code != 200 or len(response.content) > MAX_FRAME_BYTES:
-            raise SourceUnavailable("douyinLive room probe was rejected")
         try:
-            body = response.json()
+            body = json.loads(raw)
         except (ValueError, UnicodeError, RecursionError):
             raise SourceUnavailable("douyinLive room probe returned invalid JSON") from None
         data = body.get("data") if isinstance(body, dict) and body.get("ok") is True else None

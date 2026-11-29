@@ -3,9 +3,10 @@ import json
 from datetime import UTC, datetime, timedelta
 
 import httpx
+import pytest
 
 from app.adapters import douyinlive
-from app.adapters.douyinlive import CommentCandidate, DouyinLiveAdapter, RoomStatus
+from app.adapters.douyinlive import CommentCandidate, DouyinLiveAdapter, RoomStatus, SourceUnavailable
 
 
 NOW = datetime(2026, 11, 29, 10, 0, tzinfo=UTC)
@@ -35,6 +36,47 @@ def test_probe_uses_fixed_downstream_api_and_actual_platform_room_id():
     probe = asyncio.run(fixture_adapter(http_transport=httpx.MockTransport(handle)).probe(ROOM))
     assert probe.online is True
     assert probe.platform_session_id == PLATFORM_SESSION
+
+
+def test_room_probe_deadline_covers_an_incomplete_response():
+    class IncompleteBody(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self):
+            yield b'{"ok":'
+            await asyncio.Event().wait()
+
+        async def aclose(self):
+            self.closed = True
+
+    async def read():
+        body = IncompleteBody()
+        transport = httpx.MockTransport(lambda _request: httpx.Response(200, stream=body))
+        adapter = fixture_adapter(http_transport=transport, timeout_seconds=0.05)
+        with pytest.raises(SourceUnavailable, match="room probe failed"):
+            await asyncio.wait_for(adapter.probe(ROOM), timeout=1)
+        assert body.closed
+
+    asyncio.run(read())
+
+
+def test_room_probe_stops_reading_an_oversized_success_body():
+    class OversizedBody(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self):
+            yield b" " * douyinlive.MAX_FRAME_BYTES
+            yield b" "
+            raise AssertionError("oversized response should have been closed")
+
+        async def aclose(self):
+            self.closed = True
+
+    body = OversizedBody()
+    transport = httpx.MockTransport(lambda _request: httpx.Response(200, stream=body))
+    with pytest.raises(SourceUnavailable, match="room probe was rejected"):
+        asyncio.run(fixture_adapter(http_transport=transport).probe(ROOM))
+    assert body.closed
 
 
 def test_parser_does_not_treat_received_time_as_a_trusted_source_time():

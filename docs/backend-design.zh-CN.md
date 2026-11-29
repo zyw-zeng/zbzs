@@ -85,7 +85,7 @@ CLI 可用 `--planned-minutes` 检查从本次读取授权起的计划时段。�
 | 入口 | 提取与约束 |
 | --- | --- |
 | `GET /health` | 检测采集服务存活。业务可用性由房间核对和同场真实事件另行确认 |
-| `GET /api/v1/rooms/{live_id}` | 通过 `data.room_id` 核对当前平台场次 ID。将网页房间标识、实际平台场次和内部 `session_id` 分开存 |
+| `GET /api/v1/rooms/{live_id}` | 在同一个 5 秒默认时限内完成连接、响应头和正文读取。按块读取并限制成功响应正文为 64 KiB。通过 `data.room_id` 核对当前平台场次 ID。网页房间标识、平台场次和内部 `session_id` 分开保存 |
 | `/ws/{live_id}` | 接收 JSON。`method=WebcastChatMessage` 的正文须非空、可编码为 UTF-8 且不含 NUL。超长或不合格的评论帧跳过，同一连接继续处理后续消息 |
 | `type=system`、`event=live_status` | 单独处理开播、未开播、未知、结束和房间无效。上游结束事件触发暂停，再核对实际场次 |
 
