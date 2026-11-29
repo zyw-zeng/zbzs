@@ -307,6 +307,88 @@ def test_replayed_control_settles_scene_before_reporting_current_state(real_sour
         assert incidents == (["source_lease_expired"] if action == "start" else [])
 
 
+def test_resumed_scene_syncs_new_lease_before_dispatch_on_delayed_socket(real_source_client, monkeypatch):
+    client = real_source_client
+    android, device, session_id = provision(client)
+    state = client.app.state
+    sessions = state.session_factory
+    clock = utc_now()
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(clock.timestamp(), tz)
+
+    for module in (runtime, runtime_stream):
+        monkeypatch.setattr(module, "datetime", FrozenDateTime)
+    monkeypatch.setattr(worker, "utc_now", lambda: clock)
+    hold = Event()
+    waiting = Event()
+    release = Event()
+    tick = runtime_stream.tick
+
+    def hold_tick(*args, **kwargs):
+        if hold.is_set():
+            waiting.set()
+            assert release.wait(10)
+        return tick(*args, **kwargs)
+
+    monkeypatch.setattr(runtime_stream, "tick", hold_tick)
+    path = f"/app/sessions/{session_id}/controls"
+
+    def control(action, generation, response_code=200):
+        return data(send(client, "POST", path, android, {"action": action, "expected_generation": generation}), response_code)
+
+    def prepare(subscription, message_id):
+        worker.record_comment(sessions, subscription, candidate(message_id, clock))
+        generation = worker.claim_generation(sessions, "reply")
+        worker.finish_generation(sessions, generation, state.runtime_media, audio=sample_audio())
+        return generation.task_id
+
+    def media(task):
+        return f"/devices/media/{task}?task_id={task}"
+
+    with client.websocket_connect(PREFIX + "/devices/stream", headers={"Authorization": f"Bearer {device}"}) as stream:
+        stream.send_json({"v": 1, "type": "hello", "payload": {"usb_ready": True, "route": "USB"}})
+        assert stream.receive_json()["payload"]["status"] == "idle"
+        control("start", 0, 202)
+        assert stream.receive_json()["payload"]["status"] == "starting"
+        old = worker.claim_source(sessions)
+        assert worker.maintain_source(sessions, old, PLATFORM_SESSION_ID)
+        assert stream.receive_json()["payload"]["status"] == "active"
+        old_task = prepare(old, "before-delayed-resume")
+        old_play = stream.receive_json()
+        assert old_play["type"] == "play" and old_play["task_id"] == old_task
+        assert send(client, "GET", media(old_task), device).status_code == 200
+
+        hold.set()
+        try:
+            assert waiting.wait(4)
+            paused = control("pause", old.generation)
+            resumed = control("resume", paused["generation"])
+            assert resumed["status"] == "starting"
+            new = worker.claim_source(sessions)
+            assert new.generation == resumed["generation"] and worker.maintain_source(sessions, new, PLATFORM_SESSION_ID)
+            new_task = prepare(new, "after-delayed-resume")
+            assert send(client, "GET", media(old_task), device).status_code == 404
+        finally:
+            release.set()
+
+        sync = stream.receive_json()
+        assert sync["type"] == "sync", sync
+        assert sync["payload"]["status"] == "active" and sync["payload"]["remaining_ms"] > 0
+        assert sync["lease_id"] and sync["lease_id"] != old_play["lease_id"] and sync["generation"] == new.generation
+        assert sync["payload"]["last_seq"] == old_play["seq"]
+        play = stream.receive_json()
+        assert (play["type"], play["task_id"], play["generation"], play["lease_id"], play["seq"]) == (
+            "play", new_task, new.generation, sync["lease_id"], old_play["seq"] + 1,
+        )
+        assert send(client, "GET", media(new_task), device).status_code == 200
+        with sessions() as db:
+            assert db.get(PlaybackTask, old_task).status == "stopped"
+            assert db.get(PlaybackTask, new_task).status == "dispatched"
+
+
 def test_media_requires_fresh_device_route_before_the_socket_can_cancel(real_source_client, monkeypatch):
     client = real_source_client
     android, device, session_id = provision(client)

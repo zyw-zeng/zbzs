@@ -258,8 +258,10 @@ def tick(app, token, connection_id, incoming, marker, previous_auth_until=None):
         messages = []
         lease_ms = max(0, int((utc(row.lease_expires_at) - now).total_seconds() * 1000)) if row and row.lease_id and row.lease_expires_at else 0
         if current != marker:
+            # A replacement lease needs a sync so the device can install it before receiving a play frame.
+            frame_type = "cancel" if marker and marker[3] and current[3] is None else "sync"
             messages.append({
-                "v": 1, "type": "cancel" if marker and marker[3] and marker != current else "sync",
+                "v": 1, "type": frame_type,
                 "session_id": current[0], "generation": current[1], "lease_id": current[3],
                 "payload": {
                     "status": current[2], "status_reason_code": safe_status_reason_code(row.status_reason_code) if row else None,
