@@ -18,6 +18,7 @@ import java.security.KeyStore
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -36,6 +37,12 @@ internal const val INSTALLATION_REVOKED_MESSAGE = "此设备的助播已停用�
 internal class LoginScope(val origin: String) {
     @Volatile var installationRevoked = false
         private set
+    private val idleCheck = AtomicBoolean()
+
+    fun <T> runIdleCheck(check: () -> T): T? {
+        if (!idleCheck.compareAndSet(false, true)) return null
+        return try { check() } finally { idleCheck.set(false) }
+    }
 
     fun recordFailure(error: IOException) {
         if (error is ApiError && error.installationRevoked) installationRevoked = true
@@ -187,22 +194,33 @@ internal class LiveApi(context: Context) {
     }
 
     fun call(method: String, path: String, body: JSONObject? = null, etag: String? = null,
-             idempotencyKey: String? = null, expectedScope: LoginScope? = null): ApiReply =
-        authenticatedCall(method, path, body, etag, idempotencyKey, expectedScope).first
+             idempotencyKey: String? = null, expectedScope: LoginScope? = null,
+             canSend: (() -> Boolean)? = null): ApiReply =
+        authenticatedCall(method, path, body, etag, idempotencyKey, expectedScope, canSend = canSend).first
 
     fun checkRoomSource(roomId: String, scope: LoginScope): ApiReply = authenticatedCall(
         "POST", "rooms/${URLEncoder.encode(roomId, "UTF-8")}/source-check", json(),
         expectedScope = scope, transport = sourceCheckClient,
     ).first
 
+    fun checkForegroundLogin(scope: LoginScope, canSend: () -> Boolean) {
+        scope.runIdleCheck { call("GET", "me", expectedScope = scope, canSend = canSend) }
+    }
+
     private fun authenticatedCall(method: String, path: String, body: JSONObject? = null, etag: String? = null,
                                   idempotencyKey: String? = null, expectedScope: LoginScope? = null,
-                                  transport: OkHttpClient = client): Pair<ApiReply, LoginScope> {
+                                  transport: OkHttpClient = client, canSend: (() -> Boolean)? = null): Pair<ApiReply, LoginScope> {
+        fun checkVisibility() {
+            if (canSend?.invoke() == false) throw IOException("页面已离开")
+        }
+        checkVisibility()
         val original = session ?: synchronized(this) {
+            checkVisibility()
             session ?: if (expectedScope == null) refresh(null) else throw loginChanged()
         }
         if (expectedScope != null && original.scope !== expectedScope) throw loginChanged()
         fun send(active: LoginSession): ApiReply = try {
+            checkVisibility()
             execute(active.scope.origin, method, path, body, active.accessToken, etag, idempotencyKey, transport)
         } catch (error: IOException) {
             if (!isCurrent(active.scope)) throw loginChanged()
@@ -219,6 +237,7 @@ internal class LiveApi(context: Context) {
             if (!isCurrent(original.scope)) throw loginChanged()
             if (error.status != 401) throw error
             val updated = synchronized(this) {
+                checkVisibility()
                 val latest = session ?: throw loginChanged()
                 if (latest.scope !== original.scope) throw loginChanged()
                 if (latest === original) refresh(latest) else latest
@@ -289,7 +308,7 @@ internal class LiveApi(context: Context) {
             val response = execute(scope.origin, "POST", "auth/refresh", json("refresh_token" to token))
             return replaceSession(scope, response.data, response.data.optJSONObject("user") ?: current?.user)
         } catch (error: ApiError) {
-            if (error.status == 401 || error.status == 403) clearLocalSession()
+            if (error.status == 401) clearLocalSession()
             throw error
         }
     }

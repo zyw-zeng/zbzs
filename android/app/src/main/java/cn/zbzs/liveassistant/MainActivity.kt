@@ -118,25 +118,38 @@ class MainActivity : Activity() {
     private var voicePreviewStatus: TextView? = null
     private var voicePreviewButton: Button? = null
     private var voicePreviewStop: Button? = null
+    private val foregroundAuth = ForegroundAuthChecks<LoginScope>()
     private var refreshingSession = false
 
     private val statusPoll = object : Runnable {
         override fun run() {
-            if (clearRevokedLocalScene()) render() else updateStatus()
+            val visit = foregroundAuth.foregroundVisit ?: return
+            if (!applyForegroundRevocation()) {
+                if (clearRevokedLocalScene()) render() else updateStatus()
+            }
             val available = session
-            if (loggedIn && !busy && !refreshingSession && available != null &&
-                currentPage == "直播" && available.text("status") !in terminalStates
-            ) {
+            val scope = api.loginScope
+            val scenePolling = currentPage == "直播" && available != null && available.text("status") !in terminalStates
+            if (loggedIn && !busy && !refreshingSession && scope != null && scenePolling) {
                 refreshingSession = true
                 val requestEpoch = liveViewEpoch
                 val requestedAt = SystemClock.elapsedRealtime()
                 jobs.execute {
-                    val result = runCatching {
-                        api.call("GET", "app/sessions/${available.text("id")}").data
-                    }
+                    val result = if (foregroundAuth.foregroundVisit == visit && api.isCurrent(scope)) runCatching {
+                        api.call("GET", "app/sessions/${available.text("id")}", expectedScope = scope,
+                            canSend = { foregroundAuth.foregroundVisit == visit }).data
+                    } else null
                     main.post {
                         refreshingSession = false
-                        if (isDestroyed || busy || session !== available || requestEpoch != liveViewEpoch) return@post
+                        if (isDestroyed || result == null) return@post
+                        val authError = result.exceptionOrNull() as? ApiError
+                        if (foregroundAuth.confirmRevocation(scope, authError?.status, api.loginScope)) {
+                            applyForegroundRevocation()
+                            return@post
+                        }
+                        if (!api.isCurrent(scope)) return@post
+                        if (result.isSuccess) foregroundAuth.sceneAuthenticated(scope, visit, SystemClock.elapsedRealtime())
+                        if (busy || session !== available || requestEpoch != liveViewEpoch) return@post
                         result.onSuccess { updated ->
                             val changed = available.text("status") != updated.text("status") ||
                                 available.optBoolean("narration_enabled") != updated.optBoolean("narration_enabled") ||
@@ -162,9 +175,37 @@ class MainActivity : Activity() {
                         }
                     }
                 }
-            }
+            } else if (loggedIn) checkIdleForegroundLogin(scope, scenePolling || refreshingSession)
             main.postDelayed(this, 1800)
         }
+    }
+
+    private fun checkIdleForegroundLogin(scope: LoginScope?, scenePolling: Boolean) {
+        val probe = foregroundAuth.beginIdle(SystemClock.elapsedRealtime(), scope, busy, scenePolling) ?: return
+        commentJobs.execute {
+            val failure = if (foregroundAuth.canSend(probe) && api.isCurrent(probe.scope)) runCatching {
+                api.checkForegroundLogin(probe.scope) { foregroundAuth.canSend(probe) }
+            }.exceptionOrNull() as? ApiError else null
+            main.post {
+                if (isDestroyed) return@post
+                foregroundAuth.finishIdle(probe, failure?.status, api.loginScope)
+                applyForegroundRevocation()
+            }
+        }
+    }
+
+    private fun applyForegroundRevocation(): Boolean {
+        if (!loggedIn || busy || foregroundAuth.foregroundVisit == null) return false
+        val apiScope = api.loginScope
+        val expiredScope = foregroundAuth.takeRevocation(apiScope, apiScope == null && !api.hasCredentials) ?: return false
+        synchronized(api) {
+            val currentScope = api.loginScope
+            if (currentScope != null && currentScope !== expiredScope) return false
+            if (currentScope == null && api.hasCredentials) return false
+            handleError(ApiError(401, "登录会话已失效，请重新登录。"))
+        }
+        render()
+        return true
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -175,16 +216,19 @@ class MainActivity : Activity() {
         render()
         if (api.hasCredentials) submit({ api.restore() }) {
             loggedIn = true
+            foregroundAuth.useLogin(api.loginScope)
             reload()
         }
     }
 
     override fun onStart() {
         super.onStart()
+        foregroundAuth.enterForeground()
         main.post(statusPoll)
     }
 
     override fun onStop() {
+        foregroundAuth.leaveForeground()
         main.removeCallbacks(statusPoll)
         liveViewEpoch++
         diagnosticDialog?.dismiss()
@@ -198,6 +242,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        foregroundAuth.leaveForeground()
         diagnosticDialog?.dismiss()
         audioReadinessDialog?.dismiss()
         startReadinessDialog?.dismiss()
@@ -319,6 +364,7 @@ class MainActivity : Activity() {
                 signOut()
                 serverAddress = api.origin
                 loggedIn = true
+                foregroundAuth.useLogin(api.loginScope)
                 currentPage = "直播"
                 reload()
             }
@@ -2648,6 +2694,7 @@ class MainActivity : Activity() {
         roomDialog?.dismiss()
         transferDialog?.dismiss()
         loggedIn = false
+        foregroundAuth.useLogin(null)
         passwordValue = ""
         deviceId = ""
         session = null
