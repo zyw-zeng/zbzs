@@ -27,4 +27,4 @@
 
 ## 历史版本
 
-[历代原型与早期设计文档](archive/README.md)收录了 5 版交互原型。[早期技术方案](archive/README.md#早期技术方案)包含 Android 助播首版、USB 送音和离线闭环验证、真实弹幕接入调研、douyinLive 选型及采集一期。
+[历代原型与早期设计文档](archive/README.md)收录了 5 版交互原型和对应截图。[早期技术方案](archive/README.md#早期技术方案)收录了从 Android 离线验证、产品路线扩展、第三方弹幕接入对比，到 douyinLive 选型和完整技术设计的原稿。
