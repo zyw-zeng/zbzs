@@ -86,10 +86,12 @@ export function listenerChecksPanel(api, path, sessionId, { admin }) {
   const note = el('textarea', { name: 'note', rows: 3, maxlength: 240 });
   const selectedLabel = el('p', { class: 'muted small decision-text' });
   const writeError = errorArea();
+  const draftNotice = el('p', { class: 'notice warning', role: 'status', tabindex: -1, hidden: true },
+    '当前任务的听音登记尚未保存。请先保存或取消登记，再选择其他任务。');
   const save = el('button', { type: 'submit', class: 'btn btn-primary' }, '保存听音登记');
   const cancel = button('取消登记', () => closeEditor(), 'btn-small');
   const editor = !admin && el('form', { class: 'form', 'data-listener-form': '', hidden: true, onsubmit: saveEntry },
-    el('h4', {}, '登记听音'), selectedLabel, field('听音结果', result),
+    el('h4', {}, '登记听音'), selectedLabel, draftNotice, field('听音结果', result),
     field('实测时间（选填，北京时间）', observedAt, '留空使用服务端登记时间。'),
     field('实测起播延迟（选填，毫秒）', delay),
     field('观众设备说明（选填）', device), field('备注（选填）', note),
@@ -113,6 +115,12 @@ export function listenerChecksPanel(api, path, sessionId, { admin }) {
 
   function select(entry) {
     if (activeWrite || selectedTask === entry.task_id) return;
+    if (selectedTask && (result.value || observedAt.value || observedAt.validity.badInput || delay.value ||
+      delay.validity.badInput || device.value || note.value)) {
+      draftNotice.hidden = false;
+      draftNotice.focus();
+      return;
+    }
     cancelExport();
     closeEditor();
     selectedTask = entry.task_id;
@@ -128,6 +136,7 @@ export function listenerChecksPanel(api, path, sessionId, { admin }) {
     delay.disabled = false;
     editor.hidden = true;
     writeError.hidden = true;
+    draftNotice.hidden = true;
   }
 
   function cancelExport() {
