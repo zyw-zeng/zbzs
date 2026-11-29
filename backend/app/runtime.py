@@ -570,6 +570,7 @@ def device_media(media_id: str, task_id: str, request: Request, db: Db, device: 
 
 
 def configure_runtime(app: FastAPI) -> None:
+    from .listener_checks import router as listener_checks_router
     from .operations import operations_router
     from .pipeline import pipeline_router
     from .room_source_check import RoomSourceCheckLimiter, router as room_source_check_router
@@ -585,6 +586,7 @@ def configure_runtime(app: FastAPI) -> None:
     app.include_router(router, prefix="/api/v1/live")
     app.include_router(stream_router, prefix="/api/v1/live")
     app.include_router(reports_router, prefix="/api/v1/live")
+    app.include_router(listener_checks_router, prefix="/api/v1/live")
     app.include_router(operations_router, prefix="/api/v1/live")
     app.include_router(pipeline_router, prefix="/api/v1/live")
     app.include_router(start_readiness_router, prefix="/api/v1/live")

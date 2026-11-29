@@ -367,6 +367,8 @@ Android 在确认音轨开始送音时记录 `playing`，按播放位置确认�
 
 P50、P95 采用最近秩法。把有效时延从小到大排序，分别读取从 1 开始的第 `ceil(0.50 × n)`、`ceil(0.95 × n)` 项。零样本的分位数为空，实际零毫秒可作为样本。单场诊断和 Web 总览使用同一口径，整场统计覆盖所有符合条件的任务。独立观众端听音单独在现场登记。
 
+商户在 Web 单场明细的「独立观众听音」登记实际听音结果。每次登记关联一个已下发的回复或讲解任务，允许补录观察时间、实测延迟、收听设备说明和备注。同一任务可追加记录，显示最近观察和记录数。设备完成回执属于设备消息，已播答复和设备时延继续以设备回执计算。管理员查看任务、结论、时间和记录数。Android 场次诊断可读取本工作区记录，并按选中的任务编号查找。
+
 看板通过一次聚合请求读取汇总、趋势、异常、时延与首批场次。服务端生成同一个 `as_of` 和业务日区间，在一致读事务内完成权限校验及聚合。场次开场时间、有效完成回执和异常事件都受此时点限制。跨午夜完成的回复沿用场次开场日。刷新重新取时点并纳入迟到回执，设备在线等当前状态按快照时间标注。
 
 ### 9.2 查询路径与分页
@@ -415,6 +417,7 @@ P50、P95 采用最近秩法。把有效时延从小到大排序，分别读取�
 | `GET /admin/analytics/{summary,trends,sessions,exceptions}`、`GET /admin/analytics/sessions/{id}` | 管理员使用 `range_days=7` 或 `30` 与可选 `user_id`，获取平台统计、趋势、场次列表、异常明细或单场详情。`summary` 的 `account_status` 包含 `active`、`due_soon`、`expired`、`disabled`，与 `as_of` 取同一时点。管理员用户详情复用按账号筛选的 7 天汇总 |
 | `GET /admin/analytics/dashboard` | 平台管理员读取一致时点的看板，沿用 `user_id`、`range_days`、`limit`。平台总览提交 `overview=true`。用原筛选条件和 `cursor` 读取下一批场次 |
 | `GET /admin/analytics/diagnostic-sessions` | 平台管理员读取观察与未开场记录，可按 `user_id` 和 `range_days` 筛选。返回创建时间、模式、状态原因与评论数量等运营信息 |
+| `GET /admin/analytics/sessions/{id}/listener-checks` | 管理员查看该场已下发任务的设备完成回执及观众听音结论。结果提供观察时间、登记时间和实测延迟等运营字段 |
 | `GET /admin/operations` | 平台管理员读取 worker 心跳、当前场次的评论源与设备状态、待播时间和回执，以及近 15 分钟的来源、语音和设备故障。默认返回最近 30 个占用中的场次，每次最多 100 个 |
 
 房间授权有效期包含所选北京时间日期。普通更新省略许可字段时沿用原值，恢复时省略该字段则关闭对应许可。迁移 `0016_room_grant_revision` 为存量授权初始化版本。网页发生版本冲突时保留输入，管理员核对当前记录后再提交。
@@ -436,6 +439,7 @@ P50、P95 采用最近秩法。把有效时延从小到大排序，分别读取�
 | `GET /reports/{summary,trends,sessions,exceptions}`、`GET /reports/sessions/{id}` | 商户查看自身报表。`range_days=7` 或 `30`，支持可选 `room_id`，汇总、趋势和下钻采用同一过滤与口径。单场返回最近 20 条 `comment_decisions`，`pipeline.playback` 为当前送音快照，`device_transfers` 返回设备交接时间。交接记录独立于运行异常统计 |
 | `GET /reports/dashboard` | 商户读取本工作区一致时点的看板，支持 `room_id`、`range_days` 和 `limit`。用原筛选条件和 `cursor` 读取下一批场次 |
 | `GET /reports/diagnostic-sessions` | 商户读取本工作区的观察与未开场记录，按 `room_id` 和 `range_days` 筛选。响应包含 `as_of`、业务日期范围、`items` 和 `next_cursor`，不可缓存。单场列表项提供 `comment_count`、`last_comment_at` 及当前场次状态，评论正文通过商户单场详情读取 |
+| `GET/POST /reports/sessions/{id}/listener-checks` | 商户读取或登记本场独立观众听音。GET 默认返回最近 20 个已下发任务，可用 `task_id` 定位旧任务，包含 `device_completed_at`、`latest_check` 和 `check_count`。POST 携带 `Idempotency-Key`，提交任务和实际听音结论，重复发送同一请求返回原记录 |
 | `GET /reports/device-status` | 商户读取当前工作区 `online_devices`、`usb_ready_devices`、`latest_online_at` 和 `as_of`。快照独立于日期和房间筛选。没有在线设备时 `latest_online_at` 为空 |
 | `POST /app/installations` | Android 登录后按工作区和安装标识幂等登记并获取独立设备身份。登记设备后仍须取得场次短期播放租约 |
 | `GET /app/installations` | 商户 Web 和 Android 按 `limit`、`cursor` 查看本人及当前工作区的设备。每项返回服务端设备 ID、名称、登记时间、停用时间、`online`／`offline`／`revoked` 状态及 USB 就绪。分页返回 `next_cursor` 和 `as_of` |
@@ -453,6 +457,8 @@ P50、P95 采用最近秩法。把有效时延从小到大排序，分别读取�
 | `GET /devices/media/{id}?task_id=…` | 设备凭令牌下载任务对应的私有音频。下载前核对设备、工作区、有效租约、任务代次和期限 |
 
 Android 场次读取和控制响应、商户与管理员的单场详情、管理员运行诊断提供可空的 `status_reason_code`。存量场次或没有已知原因时为 `null`，界面使用通用提示。响应只发送已定义的原因码。
+
+观众听音的 `result` 为 `audible`、`partial` 或 `not_audible`。可选 `observed_at` 接受带时区且不晚于登记时间的 RFC 3339，缺省时使用服务端 `recorded_at`。`delay_ms` 为实际测得的非负整数毫秒，填写「未听到」时留空。`device_label` 和 `note` 是商户可读字段。历史任务缺派发时间时，可用同一送达设备的有效回执证明曾派发。服务端读取排序以观察时间、登记时间和记录 ID 确定最近一条。
 
 看板快照响应包含 `as_of`、`window_start`、`window_end` 和 `sessions`，不可缓存。首次请求还返回 `summary`、`trends`、`exceptions` 及 `playback_latency`，平台总览省略后三项。分页请求只返回同一截止时间下的 `sessions`。无效游标或筛选不一致返回 `422`。
 
@@ -517,6 +523,7 @@ Android 在 `/app/sessions/{id}/controls` 请求体中附上当前读取到的�
 | `live_devices`、`live_sessions` | 安装 ID、终端账户、连接状态、当前路由、房间、平台场次、首次开始、终态、当前代次、可空的状态原因、租约所有权与设备转移恢复时间 | 安装 `(workspace_id, installation_id)` 唯一，活跃场次由局部唯一索引和申请租约事务约束。按工作区与开场时间建立索引 |
 | `comment_events`、`reply_decisions` | 最小化事件、UTC 入站、来源 ID、场次代次、决策、所引用的知识版本 | 来源 ID 有效时 `(session_id, source, source_message_id)` 唯一，决策幂等关联评论与策略版本 |
 | `playback_tasks`、`playback_receipts`、`device_commands`、`media_assets` | 阶段、类型、任务与场次代次、原送达设备、TTS 版本、到期、领取者与期限、设备回执和调度消息、资产校验值及清理时间 | 回执事件 ID 唯一，设备下发 `(device_id, seq)` 唯一，任务终态只前进。待播按状态和调度时间索引，媒体引用受任务和工作区约束。转移后的旧回执按原送达设备查询 |
+| `listener_checks` | 任务 ID、登记人、听音结论、观察和登记时间、实测延迟、收听设备说明和备注 | 工作区通过所属任务和场次确定。按任务和观察时间索引。幂等响应仅保存结果及时间等元数据 |
 | `live_incidents`、`audit_events`、`idempotency_keys` | 场次异常、异常归并键、操作者、目标、前后状态摘要、错误分类、请求摘要和响应引用 | 异常按场次与事件去重。审计按争议时间可追溯。幂等键按主体、操作与键唯一 |
 
 关键事务包括开户与审计、资格和租约截止更新、配置修订校验、场次所有权与代次、回执推进。资格撤销和密码重置先写失效状态，再通过设备连接送出停声。终端在本地租约到期时自行停声。确认音频已送出或发送结果不明时，恢复流程禁止重放当前任务。

@@ -2,6 +2,7 @@ import { el, button, field, options, heading, panel, table, facts, empty, notice
 import { deviceStatusPanel } from './device-status.js';
 import { diagnosticSessionsPanel, sessionModeLabel, sessionSourceLabel } from './diagnostic-sessions.js';
 import { sessionStatusReason } from './session-status-reason.js';
+import { listenerChecksPanel } from './listener-checks.js';
 
 const incidentLabels = {
   source_disconnect: '评论源断连', comment_disconnect: '评论源断连', tts_failed: '语音合成失败', tts_timeout: '语音合成超时',
@@ -228,13 +229,16 @@ function drawTrends(section, values) {
 
 export async function showSessionDetail(api, id, roomName, { admin = false } = {}) {
   const prefix = admin ? '/admin/analytics' : '/reports';
+  const endpoint = `${prefix}/sessions/${encodeURIComponent(id)}`;
+  const listenerChecks = listenerChecksPanel(api, endpoint, id, { admin });
   const refreshDetail = button('刷新详情', readDetail, 'btn-small');
   const error = errorArea();
   const playbackWarning = el('p', { class: 'notice warning', role: 'status', hidden: true },
     '当前播报待确认。下方保留上次成功读取的快照。');
   const body = el('div', { class: 'stack' }, empty('正在读取场次…'));
-  const detailView = el('div', { class: 'stack' }, el('div', { class: 'actions' }, refreshDetail), error, body);
+  const detailView = el('div', { class: 'stack' }, el('div', { class: 'actions' }, refreshDetail), error, body, listenerChecks.element);
   showDialog(roomName || '场次详情', detailView);
+  listenerChecks.mount();
   let shown = false;
 
   async function readDetail() {
@@ -244,7 +248,7 @@ export async function showSessionDetail(api, id, roomName, { admin = false } = {
     error.hidden = true;
     if (!shown) body.replaceChildren(empty('正在读取场次…'));
     try {
-      const { data } = await api(`${prefix}/sessions/${encodeURIComponent(id)}`);
+      const { data } = await api(endpoint);
       if (!detailView.closest('dialog')?.open) return;
       const incidents = data.incidents || [];
       const reason = sessionStatusReason(data);
@@ -261,6 +265,7 @@ export async function showSessionDetail(api, id, roomName, { admin = false } = {
       ...transferSections(data.device_transfers), el('h3', {}, '运行异常'),
       incidents.length ? table(['异常类型', '发生时间'], incidents.map((event) => [incidentName(event.code), datetime(event.occurred_at)])) : empty('本场暂无异常记录。'),
       ...(!admin ? [decisionSection(data.comment_decisions)] : []));
+      listenerChecks.element.hidden = false;
       shown = true;
     } catch (failure) {
       if (detailView.closest('dialog')?.open && failure.name !== 'AbortError') {

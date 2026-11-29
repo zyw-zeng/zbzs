@@ -1,0 +1,195 @@
+import { idempotencyKey } from './api.js';
+import { sessionSourceLabel } from './diagnostic-sessions.js';
+import { button, el, empty, errorArea, field, message, options, query, table } from './ui.js';
+
+const results = { audible: '听到', partial: '不完整', not_audible: '未听到' };
+const timeFormat = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+  hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+});
+const maxDelay = 2_147_483_647;
+
+function time(value) {
+  const date = new Date(value);
+  return value && Number.isFinite(+date) ? timeFormat.format(date) : '—';
+}
+
+function showError(node, error) {
+  node.textContent = message(error);
+  node.hidden = false;
+}
+
+function observation(entry, admin) {
+  const check = entry.latest_check;
+  if (!check) return '暂无登记';
+  return el('div', { class: 'decision-text' },
+    el('strong', {}, results[check.result] || '结果未知'),
+    el('div', { class: 'small muted' }, `实测 ${time(check.observed_at)}`),
+    el('div', { class: 'small muted' }, `登记 ${time(check.recorded_at)} · 已登记 ${entry.check_count} 次`),
+    check.delay_ms != null && el('div', {}, `实测起播延迟 ${check.delay_ms} 毫秒`),
+    !admin && check.device_label && el('div', {}, `观众设备：${check.device_label}`),
+    !admin && check.note && el('div', {}, `备注：${check.note}`));
+}
+
+export function listenerChecksPanel(api, path, sessionId, { admin }) {
+  const endpoint = `${path}/listener-checks`;
+  const taskInput = el('input', { name: 'task_id', type: 'search', maxlength: 36, autocomplete: 'off' });
+  const list = el('div', { class: 'stack' });
+  const readError = errorArea();
+  const readStatus = el('p', { class: 'muted small', role: 'status', hidden: true });
+  const savedStatus = el('p', { class: 'notice', role: 'status', hidden: true });
+  const search = el('form', { class: 'form', onsubmit(event) {
+    event.preventDefault();
+    load(taskInput.value.trim());
+  } }, field('任务编号', taskInput, '留空查看最近 20 条已下发任务。'),
+  el('div', { class: 'actions' }, el('button', { type: 'submit', class: 'btn btn-small' }, '查询任务')));
+
+  const result = el('select', { name: 'result', required: true },
+    options([['', '选择听音结果', true], ...Object.entries(results)], ''));
+  const observedAt = el('input', { name: 'observed_at', type: 'datetime-local', step: 1 });
+  const delay = el('input', { name: 'delay_ms', type: 'number', min: 0, max: maxDelay, step: 1 });
+  const device = el('input', { name: 'device_label', maxlength: 64 });
+  const note = el('textarea', { name: 'note', rows: 3, maxlength: 240 });
+  const selectedLabel = el('p', { class: 'muted small decision-text' });
+  const writeError = errorArea();
+  const save = el('button', { type: 'submit', class: 'btn btn-primary' }, '保存听音登记');
+  const cancel = button('取消登记', () => closeEditor(), 'btn-small');
+  const editor = !admin && el('form', { class: 'form', 'data-listener-form': '', hidden: true, onsubmit: saveEntry },
+    el('h4', {}, '登记听音'), selectedLabel, field('听音结果', result),
+    field('实测时间（选填，北京时间）', observedAt, '留空使用服务端登记时间。'),
+    field('实测起播延迟（选填，毫秒）', delay),
+    field('观众设备说明（选填）', device), field('备注（选填）', note),
+    writeError, el('div', { class: 'actions' }, save, cancel));
+  result.addEventListener('change', () => { delay.disabled = result.value === 'not_audible'; });
+
+  const element = el('details', { class: 'pipeline-trace', hidden: true }, el('summary', {}, '独立观众听音'),
+    el('div', { class: 'pipeline-trace-body stack' },
+      el('p', { class: 'muted small' }, '设备完成回执来自播报终端。观众实测由另一台观看直播的设备核对，时间均为北京时间。'),
+      search, readStatus, readError, savedStatus, list, editor));
+  let selectedTask = null;
+  let lookUpTask = '';
+  let activeRead;
+  let activeWrite;
+  const writeKeys = new Map();
+
+  const attached = () => element.isConnected && Boolean(element.closest('dialog')?.open);
+
+  function select(entry) {
+    if (activeWrite || selectedTask === entry.task_id) return;
+    closeEditor();
+    selectedTask = entry.task_id;
+    selectedLabel.textContent = `${entry.kind === 'narration' ? '讲解' : '回复'} · ${entry.task_id}`;
+    savedStatus.hidden = true;
+    editor.hidden = false;
+    result.focus();
+  }
+
+  function closeEditor() {
+    selectedTask = null;
+    editor.reset();
+    delay.disabled = false;
+    editor.hidden = true;
+    writeError.hidden = true;
+  }
+
+  async function load(taskId = lookUpTask, refresh = false) {
+    if (!attached() || !element.open || (!refresh && activeRead && taskId === lookUpTask)) return;
+    activeRead?.abort();
+    const request = new AbortController();
+    activeRead = request;
+    if (lookUpTask !== taskId) list.replaceChildren();
+    lookUpTask = taskId;
+    readError.hidden = true;
+    readStatus.hidden = false;
+    readStatus.textContent = '正在读取听音记录…';
+    const isCurrent = () => attached() && element.open && activeRead === request && !request.signal.aborted;
+    try {
+      const { data } = await api(`${endpoint}${query({ task_id: taskId })}`, { signal: request.signal });
+      if (!isCurrent()) return;
+      if (data?.session_id !== sessionId || !Array.isArray(data.items)
+        || (taskId && (data.items.length !== 1 || data.items[0]?.task_id !== taskId))) {
+        throw new Error('听音记录与本次查询不一致，请重新查询。');
+      }
+      readStatus.textContent = `${sessionSourceLabel(data.source)} · 查询时间 ${time(data.as_of)}`;
+      const headings = ['任务', '任务下发', '设备完成回执', '观众听音登记'];
+      if (!admin) headings.push('操作');
+      list.replaceChildren(data.items.length ? table(headings, data.items.map((entry) => [
+        el('div', { class: 'decision-text' }, entry.kind === 'narration' ? '讲解' : '回复',
+          el('div', { class: 'muted small' }, entry.task_id)),
+        time(entry.dispatched_at), time(entry.device_completed_at), observation(entry, admin),
+        ...(!admin ? [button('登记听音', () => select(entry), 'btn-small')] : []),
+      ])) : empty(taskId ? '未找到该任务。' : '本场暂无已下发的回复或讲解。'));
+    } catch (error) {
+      if (!isCurrent() || error.name === 'AbortError') return;
+      readStatus.textContent = list.hasChildNodes() ? '下方为上次读取的记录。' : '';
+      showError(readError, error);
+    } finally {
+      if (activeRead === request) activeRead = null;
+    }
+  }
+
+  async function saveEntry(event) {
+    event.preventDefault();
+    if (!attached() || activeWrite || !selectedTask) return;
+    const payload = { task_id: selectedTask, result: result.value };
+    if (observedAt.value) {
+      const observedDate = new Date(`${observedAt.value}+08:00`);
+      if (!Number.isFinite(+observedDate)) {
+        showError(writeError, new Error('请核对实测时间。'));
+        return;
+      }
+      payload.observed_at = observedDate.toISOString();
+    }
+    if (result.value !== 'not_audible' && delay.value !== '') payload.delay_ms = delay.valueAsNumber;
+    if (device.value.trim()) payload.device_label = device.value.trim();
+    if (note.value.trim()) payload.note = note.value.trim();
+    const fingerprint = JSON.stringify(payload);
+    const key = writeKeys.get(fingerprint) || idempotencyKey();
+    writeKeys.set(fingerprint, key);
+    const request = new AbortController();
+    activeWrite = request;
+    writeError.hidden = true;
+    for (const input of editor.elements) input.disabled = true;
+    save.textContent = '正在保存…';
+    try {
+      await api(endpoint, { method: 'POST', body: payload, signal: request.signal, headers: { 'Idempotency-Key': key } });
+      writeKeys.delete(fingerprint);
+      if (!attached()) return;
+      closeEditor();
+      savedStatus.textContent = '已登记听音结果。';
+      savedStatus.hidden = false;
+      load(lookUpTask, true);
+    } catch (error) {
+      if (error.code === 'idempotency_conflict') writeKeys.delete(fingerprint);
+      if (attached() && error.name !== 'AbortError') showError(writeError, error);
+    } finally {
+      activeWrite = null;
+      for (const input of editor.elements) input.disabled = false;
+      delay.disabled = result.value === 'not_audible';
+      save.textContent = '保存听音登记';
+    }
+  }
+
+  element.addEventListener('toggle', () => {
+    if (element.open) load();
+    else {
+      activeRead?.abort();
+      activeRead = null;
+    }
+  });
+
+  return { element, mount() {
+    const dialog = element.closest('dialog');
+    const content = dialog.querySelector('#dialog-content');
+    const observer = new MutationObserver(disposeIfDetached);
+    observer.observe(content, { childList: true });
+    dialog.addEventListener('close', disposeIfDetached);
+    function disposeIfDetached() {
+      if (attached()) return;
+      activeRead?.abort();
+      activeWrite?.abort();
+      observer.disconnect();
+      dialog.removeEventListener('close', disposeIfDetached);
+    }
+  } };
+}

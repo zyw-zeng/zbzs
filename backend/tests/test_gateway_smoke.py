@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
@@ -71,6 +72,7 @@ def exercise_playback(client, origin, context):
     account = data(send(client, "POST", "/admin/users", admin, {
         "username": "gateway-shop", "workspace_name": "网关联调", "valid_until": "2099-12-31",
     }), 201)
+    web = login(client, "gateway-shop", account["initial_password"], "web")
     credentials = data(send(client, "POST", "/auth/login", payload={
         "username": "gateway-shop", "password": account["initial_password"], "client": "android",
     }))
@@ -105,6 +107,12 @@ def exercise_playback(client, origin, context):
         media = send(client, "GET", media_path, device)
         assert media.status_code == 200 and media.headers["content-type"].startswith("audio/wav")
         assert hashlib.sha256(media.content).hexdigest() == play["payload"]["sha256"]
+        listener_path = f"/reports/sessions/{scene['id']}/listener-checks"
+        observed = data(send(client, "POST", listener_path, web, {"task_id": play["task_id"], "result": "not_audible"}), 201)
+        before = data(send(client, "GET", listener_path, android))
+        before_task, = before["items"]
+        assert before["source"] == "fixture" and before_task["device_completed_at"] is None
+        assert before_task["latest_check"]["id"] == observed["id"]
         identity = {key: play[key] for key in ("session_id", "task_id", "generation", "lease_id")}
         for index, status in enumerate(("accepted", "playing", "completed"), 1):
             stream.send(json.dumps({"v": 1, "type": "playback_ack", **identity, "event_id": str(uuid4()),
@@ -115,6 +123,9 @@ def exercise_playback(client, origin, context):
                 break
             time.sleep(0.02)
         assert traces[0]["task_id"] == play["task_id"] and traces[0]["completed_at"]
+        after_task, = data(send(client, "GET", listener_path, android))["items"]
+        assert datetime.fromisoformat(after_task["device_completed_at"]) == datetime.fromisoformat(traces[0]["completed_at"])
+        assert after_task["latest_check"]["result"] == "not_audible" and after_task["check_count"] == 1
 
 
 def test_https_wss_and_media_through_caddy(tmp_path):
