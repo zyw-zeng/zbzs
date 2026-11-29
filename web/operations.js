@@ -1,4 +1,4 @@
-import { el, button, heading, panel, table, empty, pill } from './ui.js';
+import { el, button, heading, panel, table, empty, pill, datetime } from './ui.js';
 import { showSessionDetail } from './reports.js';
 import { sessionStatusReason } from './session-status-reason.js';
 
@@ -21,6 +21,9 @@ const sourceStates = {
 const deviceStates = { online: ['active', '设备在线'], stale: ['expired', '设备心跳过期'], missing: ['', '设备暂无上报'] };
 const sessionModes = { attended: '值守助播', shadow: '影子模式' };
 const alertSeverities = { error: ['failed', '错误'], warning: ['expired', '警告'] };
+const deliveryStates = {
+  configured: ['', '投递地址已配置'], unconfigured: ['', '未配置通知投递'], invalid: ['expired', '投递配置无效'],
+};
 const playbackAlerts = {
   reply_queue_backlog: { label: '回复队列积压', unit: '个场次', sceneCount: '待发回复', sceneUnit: '条', timeLabel: '最早进入队列' },
   reply_latency_over_budget: { label: '回复起播时延超限', unit: '条任务', sceneCount: '超限回复', sceneUnit: '条', timeLabel: '最近超限起播回执' },
@@ -132,6 +135,19 @@ function alertThresholds(limits) {
       el('li', {}, `同场近 ${window} 分钟内评论源租约、播报租约或设备心跳过期累计达到 ${count(limits.lease_incidents)} 次。`)));
 }
 
+function notificationDelivery(delivery) {
+  if (!delivery || !Object.hasOwn(deliveryStates, delivery.status)) return null;
+  const record = [
+    delivery.last_attempt_at && `最近尝试 ${datetime(delivery.last_attempt_at)}`,
+    delivery.last_delivered_at && `最近接收服务接受 ${datetime(delivery.last_delivered_at)}`,
+  ].filter(Boolean);
+  return el('section', { class: 'surface-body stack small', 'aria-labelledby': 'operations-delivery-title' },
+    el('div', { class: 'actions' }, el('strong', { id: 'operations-delivery-title' }, '通知投递'),
+      badge(deliveryStates, delivery.status)),
+    el('div', {}, `当前告警 · 待投递 ${count(delivery.pending)} · 重试中 ${count(delivery.retrying)} · 接收服务已接受 ${count(delivery.delivered)}`),
+    el('div', { class: 'muted' }, record.length ? `${record.join(' · ')}（北京时间）` : '暂无投递记录。'));
+}
+
 function snapshotPanels(data, openScene, expanded) {
   const summary = data.summary || {};
   const workers = data.workers || [];
@@ -154,7 +170,7 @@ function snapshotPanels(data, openScene, expanded) {
       return el('li', {}, badge(alertSeverities, alert.severity),
         el('span', {}, faultName(alert.code)), el('strong', {}, `${count(alert.count)}${unit}`),
         affectedScenes(alert, kind, openScene, expanded));
-    })) : empty('当前暂无告警。'), alertThresholds(data.alert_limits)));
+    })) : empty('当前暂无告警。'), alertThresholds(data.alert_limits), notificationDelivery(data.notification_delivery)));
   const sessionPanel = panel('场次状态', '显示准备中、进行中、暂停和结束中的场次，最多 30 场。', sessions.length
     ? el('ul', { class: 'operations-sessions' }, sessions.map((session) => sessionRow(session, openScene))) : empty('当前暂无场次记录。'));
   return [metrics, el('div', { class: 'report-grid' }, workerPanel, alertPanel), sessionPanel];

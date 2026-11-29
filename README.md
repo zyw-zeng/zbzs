@@ -165,6 +165,21 @@ Remove-Variable localAdminPassword
 
 展开告警可查看优先排查的场次和本场对应记录，选择「查看场次」打开送音链路及运行异常。当前场次有有效播报租约时，页面显示持有设备的短编号，可与商户的设备管理列表核对。
 
+### 运维告警投递
+
+在试点实例的 `.env` 中设置 `ZBZS_OPS_ALERT_WEBHOOK_URL`，指向运维控制的 HTTPS 接收服务。接收服务需要 Bearer 凭据时，设置 `ZBZS_OPS_ALERT_WEBHOOK_TOKEN`。启用前先迁移数据库，然后在 `backend` 目录沿用试点的 `$python` 和同一份 `.env` 预览。
+
+```powershell
+& $python -m app.launch --env-file .env run notify_operations
+& $python -m app.launch --env-file .env run notify_operations --deliver --watch
+```
+
+第一条只读并按类别打印当前告警数量。第二条默认每 15 秒扫描，在独立的终端或运维进程中运行，worker 停止时仍可读取数据库并投递失联告警。运行期间数据库暂时不可用时，会记录诊断并在下一轮重试。需要单轮投递时省略 `--watch`。持续投递可用 `--interval-seconds` 设置 5 至 300 秒，前台进程可用 Ctrl+C 退出。
+
+接收服务按 `Idempotency-Key` 去重，同一告警在重试时沿用原键。后台「通知投递」显示当前告警的待投递、重试中和接收服务已接受数量。接收返回 2xx 后才记为接受。用试点接收服务及其值班通知核对触达。[告警投递验收](docs/field-acceptance.zh-CN.md#5-验证运维告警投递)
+
+### 按期限清理
+
 在受信任的运行主机使用正式试点的 `.env`。清理需要明确的 `ZBZS_DATABASE_URL`。清理音频还要求 `ZBZS_MEDIA_DIR` 指向 API 和 worker 共用的专用目录。按获准留存期替换下面示例数字，先预演并核对结果，再按需执行同一命令并加 `--apply`。
 
 ```powershell

@@ -10,12 +10,14 @@ from sqlalchemy import and_, case, func, select
 from .contracts import success
 from .db import as_utc, utc_now
 from .models import Workspace
+from .ops_alert_config import delivery_status
+from .ops_alert_state import delivery_snapshot
 from .playback_latency import recent_slow_replies
 from .runtime import Db, OCCUPIED, OPEN_TASKS, SIGNAL_TIMEOUT, stamp
 from .runtime_contracts import WAITING_TASKS, safe_status_reason_code
 from .runtime_models import CommentEvent, DeviceSignal, LiveIncident, LiveSession, PlaybackReceipt, PlaybackTask, RuntimeWorker
 from .security import Principal, require_admin
-from .worker_health import WORKER_STALE_AFTER
+from .worker_health import WORKER_STALE_AFTER, fresh_worker_capabilities
 
 
 operations_router = APIRouter()
@@ -53,7 +55,7 @@ def worker_snapshot(db, now):
         "id": worker.id, "started_at": stamp(worker.started_at), "seen_at": stamp(worker.seen_at),
         "stopped_at": stamp(worker.stopped_at),
         "status": ("stopped" if worker.stopped_at else
-                   "online" if as_utc(worker.seen_at) > now - WORKER_STALE_AFTER else "stale"),
+                   "online" if now - WORKER_STALE_AFTER < as_utc(worker.seen_at) <= now else "stale"),
         "tts_configured": worker.tts_configured, "model_configured": worker.model_configured,
     } for worker in workers]
 
@@ -250,13 +252,15 @@ def admin_operations(request: Request, db: Db, _actor: Admin, limit: int = Query
     workers = worker_snapshot(db, now)
     summary = summary_snapshot(db, now)
     alerts = []
-    if source_mode == "configured" and not any(worker["status"] == "online" for worker in workers):
+    if source_mode == "configured" and not fresh_worker_capabilities(db, now)[0]:
         alerts.append({"code": "worker_not_online", "severity": "error", "count": 1})
     alerts.extend({"code": code, "severity": "warning", "count": summary[code]}
                   for code in FAULT_GROUPS if summary[code])
     queues, findings = operational_alerts(db, now)
     alerts.extend(alert_details(db, now, findings))
+    notification_status = delivery_status(dev_mode=state.settings.dev_mode, source_configured=source_mode == "configured")
     return success(request, {
         "as_of": stamp(now), "source_mode": source_mode, "workers": workers, "summary": summary,
         "sessions": session_snapshot(db, now, limit, queues, findings), "alerts": alerts, "alert_limits": ALERT_LIMITS,
+        "notification_delivery": delivery_snapshot(db, now, status=notification_status),
     }, headers={"Cache-Control": "private, no-store"})
