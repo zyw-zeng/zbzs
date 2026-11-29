@@ -154,7 +154,7 @@ internal fun liveStartReadinessLines(status: (String) -> String?, authorizationP
 
 internal fun liveStartDeviceProblem(attended: Boolean, connected: Boolean, usbVerified: Boolean): String? = when {
     !attended -> null
+    !usbVerified -> "请按设备页提示完成 USB 麦克风回送测试。"
     !connected -> "请在设备页连接设备通道。"
-    !usbVerified -> "请在设备页完成 USB 麦克风回送测试。"
     else -> null
 }

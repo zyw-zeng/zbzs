@@ -719,6 +719,9 @@ internal class PlaybackService : Service() {
         private var runningService: PlaybackService? = null
         private fun parseTime(value: String) = runCatching { Instant.parse(value).toEpochMilli() }.getOrNull()
 
+        // Activity calls this on the main looper, before offering a local recording test.
+        fun channelOpenOrStarting(): Boolean = PlaybackStatus.running || startup.hasPending()
+
         fun start(context: Context, deviceId: String, scope: LoginScope, stopVersion: Int): Boolean {
             if (!AppState.api.isCurrent(scope) || scope.installationRevoked ||
                 stopVersion != PlaybackStatus.stopVersion.get()) return false

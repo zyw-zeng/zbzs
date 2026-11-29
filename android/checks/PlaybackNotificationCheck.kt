@@ -5,6 +5,22 @@ fun main() {
     check("连接" in connecting.summary)
     val usb = playbackNotificationContent(connected = true, usbReady = false, armed = false, leaseReady = false)
     check("USB" in usb.summary && "回送" in usb.detail)
+    val usbPaused = checkNotNull(playbackSceneNotice("paused", "usb_unavailable"))
+    for (hint in listOf(usb.detail, usbPaused.detail)) {
+        val ordered = listOf("关闭设备通道", "释放麦克风", "验证 USB 麦克风回送", "重新连接", "手动恢复")
+        check(ordered.zipWithNext().all { (first, next) -> hint.indexOf(first) in 0 until hint.indexOf(next) })
+    }
+
+    fun step(open: Boolean, connected: Boolean, verified: Boolean, canConnect: Boolean = true) =
+        usbRecoveryStep(channelOpen = open, connected = connected, usbVerified = verified, canConnect = canConnect)
+    check(step(true, true, false) == UsbRecoveryStep.CLOSE_CHANNEL)
+    check(step(true, false, false) == UsbRecoveryStep.CLOSE_CHANNEL)
+    check(step(false, false, false) == UsbRecoveryStep.VERIFY_LOOPBACK)
+    check(step(false, false, true) == UsbRecoveryStep.CONNECT_CHANNEL)
+    check(step(true, false, true) == UsbRecoveryStep.CONNECTING)
+    check(step(true, true, true) == UsbRecoveryStep.READY)
+    check(step(false, false, true, canConnect = false) == UsbRecoveryStep.OFFLINE_CHECK)
+    check(step(false, false, false, canConnect = false) == UsbRecoveryStep.OFFLINE_CHECK)
     val waiting = playbackNotificationContent(connected = true, usbReady = true, armed = false, leaseReady = true)
     check("手动" in waiting.detail)
     check(playbackNotificationContent(true, true, false, false, PLAYBACK_USB_CHECK) == waiting)

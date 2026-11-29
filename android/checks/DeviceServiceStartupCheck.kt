@@ -7,8 +7,11 @@ fun main() {
     val originalLogin = TestLogin("merchant")
     val replacementLogin = TestLogin("merchant")
 
+    check(!launches.hasPending())
     val stopped = launches.request(originalLogin, "device-A", 2)
+    check(launches.hasPending())
     check(launches.take(stopped.ticket, originalLogin, 3) == null)
+    check(!launches.hasPending())
 
     val signedOut = launches.request(originalLogin, "device-A", 3)
     check(launches.take(signedOut.ticket, null, 3) == null)
@@ -31,6 +34,7 @@ fun main() {
 
     val cancelled = launches.request(replacementLogin, "device-C", 3)
     launches.cancel()
+    check(!launches.hasPending())
     val manualRetry = launches.request(replacementLogin, "device-C", 4)
     check(launches.take(cancelled.ticket, replacementLogin, 4) == null)
     check(launches.take(manualRetry.ticket, replacementLogin, 4) === manualRetry)

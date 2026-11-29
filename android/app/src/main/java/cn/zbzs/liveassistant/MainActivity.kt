@@ -105,6 +105,8 @@ class MainActivity : Activity() {
     private var currentSceneStatus = CurrentSceneStatus()
     private var liveViewEpoch = 0
     private var routeStatus: TextView? = null
+    private var refreshDeviceActions: ((Boolean) -> Unit)? = null
+    private var deviceConnectionRequest: DeviceConnectionRequest? = null
     private var commentPanel: LinearLayout? = null
     private var recentComments: List<RecentComment>? = null
     private var commentRequest = 0
@@ -266,6 +268,7 @@ class MainActivity : Activity() {
         currentSceneStatus = currentSceneStatus.awaitingRead()
         cancelVoicePreview("已停止试听。")
         cancelLoopback()
+        deviceConnectionRequest = null
         trialAllowed = false
         usb.stop()
         super.onStop()
@@ -318,6 +321,7 @@ class MainActivity : Activity() {
         playbackWaiting = null
         playbackReceipt = null
         routeStatus = null
+        refreshDeviceActions = null
         commentPanel = null
         voicePreviewStatus = null
         voicePreviewButton = null
@@ -1449,16 +1453,31 @@ class MainActivity : Activity() {
             routeStatus = description("")
             deviceStatus = description("")
             if (loggedIn && deviceId.isNotEmpty()) description("设备编号  ${deviceId.takeLast(8)}")
-            description("检查 USB 扬声器和麦克风。首次接入请试播，并用另一台设备确认直播收音。")
-            if (loggedIn) action("登记设备并连接") {
-                if (showRevokedInstallation()) return@action
-                if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
-                    != PackageManager.PERMISSION_GRANTED) {
-                    requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), NOTIFICATION_PERMISSION)
-                } else connectDevice()
-            }.isEnabled = !busy && !api.installationRevoked
-            action("用 USB 试播测试音", false) {
-                if (PlaybackStatus.running) {
+            val instruction = description("").apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+            fun step(channelOpen: Boolean, verified: Boolean) =
+                usbRecoveryStep(channelOpen, PlaybackStatus.connected, verified, loggedIn && !api.installationRevoked)
+            var shownStep: UsbRecoveryStep? = null
+            val next = action("", alwaysEnabled = true) {
+                val current = step(deviceChannelOpen(), verifiedUsb())
+                if (current != shownStep) {
+                    updateStatus()
+                    return@action
+                }
+                when (current) {
+                    UsbRecoveryStep.CLOSE_CHANNEL -> stopDeviceChannelAndTests()
+                    UsbRecoveryStep.VERIFY_LOOPBACK, UsbRecoveryStep.OFFLINE_CHECK -> requestUsbLoopback()
+                    UsbRecoveryStep.CONNECT_CHANNEL -> requestDeviceConnection()
+                    UsbRecoveryStep.CONNECTING, UsbRecoveryStep.READY -> updateStatus()
+                }
+            }
+            val retest = action("重新验证 USB 麦克风回送", false) { requestUsbLoopback() }
+            val channelCheck = action("仅连接设备通道检查", false) {
+                if (step(deviceChannelOpen(), verifiedUsb()) == UsbRecoveryStep.VERIFY_LOOPBACK) {
+                    requestDeviceConnection(requireVerifiedUsb = false)
+                } else updateStatus()
+            }
+            val trial = action("用 USB 试播测试音", false) {
+                if (deviceChannelOpen()) {
                     failure = "请先关闭设备通道，再进行独立试播。"
                     render()
                 } else {
@@ -1469,23 +1488,44 @@ class MainActivity : Activity() {
                     }
                 }
             }
-            action("验证 USB 麦克风回送", false) {
-                if (PlaybackStatus.running) {
-                    failure = "请先关闭设备通道，并让抖音释放麦克风后再验证。"
-                    render()
-                } else if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                    requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), RECORD_PERMISSION)
-                } else verifyUsbLoopback()
-            }
-            action(if (loggedIn) "停止测试并关闭设备通道" else "停止测试", false, alwaysEnabled = true) {
-                cancelLoopback()
-                trialAllowed = false
-                usb.stop()
-                PlaybackService.stop()
-                notice = "已请求停止本机送音"
-                render()
+            val stop = action("停止测试", false, alwaysEnabled = true) { stopDeviceChannelAndTests() }
+            refreshDeviceActions = { verified ->
+                val channelOpen = deviceChannelOpen()
+                val recovery = step(channelOpen, verified)
+                shownStep = recovery
+                if (instruction.text != recovery.instruction) instruction.text = recovery.instruction
+                next.visibility = if (recovery.action == null) View.GONE else View.VISIBLE
+                next.text = recovery.action.orEmpty()
+                next.isEnabled = !busy || recovery == UsbRecoveryStep.CLOSE_CHANNEL
+                retest.visibility = if (recovery == UsbRecoveryStep.CONNECT_CHANNEL) View.VISIBLE else View.GONE
+                channelCheck.visibility = if (recovery == UsbRecoveryStep.VERIFY_LOOPBACK) View.VISIBLE else View.GONE
+                trial.visibility = if (channelOpen) View.GONE else View.VISIBLE
+                stop.visibility = if (recovery == UsbRecoveryStep.CLOSE_CHANNEL) View.GONE else View.VISIBLE
+                stop.text = if (channelOpen) "关闭设备通道" else "停止测试"
             }
         }
+    }
+
+    private fun deviceChannelOpen(): Boolean = PlaybackService.channelOpenOrStarting() ||
+        deviceConnectionRequest?.let { api.isCurrent(it.scope) && it.stopVersion == PlaybackStatus.stopVersion.get() } == true
+
+    private fun stopDeviceChannelAndTests() {
+        deviceConnectionRequest = null
+        cancelLoopback()
+        trialAllowed = false
+        usb.stop()
+        PlaybackService.stop()
+        notice = "已请求停止本机送音"
+        render()
+    }
+
+    private fun requestUsbLoopback() {
+        if (deviceChannelOpen()) {
+            failure = "请先关闭设备通道，并确认抖音已释放麦克风后再验证。"
+            render()
+        } else if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), RECORD_PERMISSION)
+        } else verifyUsbLoopback()
     }
 
     private fun accountPage(page: LinearLayout) {
@@ -1951,20 +1991,54 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun connectDevice() {
-        if (showRevokedInstallation()) return
-        val scope = api.loginScope ?: return
+    private fun requestDeviceConnection(requireVerifiedUsb: Boolean = true) {
+        if (!loggedIn || currentPage != "设备" || busy || deviceChannelOpen() ||
+            requireVerifiedUsb && !verifiedUsb() || showRevokedInstallation()) return
+        val scope = api.loginScope?.takeIf(foregroundAuth::ownsLogin) ?: return
         val visit = foregroundAuth.foregroundVisit ?: return
-        val stopVersion = PlaybackStatus.stopVersion.get()
-        submit({ api.registerInstallation(scope) }) {
-            if (!api.isCurrent(scope)) return@submit
-            val deviceChanged = deviceId.isNotEmpty() && deviceId != it
-            deviceId = it
-            val stillVisible = foregroundAuth.foregroundVisit == visit
-            if (!api.installationRevoked && stopVersion == PlaybackStatus.stopVersion.get()) {
+        val request = DeviceConnectionRequest(scope, visit, PlaybackStatus.stopVersion.get(), requireVerifiedUsb)
+        deviceConnectionRequest = request
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+            != PackageManager.PERMISSION_GRANTED) {
+            updateStatus()
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), NOTIFICATION_PERMISSION)
+        } else connectDevice(request)
+    }
+
+    private fun deviceConnectionVisible(request: DeviceConnectionRequest): Boolean =
+        loggedIn && currentPage == "设备" && foregroundAuth.foregroundVisit == request.visit &&
+            foregroundAuth.ownsLogin(request.scope) && api.isCurrent(request.scope) &&
+            request.stopVersion == PlaybackStatus.stopVersion.get()
+
+    private fun connectDevice(request: DeviceConnectionRequest) {
+        if (deviceConnectionRequest !== request) return
+        if (busy || !deviceConnectionVisible(request) || PlaybackService.channelOpenOrStarting() ||
+            request.requireVerifiedUsb && !verifiedUsb() || api.installationRevoked) {
+            deviceConnectionRequest = null
+            updateStatus()
+            return
+        }
+        submit({ runCatching { api.registerInstallation(request.scope) } }) { response ->
+            if (deviceConnectionRequest === request) deviceConnectionRequest = null
+            val id = response.getOrElse { error ->
+                if (foregroundAuth.ownsLogin(request.scope)) handleError(error)
+                render()
+                return@submit
+            }
+            if (!api.isCurrent(request.scope)) {
+                render()
+                return@submit
+            }
+            val deviceChanged = deviceId.isNotEmpty() && deviceId != id
+            deviceId = id
+            val stillVisible = deviceConnectionVisible(request)
+            if (!api.installationRevoked && request.stopVersion == PlaybackStatus.stopVersion.get()) {
                 if (!stillVisible) {
                     notice = "设备已登记。请返回设备页重新点击「登记设备并连接」。"
-                } else if (!PlaybackService.start(this, deviceId, scope, stopVersion)) {
+                } else if (request.requireVerifiedUsb && !verifiedUsb()) {
+                    notice = "设备已登记。USB 回送待验证，完成后请重新连接。"
+                } else if (!PlaybackService.channelOpenOrStarting() &&
+                    !PlaybackService.start(this, deviceId, request.scope, request.stopVersion)) {
                     failure = "设备通道暂未启动。请在设备页重试。"
                 }
             }
@@ -2142,8 +2216,8 @@ class MainActivity : Activity() {
         val devicePageVisible = if (loggedIn) currentPage == "设备" else localDiagnostics
         if (busy || !devicePageVisible || foregroundAuth.foregroundVisit == null ||
             checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
-        if (PlaybackStatus.running) {
-            failure = "请先关闭设备通道，并让抖音释放麦克风后再验证。"
+        if (deviceChannelOpen()) {
+            failure = "请先关闭设备通道，并确认抖音已释放麦克风后再验证。"
             render()
             return
         }
@@ -3537,9 +3611,11 @@ class MainActivity : Activity() {
     private fun updateStatus() {
         deviceStatus?.text = if (api.installationRevoked) INSTALLATION_REVOKED_MESSAGE else PlaybackStatus.description
         val route = usb.route()
+        val usbVerified = VerifiedRoute.matches(route)
         routeStatus?.text = "USB 输出  ${route.label.ifEmpty { "未检测到" }}\nUSB 麦克风  " +
             (route.input?.productName?.toString() ?: "未检测到") +
-            "\n回送测试  " + if (VerifiedRoute.matches(route)) "已通过" else "待验证"
+            "\n回送测试  " + if (usbVerified) "已通过" else "待验证"
+        refreshDeviceActions?.invoke(usbVerified)
         val active = session
         val phase = active?.text("status").orEmpty()
         val now = SystemClock.elapsedRealtime()
@@ -3606,7 +3682,7 @@ class MainActivity : Activity() {
 
     private fun startDeviceProblem(attended: Boolean): String? {
         val connected = deviceId.isNotEmpty() && PlaybackStatus.connected
-        return liveStartDeviceProblem(attended, connected, attended && connected && verifiedUsb())
+        return liveStartDeviceProblem(attended, connected, attended && verifiedUsb())
     }
 
     private fun showRevokedInstallation(): Boolean {
@@ -3776,6 +3852,7 @@ class MainActivity : Activity() {
         transferDialog?.dismiss()
         loggedIn = false
         foregroundAuth.useLogin(null)
+        deviceConnectionRequest = null
         listenerWrites.clear()
         checkedQualification = null
         passwordValue = ""
@@ -3817,7 +3894,7 @@ class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, results)
-        if (requestCode == NOTIFICATION_PERMISSION) connectDevice()
+        if (requestCode == NOTIFICATION_PERMISSION) deviceConnectionRequest?.let(::connectDevice)
         if (requestCode == RECORD_PERMISSION) {
             if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) verifyUsbLoopback()
             else {
@@ -3946,6 +4023,8 @@ class MainActivity : Activity() {
         }
     }
     private data class ActionKey(val signature: String, val value: String)
+    private data class DeviceConnectionRequest(val scope: LoginScope, val visit: Long, val stopVersion: Int,
+                                               val requireVerifiedUsb: Boolean)
     private data class ListenerCheckDialog(val dialog: AlertDialog, val close: () -> Unit)
     private data class PasswordChangeAttempt(val failure: PasswordChangeFailure?, val loginEnded: Boolean)
     private data class VoicePreviewRequest(val voiceId: String, val userId: String, val workspaceId: String, val origin: String,

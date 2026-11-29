@@ -43,7 +43,7 @@ internal fun sceneActivationResultMayArm(requested: LocalSceneIdentity, generati
 internal data class SceneRecoveryGuidance(val reason: String, val check: String)
 
 private const val CHECK_SOURCE = "在抖音核对所选房间的直播状态，请管理员检查评论源连接。"
-private const val CHECK_DEVICE = "在设备页连接设备通道并验证 USB 回送，再检查开播条件。"
+private const val CHECK_DEVICE = "在「设备」核对通道连接和 USB 回送。如需复测，请按设备页提示操作。通道就绪后回到直播页手动恢复。"
 internal const val CHECK_AUDIO_FOCUS = "结束通话或关闭占用音频的应用后，回到直播页核对场次和设备，再手动恢复。"
 private const val CHECK_AUTHORIZATION = "请管理员核对商户有效期、所选房间的授权及当前模式。"
 internal const val CHECK_DEFAULT_VOICE = "先在「我的」同步配置，再在「回复」选择并保存可用的默认音色。"
@@ -58,8 +58,8 @@ private val sceneRecoveryReasons = mapOf(
     "device_reconnected" to SceneRecoveryGuidance("设备通道已重连", CHECK_DEVICE),
     "device_heartbeat_timeout" to SceneRecoveryGuidance("设备心跳超时", CHECK_DEVICE),
     "device_disconnected" to SceneRecoveryGuidance("设备通道已断开", CHECK_DEVICE),
-    "usb_unavailable" to SceneRecoveryGuidance("USB 音频暂不可用", CHECK_DEVICE),
-    "device_route_unavailable" to SceneRecoveryGuidance("设备音频路由不可用", CHECK_DEVICE),
+    "usb_unavailable" to SceneRecoveryGuidance("USB 音频暂不可用", USB_RECOVERY_GUIDANCE),
+    "device_route_unavailable" to SceneRecoveryGuidance("设备音频路由不可用", USB_RECOVERY_GUIDANCE),
     "source_lease_expired" to SceneRecoveryGuidance("评论源租约已过期", CHECK_SOURCE),
     "source_disconnected" to SceneRecoveryGuidance("评论源已断开", CHECK_SOURCE),
     "source_ended" to SceneRecoveryGuidance("评论源报告直播已结束", "请在抖音核对。如已结束，结束本场助播，重新开播后再准备场次。"),

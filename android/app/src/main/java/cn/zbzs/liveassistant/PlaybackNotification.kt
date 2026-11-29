@@ -6,8 +6,7 @@ internal val PLAYBACK_LINK_LOST = PlaybackNotice("设备通道已断开 · 已�
     "请检查网络和设备通道，重新连接后核对场次并手动恢复。")
 internal val PLAYBACK_LOGIN_CHECK = PlaybackNotice("设备通道暂不可用",
     "请打开直播助手核对登录和网络状态。")
-internal val PLAYBACK_USB_CHECK = PlaybackNotice("USB 回送待验证",
-    "请打开设备页检查 USB 连接并完成回送测试。")
+internal val PLAYBACK_USB_CHECK = PlaybackNotice("USB 回送待验证", USB_RECOVERY_GUIDANCE)
 internal val PLAYBACK_LEASE_EXPIRED = PlaybackNotice("播放租约已到期 · 已停声",
     "请打开直播页核对场次和设备状态，再手动恢复。")
 internal val PLAYBACK_STOP_REVIEW = PlaybackNotice("本机已停止送音",

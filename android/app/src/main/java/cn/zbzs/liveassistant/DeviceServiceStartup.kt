@@ -8,6 +8,8 @@ internal class DeviceServiceStartup<Scope : Any> {
 
     private var pending: Launch<Scope>? = null
 
+    fun hasPending(): Boolean = pending != null
+
     fun request(scope: Scope, deviceId: String, stopVersion: Int): Launch<Scope> =
         Launch(UUID.randomUUID().toString(), scope, deviceId, stopVersion).also { pending = it }
 

@@ -1,5 +1,27 @@
 package cn.zbzs.liveassistant
 
+internal const val USB_RECOVERY_GUIDANCE =
+    "在设备页先关闭设备通道。确认抖音已释放麦克风后，验证 USB 麦克风回送，再重新连接。回到直播页完成开播检查并手动恢复。"
+
+internal enum class UsbRecoveryStep(val instruction: String, val action: String? = null) {
+    CLOSE_CHANNEL("设备通道仍开启或正在连接。关闭后，请确认抖音已释放麦克风，再验证 USB 回送。", "关闭设备通道"),
+    VERIFY_LOOPBACK("请检查 USB 接线并确认抖音已释放麦克风，再验证回送。", "验证 USB 麦克风回送"),
+    CONNECT_CHANNEL("USB 回送已通过。连接设备通道后，回到直播页手动开始或恢复。", "登记设备并连接"),
+    CONNECTING("正在连接设备通道。连接就绪后，回到直播页核对场次。"),
+    READY("设备通道已连接，USB 回送已通过。回到直播页完成检查并手动操作。"),
+    OFFLINE_CHECK("离线 USB 自检。验证回送前，请确认抖音已释放麦克风。", "验证 USB 麦克风回送"),
+}
+
+internal fun usbRecoveryStep(channelOpen: Boolean, connected: Boolean, usbVerified: Boolean,
+                             canConnect: Boolean): UsbRecoveryStep = when {
+    channelOpen && (!usbVerified || !canConnect) -> UsbRecoveryStep.CLOSE_CHANNEL
+    channelOpen && !connected -> UsbRecoveryStep.CONNECTING
+    channelOpen -> UsbRecoveryStep.READY
+    !canConnect -> UsbRecoveryStep.OFFLINE_CHECK
+    !usbVerified -> UsbRecoveryStep.VERIFY_LOOPBACK
+    else -> UsbRecoveryStep.CONNECT_CHANNEL
+}
+
 internal class UsbLoopbackVerification {
     class Attempt internal constructor(val ports: Pair<Int, Int>?)
 

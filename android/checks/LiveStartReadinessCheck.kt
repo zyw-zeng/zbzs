@@ -39,6 +39,7 @@ fun main() {
     check(liveStartDeviceProblem(attended = true, connected = true, usbVerified = true) == null)
     check(liveStartDeviceProblem(attended = true, connected = false, usbVerified = true)?.contains("设备通道") == true)
     check(liveStartDeviceProblem(attended = true, connected = true, usbVerified = false)?.contains("USB") == true)
+    check(liveStartDeviceProblem(attended = true, connected = false, usbVerified = false)?.contains("USB") == true)
     val login = Any()
     val choice = login to "room-b"
     check(selectedLiveRoomId(listOf("room-a", "room-b"), "room-a", login, choice) == "room-b")
