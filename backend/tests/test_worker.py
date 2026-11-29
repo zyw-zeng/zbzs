@@ -16,6 +16,7 @@ from app.adapters.minimax import AudioResult
 from app.config import Settings
 from app.db import utc_now
 from app.main import create_app
+from app.provision import main as provision_command
 from app.runtime_models import CommentEvent, DeviceSignal, LiveIncident, LiveSession, PlaybackTask
 from test_runtime import PREFIX, data, login, send
 
@@ -78,7 +79,7 @@ def candidate(message_id, source_at, text=QUESTION):
     return CommentCandidate(text, message_id, source_at, utc_now(), PLATFORM_SESSION_ID, True)
 
 
-@pytest.mark.parametrize("ending", ["stop", "usb_loss", "platform_rollover"])
+@pytest.mark.parametrize("ending", ["stop", "usb_loss", "platform_rollover", "authorization_revoke"])
 def test_real_source_worker_gates_and_cancels_playback(real_source_client, ending):
     client = real_source_client
     android, device, session_id = provision(client)
@@ -136,7 +137,7 @@ def test_real_source_worker_gates_and_cancels_playback(real_source_client, endin
             delivered = db.get(PlaybackTask, task_id)
             assert delivered.created_at <= delivered.generation_started_at <= delivered.audio_ready_at <= delivered.dispatched_at
 
-        if ending == "platform_rollover":
+        if ending in {"platform_rollover", "authorization_revoke"}:
             identity = {key: play[key] for key in ("session_id", "task_id", "generation", "lease_id")}
             for sequence, status in enumerate(("accepted", "playing"), 1):
                 stream.send_json({"v": 1, "type": "playback_ack", **identity, "event_id": str(uuid4()),
@@ -158,9 +159,15 @@ def test_real_source_worker_gates_and_cancels_playback(real_source_client, endin
         elif ending == "usb_loss":
             stream.send_json({"v": 1, "type": "route_status", "payload": {"usb_ready": False}})
             expected = "paused"
-        else:
+        elif ending == "platform_rollover":
             assert not worker.maintain_source(sessions, subscription, "987654322")
             expected = "idle"
+        else:
+            assert provision_command([
+                "room-revoke", "--actor", "platform-admin", "--workspace", "worker-merchant",
+                "--room-key", ROOM_KEY, "--authorization-ref", "REVOKE-TEST",
+            ], settings=state.settings) == 0
+            expected = "stopping"
         cancel = stream.receive_json()
         assert cancel["type"] == "cancel"
         assert cancel["payload"]["status"] == expected
@@ -178,12 +185,23 @@ def test_real_source_worker_gates_and_cancels_playback(real_source_client, endin
         with sessions() as db:
             assert db.get(PlaybackTask, task_id).status == "stopped"
             assert db.get(PlaybackTask, late.task_id).status == "stopped"
+            if ending == "authorization_revoke":
+                live = db.get(LiveSession, session_id)
+                assert live.source_owner is None and live.source_expires_at is None
+                incident = db.scalar(select(LiveIncident).where(LiveIncident.session_id == session_id,
+                                                                 LiveIncident.code == "authorization_revoked"))
+                assert incident is not None
         assert not (state.runtime_media / f"{late.task_id}.wav").exists()
 
-        if ending == "stop":
+        if ending in {"stop", "authorization_revoke"}:
             stream.send_json({"v": 1, "type": "stop_ack", "session_id": session_id, "generation": cancel["generation"]})
             assert stream.receive_json()["payload"]["status"] == "ended"
-            assert data(send(client, "GET", path, android))["stop_confirmation"] == "device_ack"
+            ended = data(send(client, "GET", path, android))
+            assert ended["stop_confirmation"] == "device_ack"
+            if ending == "authorization_revoke":
+                assert send(client, "POST", "/app/sessions", android, {
+                    "room_id": ended["room_id"], "device_id": ended["device_id"], "mode": "shadow",
+                }).status_code == 403
 
 
 def test_source_reader_processes_online_comment_then_offline(real_source_client):

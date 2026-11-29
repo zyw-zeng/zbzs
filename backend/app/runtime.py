@@ -423,7 +423,8 @@ def media_directory():
     return Path(os.getenv("ZBZS_MEDIA_DIR", Path(__file__).resolve().parents[1] / "data" / "media")).resolve()
 
 
-def invalidate_live_access(db, workspace_id, user_id=None, auth_session_id=None, reason="access_revoked", valid_until=None):
+def invalidate_live_access(db, workspace_id, user_id=None, auth_session_id=None, reason="access_revoked", valid_until=None,
+                           *, room_key=None):
     now = datetime.now(UTC)
     if workspace_id is None:
         return
@@ -432,6 +433,8 @@ def invalidate_live_access(db, workspace_id, user_id=None, auth_session_id=None,
         filters.append(LiveSession.user_id == user_id)
     if auth_session_id is not None:
         filters.append(LiveSession.controller_session_id == auth_session_id)
+    if room_key is not None:
+        filters.append(LiveSession.platform_room_key == room_key)
     rows = db.scalars(select(LiveSession).where(*filters).with_for_update())
     for row in rows:
         if valid_until and utc(valid_until) > now and (not row.lease_expires_at or utc(row.lease_expires_at) <= utc(valid_until)):

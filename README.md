@@ -14,7 +14,7 @@ $python = '.\.venv\Scripts\python.exe'
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
-在 `.env` 填写 PostgreSQL 连接串、至少 32 字节的稳定签名密钥和下游服务地址及密钥。初次建立平台管理员时填写账号和至少 12 个字符的密码。配置专用媒体目录，API 和 worker 共用数据库及媒体路径。建议限制 `.env` 的文件访问权限。Git 已忽略实例配置，版本库只保留[空白配置样例](backend/.env.example)。
+在 `.env` 填写 PostgreSQL 连接串、至少 32 字节的稳定签名密钥和下游服务地址及密钥。初次建立平台管理员时填写账号和至少 12 个字符的密码。API 和 worker 共用数据库及专用媒体目录。Windows 试点的媒体目录使用较短的绝对路径，例如 `D:\zbzs-media`，为语音临时文件名留出长度。建议限制 `.env` 的文件访问权限。Git 已忽略实例配置，版本库只保留[空白配置样例](backend/.env.example)。
 
 启动器读取 UTF-8 的 `KEY=value` 配置，每个 `ZBZS_*` 键写一次。文件内的键覆盖当前进程的同名环境变量，`KEY=` 也会覆盖。未列出的键从当前环境继承。`$VAR` 和 `${VAR}` 在值中保持原样。使用实例专用 `.env`，让启动、维护和现场预检共用一份配置。
 
@@ -55,6 +55,15 @@ $voiceId = '替换为获准使用的 MiniMax 音色 ID'
 ```
 
 现场按[验收清单](docs/field-acceptance.zh-CN.md)分别检查房间权限、真实评论、Android USB 和独立观众听音。
+
+如需停止授权范围内某个房间，使用同一个实例的 `.env` 撤销该工作区的房间授权。撤权阻止再次开场，并使当前场次的评论采集和播报失效。管理员可在该商户的「管理记录」查看房间和审批编号。
+
+```powershell
+$revokeApproval = '替换为撤权审批编号'
+& $python -m app.launch --env-file .env run provision room-revoke --actor $actor --workspace $workspace --room-key $roomKey --authorization-ref $revokeApproval
+```
+
+重新获准后用 `room-grant` 加 `--restore-revoked` 录入新审批编号和有效期。恢复的房间默认只观察评论，确有相应许可时分别开启播报或外部模型。商户在 Android 重新开场。
 
 ## 启动本地联调
 

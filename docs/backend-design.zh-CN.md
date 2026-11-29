@@ -72,7 +72,7 @@ backend/
 
 - **开发联调。** douyinLive v2.3.2 用于获准的真实房间，后端只调用其公开的下游接口。采集服务使用独立 Bearer 凭据，监听范围为本机或容器私网。
 - **生产入口。** 依据批准的账号、事件、自动语音、外部 AI/TTS 数据用途与留存条款选择来源。官方互动工具和授权服务商均通过同一适配器契约接入。平台数据授权和产品登录分别校验。
-- **撤权。** 停止接收、取消等待的语音，并触发当前场次停声或结束。旧事件和媒体按授权停用及清理策略处理。
+- **撤权。** 运维用 `room-revoke` 按工作区和房间录入撤权审批。同一事务撤销授权及关联场次的来源租约、播放租约和等待任务，保留历史和管理员审计。重复撤权沿用原记录。获准恢复时用 `room-grant --restore-revoked` 提供新审批，默认只开放影子观察，原场次须重新开场。[操作步骤](../README.md#接入已授权的房间)
 
 [抖音互动工具接入指南](https://developer.open-douyin.com/docs/resource/zh-CN/live-interactive-tools/introduction/interactive-tools-guide) · [抖音直播玩法云接入指南](https://developer.open-douyin.com/docs/resource/zh-CN/interaction/develop/douyincloud/guide)
 

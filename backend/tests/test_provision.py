@@ -5,7 +5,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import Settings
-from app.db import Base, as_utc, create_engine_for, utc_now
+from app.db import Base, as_utc, create_engine_for
 from app.models import AuditEvent, Membership, RoomGrant, User, VoiceProfile, Workspace
 from app.provision import main
 
@@ -31,6 +31,11 @@ def operator_database(tmp_path):
 def grant_args(days=20, workspace="tenant-shop", reference="APPROVAL-100"):
     return ["room-grant", "--workspace", workspace, "--actor", "ops-admin", "--room-key", "123456789",
             "--authorization-ref", reference, "--valid-until", str(date.today() + timedelta(days=days))]
+
+
+def revoke_args(room_key="123456789", reference="APPROVAL-STOP"):
+    return ["room-revoke", "--workspace", "tenant-shop", "--actor", "ops-admin", "--room-key", room_key,
+            "--authorization-ref", reference]
 
 
 def test_grant_keeps_identity_and_audits_explicit_authorization(operator_database, capsys):
@@ -65,23 +70,38 @@ def test_grant_keeps_identity_and_audits_explicit_authorization(operator_databas
 
 
 def test_revoked_grant_requires_explicit_restoration_and_actor_must_be_admin(operator_database):
-    settings, engine, _ = operator_database
+    settings, engine, ids = operator_database
     args = grant_args()
     assert main(["tenant-shop" if value == "ops-admin" else value for value in args], settings=settings) == 2
     with Session(engine) as db:
         assert db.scalar(select(RoomGrant)) is None
         assert db.scalar(select(AuditEvent)) is None
-    assert main(args, settings=settings) == 0
+    assert main(revoke_args(), settings=settings) == 2
+    assert main(args + ["--allow-playback", "--allow-model"], settings=settings) == 0
+    assert main(["tenant-shop" if value == "ops-admin" else value for value in revoke_args()], settings=settings) == 2
+    assert main(revoke_args(reference="https://example.invalid/private"), settings=settings) == 2
+    assert main(revoke_args(), settings=settings) == 0
     with Session(engine) as db:
         grant = db.scalar(select(RoomGrant))
-        grant.revoked_at = utc_now()
-        db.commit()
+        revoked_at = grant.revoked_at
+        assert revoked_at is not None
+        event = db.scalar(select(AuditEvent).where(AuditEvent.action == "operator_revoke_room"))
+        assert event.actor_id == ids["admin"] and event.target_id == ids["merchant"]
+        assert event.changes["record_id"] == grant.id and event.changes["authorization_ref"] == "APPROVAL-STOP"
+        assert event.changes["room_key"] == grant.room_key
+    assert main(revoke_args(), settings=settings) == 0
+    with Session(engine) as db:
+        assert db.scalar(select(RoomGrant)).revoked_at == revoked_at
+        assert len(list(db.scalars(select(AuditEvent).where(AuditEvent.action == "operator_revoke_room")))) == 1
     assert main(grant_args(reference="APPROVAL-NEW"), settings=settings) == 2
+    for used_reference in ("APPROVAL-100", "APPROVAL-STOP"):
+        assert main(grant_args(reference=used_reference) + ["--restore-revoked"], settings=settings) == 2
     with Session(engine) as db:
         assert db.scalar(select(RoomGrant)).revoked_at is not None
     assert main(grant_args(reference="APPROVAL-NEW") + ["--restore-revoked"], settings=settings) == 0
     with Session(engine) as db:
-        assert db.scalar(select(RoomGrant)).revoked_at is None
+        grant = db.scalar(select(RoomGrant))
+        assert grant.revoked_at is None and not grant.allow_playback and not grant.allow_model
 
 
 def test_voice_updates_label_without_rebinding_existing_or_reenabling(operator_database, capsys):
