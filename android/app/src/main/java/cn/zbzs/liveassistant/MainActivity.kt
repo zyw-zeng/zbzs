@@ -76,6 +76,7 @@ class MainActivity : Activity() {
     private var passwordValue = ""
     private var currentActionKey: ActionKey? = null
     private var draftKey: String? = null
+    private var faqWithdrawKey: ActionKey? = null
     private var createSessionKey: ActionKey? = null
     private var deviceStatus: TextView? = null
     private var sessionStatus: TextView? = null
@@ -389,17 +390,21 @@ class MainActivity : Activity() {
                 editingFaq = ""
                 draft = null
                 draftKey = null
+                faqWithdrawKey = null
                 render()
             } else submit({ api.call("GET", "faq/$id") }) { item ->
                 editingFaq = id
                 draft = FaqDraft(item.data.text("question"), item.data.text("answer"), item.etag)
                 draftKey = null
+                faqWithdrawKey = null
+                updateFaqList(item.data)
                 render()
             }
         }
         val activeFaq = faqs.firstOrNull { it.text("id") == editingFaq }
-        if (activeFaq != null && !activeFaq.isNull("published_revision")) {
-            faqCard.description("已发布版本 ${activeFaq.optInt("published_revision")}")
+        if (activeFaq != null) {
+            val published = activeFaq.optInt("published_revision")
+            faqCard.description(if (published > 0) "已发布版本 $published" else "尚无已发布版本")
         }
         val question = faqCard.field("问题", draft?.question.orEmpty(), "观众常问的问题")
         val answer = faqCard.field("回复", draft?.answer.orEmpty(), "已确认可播报的答复", lines = 4)
@@ -409,7 +414,9 @@ class MainActivity : Activity() {
                 draft = previous.copy(question = question.text.toString(), answer = answer.text.toString())
                 submit({ api.call("GET", "faq/$editingFaq") }) { newest ->
                     draft = draft?.copy(etag = newest.etag, needsRefresh = false)
-                    notice = "已换用最新版本。请核对你的内容后再发布。"
+                    faqWithdrawKey = null
+                    updateFaqList(newest.data)
+                    notice = "已读取最新版本，保留了当前填写。请核对后再操作。"
                     render()
                 }
             }
@@ -435,6 +442,16 @@ class MainActivity : Activity() {
                 render()
             } else {
                 saveFaq(entered)
+            }
+        }
+        if (activeFaq != null && activeFaq.optInt("published_revision") > 0 &&
+            previous?.etag != null && !previous.needsRefresh) {
+            faqCard.action("撤回已发布版本", false) {
+                val entered = previous.copy(question = question.text.toString(), answer = answer.text.toString())
+                val id = activeFaq.text("id")
+                confirm("撤回已发布问答", "撤回后，这个版本将停止用于播报。已保存的草稿和当前填写会保留。") {
+                    withdrawFaq(id, entered)
+                }
             }
         }
 
@@ -995,13 +1012,34 @@ class MainActivity : Activity() {
             editingFaq = savedId
             draft = input.copy(etag = current.etag)
             draftKey = null
-            api.call("POST", "faq/$savedId/publish", json(), etag = current.etag
+            val published = api.call("POST", "faq/$savedId/publish", json(), etag = current.etag
                 ?: throw IOException("服务器未返回问答版本"), idempotencyKey = key)
+            draft = input.copy(etag = published.etag, needsRefresh = published.etag == null)
             faqs = collection("faq")
         }) {
             notice = "问答已发布并同步"
             render()
         }
+    }
+
+    private fun withdrawFaq(id: String, entered: FaqDraft) {
+        val etag = entered.etag ?: return
+        draft = entered
+        val signature = "$id:$etag"
+        val key = faqWithdrawKey?.takeIf { it.signature == signature }?.value
+            ?: UUID.randomUUID().toString().also { faqWithdrawKey = ActionKey(signature, it) }
+        submit({ api.call("POST", "faq/$id/withdraw", json(), etag = etag, idempotencyKey = key) }) { result ->
+            faqWithdrawKey = null
+            draft = entered.copy(etag = result.etag, needsRefresh = result.etag == null)
+            updateFaqList(result.data)
+            notice = "已撤回发布，草稿和当前填写已保留。"
+            render()
+        }
+    }
+
+    private fun updateFaqList(item: JSONObject) {
+        val id = item.text("id")
+        faqs = faqs.map { if (it.text("id") == id) item else it }
     }
 
     private fun connectDevice() {
@@ -1499,6 +1537,7 @@ class MainActivity : Activity() {
 
     private fun commentReasonLabel(reason: String) = when (reason) {
         "faq_match" -> "匹配已发布问答"
+        "faq_withdrawn" -> "已发布问答已撤回"
         "product_fact_match" -> "匹配已发布商品事实"
         "ambiguous_faq" -> "匹配到多条问答"
         "ambiguous_fact" -> "匹配到多条商品事实"
@@ -1637,6 +1676,7 @@ class MainActivity : Activity() {
         narrationRequestKey = null
         currentActionKey = null
         draftKey = null
+        faqWithdrawKey = null
         createSessionKey = null
         selectedRoom = ""
         selectedMode = "shadow"

@@ -128,6 +128,7 @@ class Faq(Base):
     answer: Mapped[str] = mapped_column(Text)
     draft_revision: Mapped[int] = mapped_column(default=1)
     published_revision: Mapped[int | None]
+    publication_epoch: Mapped[int] = mapped_column(default=0, server_default="0")
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 

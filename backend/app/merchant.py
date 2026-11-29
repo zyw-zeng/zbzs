@@ -184,7 +184,10 @@ def faq_data(faq: Faq) -> dict:
 
 
 def faq_tag(faq: Faq) -> str:
-    return f'"faq-draft-{faq.draft_revision}-pub-{faq.published_revision or 0}"'
+    revision = f"faq-draft-{faq.draft_revision}-pub-{faq.published_revision or 0}"
+    if faq.publication_epoch:
+        revision = f"{revision}-epoch-{faq.publication_epoch}"
+    return f'"{revision}"'
 
 
 @router.get("/faq")
@@ -245,13 +248,32 @@ def publish_faq(faq_id: str, request: Request, principal: Principal = Depends(re
         authorized_room(db, faq.room_id, principal.workspace_id)
         if faq.published_revision != faq.draft_revision:
             now = utc_now()
-            db.add(FaqVersion(faq_id=faq.id, revision=faq.draft_revision, workspace_id=faq.workspace_id,
-                              room_id=faq.room_id, question=faq.question, answer=faq.answer, published_at=now))
+            version = db.scalar(select(FaqVersion.id).where(FaqVersion.faq_id == faq.id,
+                                                            FaqVersion.revision == faq.draft_revision))
+            if version is None:
+                db.add(FaqVersion(faq_id=faq.id, revision=faq.draft_revision, workspace_id=faq.workspace_id,
+                                  room_id=faq.room_id, question=faq.question, answer=faq.answer, published_at=now))
             faq.published_revision = faq.draft_revision
-            faq.published_at = now
+            faq.published_at = faq.updated_at = now
         return 200, faq_data(faq), {"ETag": faq_tag(faq), **REDACT_HEADERS}
 
     return idempotent(request, db, principal, f"merchant.publish_faq.{faq_id}",
+                      {"if_match": request.headers.get("if-match")}, mutate)
+
+
+@router.post("/faq/{faq_id}/withdraw")
+def withdraw_faq(faq_id: str, request: Request, principal: Principal = Depends(require_merchant), db: Session = Depends(get_db)):
+    def mutate():
+        faq = owned_row(db, Faq, faq_id, principal.workspace_id, lock=True)
+        require_etag(request, faq_tag(faq), {"current_revision": faq.draft_revision}, "faq_version_conflict")
+        if faq.published_revision is not None:
+            faq.published_revision = None
+            faq.published_at = None
+            faq.publication_epoch += 1
+            faq.updated_at = utc_now()
+        return 200, faq_data(faq), {"ETag": faq_tag(faq), **REDACT_HEADERS}
+
+    return idempotent(request, db, principal, f"merchant.withdraw_faq.{faq_id}",
                       {"if_match": request.headers.get("if-match")}, mutate)
 
 

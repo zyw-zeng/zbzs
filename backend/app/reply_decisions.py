@@ -55,18 +55,19 @@ def fact_reply(fact, published_at, reason: str) -> ReplyDecision:
 
 
 def determine_reply(db, row, text: str, now: datetime) -> ReplyDecision:
-    faqs = list(db.scalars(select(FaqVersion).join(Faq, and_(
+    faqs = db.execute(select(FaqVersion, Faq.publication_epoch).join(Faq, and_(
         Faq.id == FaqVersion.faq_id, Faq.published_revision == FaqVersion.revision,
+        Faq.workspace_id == FaqVersion.workspace_id, Faq.room_id == FaqVersion.room_id,
     )).where(
         FaqVersion.workspace_id == row.workspace_id, FaqVersion.room_id == row.room_id,
         func.lower(FaqVersion.question) == text.casefold(),
-    ).limit(2)))
+    ).limit(2)).all()
     if len(faqs) > 1:
         return ReplyDecision("handoff", "ambiguous_faq")
     if faqs:
-        faq = faqs[0]
+        faq, epoch = faqs[0]
         return ReplyDecision("speak", "faq_match", faq.answer,
-                             {"type": "faq", "id": faq.faq_id, "revision": faq.revision})
+                             {"type": "faq", "id": faq.faq_id, "revision": faq.revision, "publication_epoch": epoch})
 
     question = searchable(text)
     named_products = set()
@@ -128,7 +129,17 @@ def model_question(db, row, text: str, now: datetime):
 
 def is_evidence_current(db, row, comment_id, now: datetime) -> bool:
     evidence = db.scalar(select(CommentEvent.evidence).where(CommentEvent.id == comment_id))
-    if not evidence or evidence.get("type") != "product_fact":
+    if not evidence:
+        return True
+    if evidence.get("type") == "faq":
+        prior_epoch = evidence.get("publication_epoch", 0)
+        current_epoch = db.scalar(select(Faq.publication_epoch).where(
+            Faq.id == evidence.get("id"), Faq.workspace_id == row.workspace_id, Faq.room_id == row.room_id,
+            Faq.published_revision.is_not(None),
+        ))
+        # A normal replacement leaves the older immutable version valid for existing tasks.
+        return type(prior_epoch) is int and current_epoch == prior_epoch
+    if evidence.get("type") != "product_fact":
         return True
     if evidence.get("selector") == "deepseek":
         settings = db.get(WorkspaceSettings, row.workspace_id)

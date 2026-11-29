@@ -157,8 +157,13 @@ def tick(app, token, connection_id, incoming, marker):
                         reason = "narration_changed"
                     else:
                         event = db.get(CommentEvent, running.comment_id)
-                        model_chosen = event and event.evidence and event.evidence.get("selector") == "deepseek"
-                        reason = "model_reply_invalidated" if model_chosen else "product_fact_changed"
+                        evidence = (event.evidence if event else None) or {}
+                        if evidence.get("type") == "faq":
+                            reason = "faq_withdrawn"
+                        elif evidence.get("selector") == "deepseek":
+                            reason = "model_reply_invalidated"
+                        else:
+                            reason = "product_fact_changed"
             if reason:
                 invalidate(db, row, "paused")
                 incident(db, row, reason, now)

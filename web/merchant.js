@@ -221,7 +221,7 @@ export async function renderSettings(container, api, user) {
   async function faqEditor(id) {
     const view = el('div', { class: 'stack' }, empty('正在读取草稿…'));
     showDialog(id ? '编辑常用回复' : '新建常用回复', view);
-    let item, draftTag, draftFingerprint, draftKey, publishKey, publishTag;
+    let item, draftTag, draftFingerprint, draftKey;
     try {
       if (id) ({ data: item, etag: draftTag } = await api(`/faq/${encodeURIComponent(id)}`));
       if (!view.closest('dialog')?.open) return;
@@ -242,19 +242,48 @@ export async function renderSettings(container, api, user) {
     const feedback = notice('');
     feedback.hidden = true;
     const published = el('div');
-    const publish = button('发布已保存的回复', () => run(publish, error, publishDraft));
+    const publish = button('发布已保存的回复', () => act(publish, () => changePublication('publish')));
+    const withdraw = button('撤回发布', () => {
+      confirming = true;
+      confirmationTitle.textContent = `撤回已发布版本 ${item.published_revision}？`;
+      error.hidden = feedback.hidden = true;
+      updateActions();
+      cancelWithdraw.focus();
+    }, 'btn-danger');
+    const confirmWithdraw = button('确认撤回', () => act(confirmWithdraw, () => changePublication('withdraw')), 'btn-danger');
+    const cancelWithdraw = button('取消撤回', () => {
+      confirming = false;
+      updateActions();
+      withdraw.focus();
+    });
+    const confirmationTitle = el('strong');
+    const confirmation = el('div', { class: 'notice stack', hidden: true },
+      confirmationTitle, el('p', {}, '撤回后，这条回复不再自动播报。已保存的草稿和当前输入都会保留。'),
+      el('div', { class: 'actions' }, cancelWithdraw, confirmWithdraw));
     const form = el('form', { class: 'form' }, field('适用直播间', room), field('问题', question), field('答复', answer),
-      published, error, feedback, el('div', { class: 'actions' }, save, publish));
+      published, error, feedback, el('div', { class: 'actions' }, save, publish, withdraw), confirmation);
     view.replaceChildren(form);
+    const publicationKeys = new Map();
+    let processing = false;
+    let confirming = false;
+
+    function updateActions() {
+      room.disabled = Boolean(item?.id);
+      publish.hidden = !item?.id;
+      withdraw.hidden = item?.published_revision == null;
+      confirmation.hidden = !confirming;
+      save.disabled = publish.disabled = withdraw.disabled = processing || confirming;
+      confirmWithdraw.disabled = cancelWithdraw.disabled = processing;
+    }
 
     function drawPublished() {
-      publish.hidden = !item?.id;
+      updateActions();
       const draftIsPublished = item?.draft_revision === item?.published_revision;
       const questionText = item?.published_question ?? (draftIsPublished ? item?.question : null);
       const answerText = item?.published_answer ?? (draftIsPublished ? item?.answer : null);
       published.replaceChildren(item?.published_revision != null ? el('div', { class: 'notice' },
         el('strong', {}, `已发布版本 ${item.published_revision}`), questionText && el('p', {}, questionText), answerText && el('p', {}, answerText))
-        : el('p', { class: 'muted small' }, '发布前，系统保留当前生效的问答配置。'));
+        : el('p', { class: 'muted small' }, '当前未发布。保存草稿后可发布。'));
     }
 
     async function readLatest() {
@@ -265,53 +294,59 @@ export async function renderSettings(container, api, user) {
     async function conflict(error) {
       if (error.status !== 412) throw error;
       await readLatest();
-      throw new Error(`草稿已在另一端更新至第 ${item.draft_revision} 版，本次输入已保留。服务器问题为「${item.question}」，答复为「${item.answer}」。请核对后再保存或发布。`);
+      const publication = item.published_revision == null ? '当前未发布' : `已发布版本 ${item.published_revision}`;
+      throw new Error(`另一端更新了这条回复。当前草稿第 ${item.draft_revision} 版，${publication}。本次输入已保留。服务器问题为「${item.question}」，答复为「${item.answer}」。请核对后再操作。`);
     }
 
-    async function publishDraft() {
-      if (question.value.trim() !== item.question || answer.value.trim() !== item.answer) throw new Error('请先保存当前编辑内容，再发布回复。');
+    async function act(control, execute) {
+      await run(control, error, async () => {
+        processing = true;
+        feedback.hidden = true;
+        updateActions();
+        try { await execute(); }
+        catch (failure) { await conflict(failure); }
+        finally { processing = confirming = false; }
+      });
+      updateActions();
+    }
+
+    async function applyChange(response, label) {
+      item = response.data;
+      if (response.etag) draftTag = response.etag;
+      else await readLatest();
+      drawPublished();
+      feedback.textContent = label;
+      feedback.hidden = false;
+      await loadFaq();
+    }
+
+    async function changePublication(action) {
+      if (action === 'publish' && (question.value.trim() !== item.question || answer.value.trim() !== item.answer)) {
+        throw new Error('请先保存当前编辑内容，再发布回复。');
+      }
       if (!draftTag) throw new Error('缺少草稿版本，请重新打开该条回复。');
-      if (save.disabled) return;
-      feedback.hidden = true;
-      try {
-        if (publishTag !== draftTag) { publishTag = draftTag; publishKey = idempotencyKey(); }
-        const response = await api(`/faq/${encodeURIComponent(item.id)}/publish`, {
-          method: 'POST', headers: { 'If-Match': draftTag, 'Idempotency-Key': publishKey },
-        });
-        item = response.data;
-        if (response.etag) draftTag = response.etag;
-        else await readLatest();
-        drawPublished();
-        feedback.textContent = '回复已发布，之后生成的回复会使用此版本。';
-        feedback.hidden = false;
-        await loadFaq();
-      } catch (error) { await conflict(error); }
+      const fingerprint = `${action}:${draftTag}`;
+      if (!publicationKeys.has(fingerprint)) publicationKeys.set(fingerprint, idempotencyKey());
+      const response = await api(`/faq/${encodeURIComponent(item.id)}/${action}`, {
+        method: 'POST', headers: { 'If-Match': draftTag, 'Idempotency-Key': publicationKeys.get(fingerprint) },
+      });
+      publicationKeys.delete(fingerprint);
+      await applyChange(response, action === 'publish' ? '回复已发布，之后生成的回复会使用此版本。' : '已撤回发布。草稿和当前输入已保留。');
     }
 
     form.addEventListener('submit', (event) => {
       event.preventDefault();
-      if (publish.disabled) return;
-      run(save, error, async () => {
+      act(save, async () => {
         const body = { question: question.value.trim(), answer: answer.value.trim() };
         if (!body.question || !body.answer) throw new Error('请填写问题和答复。');
-        feedback.hidden = true;
-        try {
-          if (item?.id && !draftTag) throw new Error('缺少草稿版本，请重新打开该条回复。');
-          const createBody = { room_id: room.value, ...body };
-          const next = JSON.stringify(createBody);
-          if (next !== draftFingerprint) { draftFingerprint = next; draftKey = idempotencyKey(); }
-          const response = item?.id
-            ? await api(`/faq/${encodeURIComponent(item.id)}`, { method: 'PATCH', body, headers: { 'If-Match': draftTag } })
-            : await api('/faq', { method: 'POST', body: createBody, headers: { 'Idempotency-Key': draftKey } });
-          item = response.data;
-          room.disabled = true;
-          if (response.etag) draftTag = response.etag;
-          else await readLatest();
-          drawPublished();
-          feedback.textContent = `草稿第 ${item.draft_revision} 版已保存。`;
-          feedback.hidden = false;
-          await loadFaq();
-        } catch (error) { await conflict(error); }
+        if (item?.id && !draftTag) throw new Error('缺少草稿版本，请重新打开该条回复。');
+        const createBody = { room_id: room.value, ...body };
+        const next = JSON.stringify(createBody);
+        if (next !== draftFingerprint) { draftFingerprint = next; draftKey = idempotencyKey(); }
+        const response = item?.id
+          ? await api(`/faq/${encodeURIComponent(item.id)}`, { method: 'PATCH', body, headers: { 'If-Match': draftTag } })
+          : await api('/faq', { method: 'POST', body: createBody, headers: { 'Idempotency-Key': draftKey } });
+        await applyChange(response, `草稿第 ${response.data.draft_revision} 版已保存。`);
       });
     });
     drawPublished();

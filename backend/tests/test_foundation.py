@@ -2,11 +2,12 @@ from datetime import UTC, date, datetime, time, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 
 from app import accounts, runtime_reports, security
 from app.config import Settings
 from app.main import create_app
-from app.models import Entitlement, Membership, Workspace
+from app.models import Entitlement, FaqVersion, Membership, Workspace
 
 
 PREFIX = "/api/v1/live"
@@ -100,6 +101,55 @@ def test_shared_settings_and_faq_require_current_versions(client):
                      {"Idempotency-Key": "publish-faq-2", "If-Match": faq.headers["etag"]})
     assert published.status_code == 200, published.text
     assert published.json()["data"]["published_revision"] == faq.json()["data"]["draft_revision"]
+
+
+def test_withdrawing_shared_faq_preserves_draft_and_fences_old_etag(client):
+    admin = login(client, "test_admin", "Test-only-pass-123")["access_token"]
+    _, _, account = onboard(client, admin, "shared_faq")
+    _, _, other_account = onboard(client, admin, "foreign_faq")
+    web = login(client, account["username"], account["initial_password"])["access_token"]
+    android = login(client, account["username"], account["initial_password"], "android")["access_token"]
+    other = login(client, other_account["username"], other_account["initial_password"])["access_token"]
+    room = call(client, "POST", "/rooms", web, {"Idempotency-Key": "room"},
+                json={"room_key": "demo-room", "label": "授权房间"}).json()["data"]
+    faq = call(client, "POST", "/faq", web, {"Idempotency-Key": "faq"},
+               json={"room_id": room["id"], "question": "怎样收纳？", "answer": "收纳时先折叠。"})
+    path = f"/faq/{faq.json()['data']['id']}"
+
+    def operate(action, actor, key, etag=None):
+        headers = {"Idempotency-Key": key}
+        if etag is not None:
+            headers["If-Match"] = etag
+        return call(client, "POST", f"{path}/{action}", actor, headers, json={})
+
+    published = operate("publish", web, "publish", faq.headers["ETag"])
+    assert published.status_code == 200, published.text
+    before = published.headers["ETag"]
+    assert operate("withdraw", android, "without-tag").status_code == 428
+    assert operate("withdraw", other, "cross-tenant", before).status_code == 404
+    assert operate("withdraw", android, "stale", faq.headers["ETag"]).status_code == 412
+
+    withdrawn = operate("withdraw", android, "withdraw", before)
+    assert withdrawn.status_code == 200, withdrawn.text
+    saved = withdrawn.json()["data"]
+    assert saved["published_revision"] is None and saved["published_at"] is None
+    assert saved["answer"] == "收纳时先折叠。" and saved["draft_revision"] == 1
+    next_tag = withdrawn.headers["ETag"]
+    assert next_tag != before
+    assert call(client, "GET", path, web).json()["data"] == saved
+    assert call(client, "POST", f"{path}/withdraw", android, {"If-Match": next_tag}).status_code == 428
+    repeated = operate("withdraw", android, "withdraw", before)
+    assert repeated.headers["Idempotency-Replayed"] == "true" and repeated.headers["ETag"] == next_tag
+    assert operate("withdraw", web, "already-withdrawn", next_tag).headers["ETag"] == next_tag
+
+    republished = operate("publish", web, "same-draft", next_tag)
+    assert republished.status_code == 200, republished.text
+    assert republished.json()["data"]["published_revision"] == 1
+    assert republished.headers["ETag"] != before
+    assert operate("withdraw", android, "obsolete", before).status_code == 412
+    with client.app.state.session_factory() as db:
+        versions = db.scalars(select(FaqVersion).where(FaqVersion.faq_id == saved["id"])).all()
+        assert [(row.revision, row.answer) for row in versions] == [(1, "收纳时先折叠。")]
 
 
 def test_foreign_room_and_device_are_inaccessible_before_lease(client):
