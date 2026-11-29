@@ -22,7 +22,7 @@ from .config import (
 )
 from .db import as_utc, create_engine_for, utc_now
 from .faq_audio import FaqAudioKey, read_faq_audio
-from .models import Entitlement, Installation, WorkspaceSettings
+from .models import Entitlement, Installation, RoomGrant, WorkspaceSettings
 from .narration_audio import NarrationAudioKey, read_narration_audio
 from .narration_runtime import MAX_NARRATION_MS, NARRATION_ORIGIN, current_task_content, disable_narration, enabled_voice
 from .provider_usage import lock_provider_workspace, reserve_provider_call
@@ -76,19 +76,43 @@ def claim_source(sessions):
         return Subscription(row.id, row.generation, row.source_owner, row.platform_room_key)
 
 
+def expired_scene_authorization(now):
+    return or_(
+        select(Entitlement.workspace_id).where(
+            Entitlement.workspace_id == LiveSession.workspace_id, Entitlement.valid_until <= now,
+        ).exists(),
+        select(RoomGrant.id).where(
+            RoomGrant.workspace_id == LiveSession.workspace_id, RoomGrant.platform == "douyin",
+            RoomGrant.room_key == LiveSession.platform_room_key, RoomGrant.valid_until <= now,
+        ).exists(),
+    )
+
+
 def reconcile_expired_stops(sessions):
     with worker_transaction(sessions) as db:
         now = utc_now()
         # Keep the existing occupied-scene index eligible as old histories grow.
         rows = db.scalars(select(LiveSession).where(
-            occupied, LiveSession.status == "stopping",
-            or_(LiveSession.lease_expires_at.is_(None), LiveSession.lease_expires_at <= now),
-            or_(LiveSession.transfer_ready_at.is_(None), LiveSession.transfer_ready_at <= now),
+            occupied, or_(
+                and_(LiveSession.status == "stopping",
+                     or_(LiveSession.lease_expires_at.is_(None), LiveSession.lease_expires_at <= now),
+                     or_(LiveSession.transfer_ready_at.is_(None), LiveSession.transfer_ready_at <= now)),
+                and_(LiveSession.status.in_(("starting", "active", "paused")), expired_scene_authorization(now)),
+            ),
         ).order_by(LiveSession.lease_expires_at.asc().nulls_first(), LiveSession.id)
             .limit(STOP_RECONCILIATION_BATCH_SIZE).with_for_update(skip_locked=True)).all()
         now = utc_now()
+        candidates = [row.id for row in rows if row.status != "stopping"]
+        # Recheck after taking scene locks to see any renewal committed during selection.
+        expired = set(db.scalars(select(LiveSession.id).where(
+            LiveSession.id.in_(candidates), expired_scene_authorization(now),
+        ))) if candidates else set()
         for row in rows:
-            finish_stop(row, now)
+            if row.status == "stopping":
+                finish_stop(row, now)
+            elif row.id in expired:
+                request_scene_stop(db, row, now, reason="authorization_revoked")
+                incident(db, row, "authorization_revoked", now)
 
 
 def owned_row(db, subscription):
