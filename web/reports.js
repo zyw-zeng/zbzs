@@ -38,6 +38,7 @@ const incidentLabels = {
 const counts = new Intl.NumberFormat('zh-CN');
 const number = (value) => value == null ? '—' : counts.format(value);
 const reportRefreshInterval = 60_000;
+const reportReadDeadline = 15_000;
 const maxDashboardPage = 100;
 const latencyColumns = ['来源', '回复任务', '有效样本', '过期且无起播回执', 'P50（毫秒）', 'P95（毫秒）'];
 const latencyDescription = '从服务端收到评论算到收到设备的开始送音回执。观众侧听音需独立核对。';
@@ -413,6 +414,7 @@ export async function renderReports(container, api, mode, { overview = false, us
   let snapshotTime = null;
   let pending = null;
   let reading = false;
+  let activeRead;
   let filterReading = false;
   let filterChoices = new Map();
   let timer;
@@ -503,8 +505,18 @@ export async function renderReports(container, api, mode, { overview = false, us
     }
   }
 
-  function dashboard(selection, limit, cursor) {
-    return api(`${prefix}/dashboard${query({ ...selection, limit, cursor, overview: overview || undefined })}`);
+  async function dashboard(selection, limit, cursor) {
+    const controller = new AbortController();
+    activeRead = controller;
+    const requestSignal = AbortSignal.any([signal, controller.signal, AbortSignal.timeout(reportReadDeadline)]);
+    try {
+      return await api(`${prefix}/dashboard${query({ ...selection, limit, cursor, overview: overview || undefined })}`,
+        { signal: requestSignal });
+    } catch (error) {
+      throw requestSignal.reason ?? error;
+    } finally {
+      if (activeRead === controller) activeRead = undefined;
+    }
   }
 
   function setReading(value) {
@@ -571,11 +583,14 @@ export async function renderReports(container, api, mode, { overview = false, us
           refreshWarning.hidden = true;
         } catch (error) {
           if (!isAttached() || generation !== sequence || error.name === 'AbortError') continue;
+          const timedOut = error.name === 'TimeoutError';
           if (shownScope === key) {
-            refreshWarning.textContent = `刷新报表失败，仍显示上次成功读取的快照。${message(error)}`;
+            refreshWarning.textContent = timedOut
+              ? '刷新报表超时，仍显示上次成功读取的快照。'
+              : `刷新报表失败，仍显示上次成功读取的快照。${message(error)}`;
             refreshWarning.hidden = false;
           } else {
-            metrics.replaceChildren(loadError(error, () => load()));
+            metrics.replaceChildren(loadError(timedOut ? new Error('读取报表超时，请重试。') : error, () => load()));
             for (const section of reportSections) section.replaceChildren(empty('暂时无可用数据。'));
           }
         }
@@ -599,7 +614,7 @@ export async function renderReports(container, api, mode, { overview = false, us
       drawSessions(data.sessions, selection, true);
     } catch (error) {
       if (isAttached() && generation === sequence && error.name !== 'AbortError') {
-        pageError.textContent = message(error);
+        pageError.textContent = error.name === 'TimeoutError' ? '读取更多场次超时，请重试。' : message(error);
         pageError.hidden = false;
       }
     } finally {
@@ -642,6 +657,7 @@ export async function renderReports(container, api, mode, { overview = false, us
   }
 
   function changeFilters() {
+    activeRead?.abort();
     selectedUser = scope.disabled ? selectedUser : scope.value;
     diagnostics?.filterChanged();
     load();
