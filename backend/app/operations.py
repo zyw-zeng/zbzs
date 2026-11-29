@@ -9,7 +9,7 @@ from sqlalchemy import and_, func, select
 
 from .contracts import success
 from .db import as_utc, utc_now
-from .models import Workspace
+from .models import Installation, Workspace
 from .ops_alert_config import delivery_status, load_renewal_time
 from .ops_alert_state import count_due_renewals, delivery_snapshot
 from .playback_latency import recent_slow_replies
@@ -46,6 +46,10 @@ FAULT_GROUPS = {
     ),
 }
 FAULT_CODES = tuple(code for codes in FAULT_GROUPS.values() for code in codes)
+UNREVOKED_SIGNAL_INSTALLATION = and_(
+    Installation.id == DeviceSignal.device_id, Installation.workspace_id == DeviceSignal.workspace_id,
+    Installation.revoked_at.is_(None),
+)
 
 
 def worker_snapshot(db, now):
@@ -72,7 +76,7 @@ def recent_faults(now, codes=FAULT_CODES):
 
 def summary_snapshot(db, now, fault_alerts):
     active = select(func.count()).select_from(LiveSession).where(LiveSession.status == "active")
-    devices = select(func.count()).select_from(DeviceSignal).where(
+    devices = select(func.count()).select_from(DeviceSignal).join(Installation, UNREVOKED_SIGNAL_INSTALLATION).where(
         DeviceSignal.seen_at > now - SIGNAL_TIMEOUT, DeviceSignal.seen_at <= now,
     )
     waiting = select(func.count()).select_from(PlaybackTask).join(LiveSession, LiveSession.id == PlaybackTask.session_id).where(
@@ -222,11 +226,14 @@ def session_snapshot(db, now, limit, queues, operational_findings):
     playback = current_playback_rows(scope, now).subquery()
     rows = db.execute(select(
         LiveSession, Workspace.name, DeviceSignal.seen_at, DeviceSignal.usb_ready,
+        Installation.id.is_not(None), Installation.revoked_at,
         playback.c.scene_id.is_not(None), playback.c.kind, playback.c.status,
     ).select_from(visible).join(LiveSession, LiveSession.id == visible.c.id)
         .join(Workspace, Workspace.id == LiveSession.workspace_id)
         .outerjoin(DeviceSignal, and_(DeviceSignal.device_id == LiveSession.device_id,
                                      DeviceSignal.workspace_id == LiveSession.workspace_id))
+        .outerjoin(Installation, and_(Installation.id == LiveSession.device_id,
+                                     Installation.workspace_id == LiveSession.workspace_id))
         .outerjoin(playback, playback.c.scene_id == LiveSession.id).order_by(*ordering)).all()
     if not rows:
         return []
@@ -243,10 +250,14 @@ def session_snapshot(db, now, limit, queues, operational_findings):
 
     result = []
     second = timedelta(seconds=1)
-    for row, workspace_name, seen_at, usb_ready, available, current_kind, current_status in rows:
+    for row, workspace_name, seen_at, usb_ready, installed, revoked_at, available, current_kind, current_status in rows:
         seen = as_utc(seen_at) if seen_at is not None else None
-        device_state = ("missing" if seen is None else
-                        "online" if now - SIGNAL_TIMEOUT < seen <= now else "stale")
+        if revoked_at is not None:
+            device_state = "revoked"
+        elif seen is None:
+            device_state = "missing"
+        else:
+            device_state = "online" if installed and now - SIGNAL_TIMEOUT < seen <= now else "stale"
         task = tasks.get(row.id)
         fault = faults.get(row.id)
         waiting, oldest = queues.get(row.id, (0, None))

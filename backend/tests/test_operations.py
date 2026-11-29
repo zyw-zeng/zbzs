@@ -1,13 +1,15 @@
 from datetime import datetime, timedelta
+from threading import Event
 from uuid import uuid4
 
 from sqlalchemy import select
 
-from app import operations, runtime_reports
+from app import operations, runtime_reports, runtime_stream, worker
 from app.db import utc_now
 from app.models import Installation, RoomGrant
 from app.runtime_models import CommentEvent, DeviceSignal, LiveIncident, LiveSession, PlaybackReceipt, PlaybackTask
-from test_runtime import data, login, send
+from test_audio_readiness import open_room
+from test_runtime import PREFIX, data, login, send
 from test_worker import PLATFORM_SESSION_ID, provision, real_source_client
 
 
@@ -86,6 +88,83 @@ def test_merchant_device_snapshot_uses_current_workspace_and_fresh_signal(real_s
         assert "no-store" in response.headers["Cache-Control"]
     assert data(send(client, "GET", path, other_web))["online_devices"] == 1
     assert data(send(client, "GET", "/reports/summary?range_days=30", web))["online_devices"] == 2
+
+
+def test_operations_excludes_revoked_installation_before_old_socket_cleanup(real_source_client, monkeypatch):
+    client = real_source_client
+    admin = admin_token(client)
+    _, web, android, room_id = open_room(client, admin, "ops-revoked-signal")
+    sessions = client.app.state.session_factory
+
+    def register(label):
+        installation = data(send(client, "POST", "/app/installations", android,
+                                 {"installation_id": str(uuid4()), "label": label}), 201)
+        token = data(send(client, "POST", f"/app/installations/{installation['id']}/token", android))["device_token"]
+        return installation["id"], token
+
+    original_id, original_token = register("原设备")
+    _, spare_token = register("备用设备")
+    scene = data(send(client, "POST", "/app/sessions", android,
+                      {"room_id": room_id, "device_id": original_id, "mode": "attended"}), 201)
+    scene_id = scene["id"]
+    stop_socket_checks = Event()
+    resume_socket_checks = Event()
+    tick = runtime_stream.tick
+
+    def delayed_tick(app, token, *args, **kwargs):
+        if token == original_token and stop_socket_checks.is_set():
+            assert resume_socket_checks.wait(8)
+        return tick(app, token, *args, **kwargs)
+
+    monkeypatch.setattr(runtime_stream, "tick", delayed_tick)
+
+    def connect(token):
+        return client.websocket_connect(PREFIX + "/devices/stream", headers={"Authorization": f"Bearer {token}"})
+
+    def scene_view(snapshot):
+        return next(item for item in snapshot["sessions"] if item["id"] == scene_id)
+
+    heartbeat = {"v": 1, "type": "heartbeat", "payload": {"usb_ready": True, "route": "private-local-route"}}
+    with connect(original_token) as original, connect(spare_token) as spare:
+        for stream in (original, spare):
+            stream.send_json({**heartbeat, "type": "hello"})
+            assert stream.receive_json()["payload"]["status"] == "idle"
+        data(send(client, "POST", f"/app/sessions/{scene_id}/controls", android,
+                  {"action": "start", "expected_generation": 0}), 202)
+        assert original.receive_json()["payload"]["status"] == "starting"
+        subscription = worker.claim_source(sessions)
+        assert worker.maintain_source(sessions, subscription, PLATFORM_SESSION_ID)
+        assert original.receive_json()["payload"]["status"] == "active"
+        original.send_json(heartbeat)
+        spare.send_json(heartbeat)
+        assert original.receive_json()["type"] == "lease"
+        assert spare.receive_json()["type"] == "heartbeat_ack"
+        before = data(send(client, "GET", PATH, admin))
+        assert before["summary"]["online_devices"] == 2
+        assert scene_view(before)["device_state"] == "online" and scene_view(before)["usb_ready"]
+
+        stop_socket_checks.set()
+        try:
+            revoke = data(send(client, "POST", f"/app/installations/{original_id}/revoke", web, {"reason": "设备遗失"}))
+            assert revoke["status"] == "revoked" and not revoke["usb_ready"]
+            response = send(client, "GET", PATH, admin)
+            after = data(response)
+            assert after["summary"]["online_devices"] == data(send(client, "GET", "/reports/device-status", web))["online_devices"] == 1
+            revoked_scene = scene_view(after)
+            assert revoked_scene["status"] == "stopping" and revoked_scene["status_reason_code"] == "installation_revoked"
+            assert revoked_scene["device_state"] == "revoked" and not revoked_scene["usb_ready"]
+            assert not revoked_scene["playback_available"] and revoked_scene["lease_holder_code"] is None
+            assert revoked_scene["device_seen_at"] == scene_view(before)["device_seen_at"]
+            assert "private-local-route" not in response.text
+
+            with sessions() as db:
+                db.delete(db.get(DeviceSignal, original_id))
+                db.commit()
+            without_signal = scene_view(data(send(client, "GET", PATH, admin)))
+            assert without_signal["device_state"] == "revoked" and not without_signal["usb_ready"]
+            assert without_signal["device_seen_at"] is None
+        finally:
+            resume_socket_checks.set()
 
 
 def test_operations_keeps_source_health_independent_of_comments_and_redacts_details(real_source_client, monkeypatch):

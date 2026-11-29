@@ -19,7 +19,9 @@ const sourceStates = {
   connected: ['active', '评论源已连接'], starting: ['starting', '正在连接评论源'], expired: ['expired', '评论源租约已过期'],
   inactive: ['', '评论源未连接'], fixture: ['', '本地联调源'],
 };
-const deviceStates = { online: ['active', '设备在线'], stale: ['expired', '设备心跳过期'], missing: ['', '设备暂无上报'] };
+const deviceStates = {
+  online: ['active', '设备在线'], stale: ['expired', '设备心跳过期'], missing: ['', '设备暂无上报'], revoked: ['disabled', '设备已停用'],
+};
 const sessionModes = { attended: '值守助播', shadow: '影子模式' };
 const alertSeverities = { error: ['failed', '错误'], warning: ['expired', '警告'] };
 const deliveryStates = {
