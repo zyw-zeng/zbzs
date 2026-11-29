@@ -14,4 +14,12 @@
 
 ## 早期技术方案
 
-[Android 离线 USB-TTS 演示计划](plans/2026-11-27-android-offline-usb-tts-demo.md)来自原提交 `84146d5`。当时的方案使用 Java、Android 本地 TTS 和 USB CDC 发送音频。当前的 UAC 播放和 CDC 控制分工见[后端详细设计](../backend-design.zh-CN.md)。
+当前实现与现场验收依据见[后端详细设计](../backend-design.zh-CN.md)和[现场联调与验收](../field-acceptance.zh-CN.md)。下表记录各项功能最初的设计和验证过程。
+
+| 资料 | 来源与内容 |
+| --- | --- |
+| [手机 USB 送音验证指南](plans/usb-phone-audio-validation.zh-CN.md) | 早期 `outbound-demo` 工程。记录手机识别 USB 设备、采集 USB 麦克风和验证送音的方法 |
+| [Android 离线 USB-TTS 演示计划](plans/2026-11-27-android-offline-usb-tts-demo.md) | 原提交 `84146d5`。Java、Android 本地 TTS、USB CDC 送音和本机回环 |
+| [Android 离线弹幕闭环方案](plans/2026-11-27-android-offline-comment-loop.zh-CN.md) | 早期 `local-assistant` 工程。记录模拟弹幕、本地回复、播放状态和模拟器联调 |
+| Android 助播首版方案（[HTML](plans/android-assistant-initial/android-live-assistant-plan.zh-CN.html) · [Markdown](plans/android-assistant-initial/android-live-assistant-plan.zh-CN.md)） | Personal AI-Datahub 原提交 `657f287`。首版产品范围、USB 音频验证、技术选型和分阶段交付 |
+| [douyinLive 弹幕采集一期](plans/2026-11-29-douyinlive-datahub-capture.zh-CN.md) | Personal AI-Datahub 原提交 `6f76be4`。采集适配、会话归属、查询接口与验证范围。文中代码路径指向当时的 Datahub 工程 |

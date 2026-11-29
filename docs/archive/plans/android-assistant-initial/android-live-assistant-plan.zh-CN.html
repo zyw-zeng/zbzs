@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Android 直播助播的产品范围、USB 音频链路、技术选型和分阶段开发计划。">
+  <title>Android 直播助播 · 产品方案与开发计划</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --paper: #f3f4ed;
+      --card: #fcfcf8;
+      --ink: #202820;
+      --muted: #4d5b50;
+      --line: #d7ddd0;
+      --accent: #1d5b41;
+      --forest: #132d23;
+      --light: #e6f1df;
+      --amber: #faf0d8;
+      --font: "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    html { scroll-padding-top: 6rem; }
+    body { margin: 0; background: var(--paper); color: var(--ink); font: 16px/1.75 var(--font); }
+    a { color: var(--accent); text-underline-offset: .22em; }
+    a:hover { text-decoration-thickness: 2px; }
+    a:focus-visible { outline: 2px solid currentColor; outline-offset: 4px; border-radius: 2px; }
+    h1, h2, h3, p, dl, ol, ul { margin-top: 0; }
+    h1, h2, h3 { line-height: 1.25; }
+    h2 { font-size: clamp(1.7rem, 4vw, 2.6rem); margin-bottom: .65rem; letter-spacing: -.03em; }
+    h3 { font-size: 1.16rem; margin-bottom: .55rem; }
+    p, ul, ol, dl { margin-bottom: 0; }
+    code { font: .88em Consolas, monospace; overflow-wrap: anywhere; }
+    .wrap { width: min(1136px, calc(100% - 72px)); margin-inline: auto; }
+    .nav { position: sticky; top: 0; z-index: 2; background: var(--card); border-bottom: 1px solid var(--line); }
+    .nav .wrap { display: flex; align-items: center; justify-content: space-between; gap: 1rem; min-height: 64px; }
+    .nav a { color: var(--ink); text-decoration: none; }
+    .nav a:hover { text-decoration: underline; }
+    .brand { font-weight: 750; }
+    .links { display: flex; flex-wrap: wrap; column-gap: clamp(.8rem, 2vw, 2rem); row-gap: .1rem; list-style: none; padding: 0; font-size: .88rem; }
+    .hero { background: var(--forest); color: #fcfcf4; padding: clamp(2.7rem, 7vw, 5.75rem) 0; }
+    .hero .wrap { display: grid; grid-template-columns: 1.65fr 1fr; gap: clamp(1.75rem, 6vw, 6rem); align-items: end; }
+    .meta { color: #caddc9; font-size: .9rem; margin-bottom: 1.35rem; }
+    h1 { font-size: clamp(2.5rem, 6vw, 5rem); margin-bottom: 1.1rem; letter-spacing: -.045em; }
+    h1 span { display: block; font-size: .58em; margin-top: .26em; }
+    .hero .intro { max-width: 40rem; color: #e4ebe0; }
+    .action { display: inline-block; margin-top: 1.55rem; padding: .54rem 1rem; border: 1px solid #aec6ae; border-radius: 6px; color: #f4f8ed; font-size: .92rem; }
+    .hero-note { border-left: 1px solid #7b9b85; padding-left: 1.35rem; }
+    .hero-note div + div { border-top: 1px solid #527363; margin-top: 1rem; padding-top: 1rem; }
+    .hero-note dt { color: #c5ddc2; font-size: .83rem; font-weight: 700; margin-bottom: .2rem; }
+    .hero-note dd { margin: 0; }
+    main section { padding: clamp(2.6rem, 6vw, 4.65rem) 0; border-bottom: 1px solid var(--line); }
+    .lede { color: var(--muted); max-width: 820px; margin-bottom: 1.5rem; }
+    .grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+    .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 1.25rem; min-width: 0; }
+    .card p, .card ul { color: var(--muted); }
+    .card ul { padding-left: 1.2em; }
+    .note { margin-top: 1.15rem; padding: .85rem 1rem; background: var(--light); border-left: 4px solid #4d8261; border-radius: 0 6px 6px 0; }
+    .note.warn { background: var(--amber); border-color: #986514; }
+    .flow { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 22px; padding: 0; list-style: none; margin-bottom: 1rem; }
+    .flow li { position: relative; background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: .8rem .85rem; min-width: 0; }
+    .flow li:not(:last-child)::after { content: "→"; position: absolute; right: -18px; top: 50%; transform: translateY(-50%); color: var(--accent); }
+    .flow strong { display: block; font-size: .96rem; }
+    .flow small { display: block; color: var(--muted); line-height: 1.6; margin-top: .25rem; }
+    .split { display: grid; grid-template-columns: 1.45fr 1fr; gap: 14px; align-items: stretch; }
+    .protocol dt { color: var(--accent); font-weight: 700; }
+    .protocol dd { color: var(--muted); margin: .2rem 0 1rem; }
+    .protocol dd:last-child { margin-bottom: 0; }
+    .table { overflow-x: auto; border: 1px solid var(--line); border-radius: 12px; background: var(--card); }
+    table { width: 100%; border-collapse: collapse; text-align: left; }
+    th, td { padding: .72rem 1.05rem; vertical-align: top; }
+    thead { background: var(--light); }
+    tbody tr + tr { border-top: 1px solid var(--line); }
+    tbody td { color: var(--muted); }
+    tbody th { width: 15%; white-space: nowrap; }
+    tbody td:nth-child(2) { width: 32%; color: var(--ink); }
+    .phase { border-top: 4px solid var(--accent); display: flex; flex-direction: column; }
+    .phase .time { font-weight: 750; color: var(--accent); min-height: 1.7rem; margin-bottom: .5rem; }
+    .phase .acceptance { margin-top: 1rem; padding-top: .8rem; border-top: 1px solid var(--line); }
+    details { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: .7rem 1rem; }
+    details + details { margin-top: .6rem; }
+    summary { font-weight: 700; cursor: pointer; }
+    details p { margin: .45rem 0 .2rem; color: var(--muted); }
+    .references { display: flex; flex-wrap: wrap; gap: .45rem 1.5rem; padding: 0; list-style: none; }
+    footer { padding: 1.4rem 0 2.4rem; color: var(--muted); font-size: .9rem; }
+    @media (max-width: 760px) {
+      .wrap { width: calc(100% - 36px); }
+      .hero .wrap, .grid, .split { grid-template-columns: 1fr; }
+      .flow { grid-template-columns: 1fr; gap: 18px; }
+      .flow li:not(:last-child)::after { content: "↓"; left: 1rem; right: auto; top: auto; bottom: -21px; transform: none; }
+      .nav .wrap { flex-wrap: wrap; gap: .2rem .75rem; padding-block: .5rem; }
+      th, td { padding: .65rem; }
+      thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+      table, tbody, tbody tr, tbody th, tbody td { display: block; }
+      tbody th, tbody td:nth-child(2) { width: auto; }
+      tbody th { background: var(--light); }
+      tbody td:nth-child(2) { padding-bottom: 0; font-weight: 650; }
+    }
+    @media print {
+      html { scroll-padding-top: 0; }
+      body, .hero, .card { background: #fff; color: #111; }
+      .nav, .action { display: none; }
+      .wrap { width: 100%; }
+      .hero { padding: .5rem 0 1rem; }
+      .hero .intro, .hero-note dt, .meta { color: #333; }
+      main section { padding: 1rem 0; }
+      h1 { font-size: 2rem; }
+      h2 { font-size: 1.4rem; }
+      h2, h3 { break-after: avoid; }
+      .card, tr, details { break-inside: avoid; }
+    }
+  </style>
+</head>
+<body>
+  <nav class="nav" aria-label="页面目录">
+    <div class="wrap">
+      <a class="brand" href="#top">Android 直播助播</a>
+      <ul class="links">
+        <li><a href="#scope">产品范围</a></li>
+        <li><a href="#audio">音频链路</a></li>
+        <li><a href="#stack">技术选型</a></li>
+        <li><a href="#roadmap">开发计划</a></li>
+        <li><a href="#gates">发布条件</a></li>
+      </ul>
+    </div>
+  </nav>
+
+  <header class="hero" id="top">
+    <div class="wrap">
+      <div>
+        <p class="meta">2026-11-29 · 规划稿</p>
+        <h1>Android 直播助播<span>产品方案与开发计划</span></h1>
+        <p class="intro">主播用抖音 App 开播，场控在网页确认回复，Android 助播 App 把回复语音送进 USB 音频设备。首版面向一个账号、一场直播、一部手机和一套硬件。</p>
+        <a class="action" href="android-live-assistant-plan.zh-CN.md">查看 Markdown 详细方案</a>
+      </div>
+      <dl class="hero-note">
+        <div><dt>第一阶段</dt><dd>飞行模式下，验证模拟评论从语音生成到 USB 麦克风回录。</dd></div>
+        <div><dt>直播试点前提</dt><dd>平台授权与异机试听是两项独立验收。</dd></div>
+      </dl>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section id="scope" aria-labelledby="scope-title">
+      <h2 id="scope-title">产品范围</h2>
+      <p class="lede">首版把规则回复、场控确认、音频出声和人工接管串起来。直播启停、出镜和真人话筒由主播负责。</p>
+      <div class="grid">
+        <article class="card"><h3>Android 助播 App</h3><p>模拟评论、离线播报、USB 路由诊断。联网后接收播报任务、显示状态，并提供本机急停。</p></article>
+        <article class="card"><h3>网页管理后台</h3><p>配对设备、管理 FAQ 与话术、确认或停止播报、查看任务流水。首版设管理员和运营角色。</p></article>
+        <article class="card"><h3>自有后端</h3><p>接收人工或模拟事件，处理规则、审核、语音生成、任务派发与回执。官方评论入口默认关闭。</p></article>
+      </div>
+      <p class="note"><strong>首版边界</strong>　场控确认后，已启用会话的 Android 按队列播报。无人值守、自动开播、自动发文字弹幕和多房间并发留在首版之外。</p>
+    </section>
+
+    <section id="audio" aria-labelledby="audio-title">
+      <h2 id="audio-title">USB 音频链路</h2>
+      <p class="lede">Android 手机作为 USB 主机。先判定手机的播放实际走哪路输出，再核对 MCU 是否能把语音回送到手机的 USB 麦克风。</p>
+      <ol class="flow" aria-label="USB 音频信号路径">
+        <li><strong>Android 助播 App</strong><small>固定 FAQ · 本地语音</small></li>
+        <li><strong>USB 扬声器</strong><small>UAC 播放 · 固件生成帧 1</small></li>
+        <li><strong>MCU</strong><small>接收帧 1 · 固件回送帧 2</small></li>
+        <li><strong>USB 麦克风</strong><small>UAC 输入 · 手机录音</small></li>
+        <li><strong>抖音直播采音</strong><small>获准试播 · 异机收听</small></li>
+      </ol>
+      <div class="split">
+        <article class="card">
+          <h3>两条协议方向</h3>
+          <dl class="protocol">
+            <dt><code>AUDIO_OUTPUT = 1</code></dt>
+            <dd>USB 设备 → MCU。手机走 UAC 播放，由设备生成串口帧。</dd>
+            <dt><code>AUDIO_INPUT = 2</code></dt>
+            <dd>MCU → USB 设备。设备把 PCM 提供给手机的 UAC 麦克风接口。</dd>
+          </dl>
+        </article>
+        <article class="card">
+          <h3>实机要确认什么</h3>
+          <ul>
+            <li>目标手机的 OTG、供电和实际录放路由。</li>
+            <li>MCU 回送、采样格式和并行双向音频。</li>
+            <li>抖音前台时的采音、音频焦点和真人话筒混音。</li>
+          </ul>
+        </article>
+      </div>
+      <p class="note">串口协议使用 1 字节类型、4 字节小端长度和裸 PCM。文档样例为 48 kHz、16 bit、双声道，具体以固件和 UAC 描述符为准。<a href="https://source.android.com/docs/core/audio/usb">Android USB 音频文档</a></p>
+    </section>
+
+    <section id="stack" aria-labelledby="stack-title">
+      <h2 id="stack-title">开发技术选型</h2>
+      <p class="lede">Android 使用原生音频接口。联网版使用一套后端和一个任务 Worker，先以固定 FAQ、人工话术和一个 TTS 提供商完成闭环。</p>
+      <div class="table">
+        <table aria-labelledby="stack-title">
+          <thead><tr><th scope="col">层级</th><th scope="col">推荐技术</th><th scope="col">首版用途</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Android</th><td>Kotlin · Jetpack Compose</td><td>用 AudioTrack、AudioManager 校验输出，使用 AudioRecord 验证 USB 麦克风。拔线或切错输出时停止任务。</td></tr>
+            <tr><th scope="row">网页后台</th><td>Vue 3 · TypeScript · Vite</td><td>设备、规则、审核和任务流水。首版以 REST 拉取状态。</td></tr>
+            <tr><th scope="row">后端</th><td>FastAPI · PostgreSQL · SQLAlchemy · Alembic</td><td>模块化单体。数据库保存任务和回执，由 Worker 派发，按容量再评估 Redis。</td></tr>
+            <tr><th scope="row">任务与音频</th><td>WSS · HTTPS · WAV/PCM</td><td>下发任务 ID、到期时间与短期音频地址。单设备串行、任务去重、过期跳过。</td></tr>
+            <tr><th scope="row">离线语音</th><td>固定 FAQ · 系统离线中文 TTS · 内置录音</td><td>手机没有中文语音包时，使用随包固定回复录音完成离线验证。</td></tr>
+            <tr><th scope="row">部署</th><td>自有环境 · 获准后的抖音云适配</td><td>自有 MVP 用模拟数据。涉及真实评论的数据路径按平台授权配置。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note">任务记录从待确认、排队、已接收，推进到本机播放完成。观众是否听到，以直播端异机监听为准。</p>
+    </section>
+
+    <section id="roadmap" aria-labelledby="roadmap-title">
+      <h2 id="roadmap-title">开发计划与验收</h2>
+      <p class="lede">按 1 名 Android／硬件工程师和 1 名全栈工程师协作估算。平台审批时间和实际固件改造另计，运营负责账号授权与值守试点。</p>
+      <div class="grid">
+        <article class="card phase">
+          <h3>P0 · 离线音频验证</h3><p class="time">2–4 个工作日</p>
+          <p>Android／硬件完成飞行模式下的固定回复、USB 输出和麦克风回录。记录手机型号和硬件版本。</p>
+          <p class="acceptance"><strong>验收</strong>　20 次触发至少 19 次正确回录，连续运行 45 分钟，测试拔线、恢复和本机急停。</p>
+        </article>
+        <article class="card phase">
+          <h3>P1 · 自有 MVP</h3><p class="time">1–2 周</p>
+          <p>全栈完成网页、API 与任务派发，Android 完成配对、任务接收和本地回执。</p>
+          <p class="acceptance"><strong>验收</strong>　100 条模拟事件可追踪，重复不重播，过期不补播，断网和拔线状态可见。</p>
+        </article>
+        <article class="card phase">
+          <h3>P2 · 官方接入与试点</h3><p class="time">获准后 1–2 周</p>
+          <p>确认账号、房间、字段与数据用途，接入获准评论事件，真人值守试播 2–3 场。</p>
+          <p class="acceptance"><strong>验收</strong>　异机实听 USB 语音和真人话筒。记录 P50/P95 延迟、漏播与急停，试点要求零误播且能切回人工。</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="gates" aria-labelledby="gates-title">
+      <h2 id="gates-title">发布条件</h2>
+      <p class="lede">确保目标设备完成回录，先核对真实数据使用权限，再在获准的直播环境中验证观众端听感。</p>
+      <details open>
+        <summary>抖音接入状态</summary>
+        <p>截至 2026-11-29，官方指南写明暂不准入新互动插件。评论由抖音内挂载的小程序插件按权限订阅，申报时须说明 USB 硬件联动用途。P2 以实际授权为前提，P0 与 P1 可独立验收。<a href="https://developer.open-douyin.com/docs/resource/zh-CN/live-interactive-tools/introduction/interactive-tools-guide">互动工具接入指南</a></p>
+      </details>
+      <details open>
+        <summary>真实评论的数据去向</summary>
+        <p>联网互动工具后端须按官方指南部署抖音云。将数据转入自有后台、外部 TTS 或日志前须确认权限。直播小玩法已有独立准入和数据用途。<a href="https://developer.open-douyin.com/docs/resource/zh-CN/live-interactive-tools/development/douyin-cloud/live-interaction-guide-dycloud/">抖音云指南</a> · <a href="https://developer.open-douyin.com/docs/resource/zh-CN/interaction/introduction/live-play/">直播玩法简介</a></p>
+      </details>
+      <details open>
+        <summary>硬件失败与试点回退</summary>
+        <p>回送失败时保留本地语音演示，记录 USB 回送未通过。远程停止需设备在线才能中止当前播报，断网时使用手机本机急停。异常处理后场控可恢复手动互动。</p>
+      </details>
+    </section>
+
+    <section aria-labelledby="references-title">
+      <h2 id="references-title">参考资料</h2>
+      <p class="lede">硬件方向来自用户提供的《串口通讯协议.md》。接口清单、任务状态和详细验收条件记录在 Markdown。</p>
+      <ul class="references">
+        <li><a href="https://developer.android.com/reference/android/media/AudioTrack#getRoutedDevice()">Android AudioTrack 路由</a></li>
+        <li><a href="https://developer.open-douyin.com/docs/resource/zh-CN/live-interactive-tools/development/tutorial">抖音手机端开发指南</a></li>
+        <li><a href="android-live-assistant-plan.zh-CN.md">方案 Markdown</a></li>
+      </ul>
+    </section>
+  </main>
+
+  <footer class="wrap">Android 直播助播产品方案 · 2026-11-29</footer>
+</body>
+</html>
