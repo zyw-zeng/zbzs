@@ -11,6 +11,7 @@ from app import worker
 from app.adapters.douyinlive import CommentCandidate, RoomProbe, RoomStatus
 from app.db import utc_now
 from app.models import Faq, FaqVersion, Room, WorkspaceSettings
+from app.provider_usage import WorkspaceProviderUsage
 from app.runtime_models import DeviceSignal, LiveSession, PlaybackTask
 from app.security import authenticate_token
 from test_audio_readiness import open_room
@@ -30,19 +31,22 @@ def add_reply(db, scene, now, text, *, current=True):
 
 
 @pytest.fixture
-def parallel_rooms(real_source_client, monkeypatch):
+def parallel_rooms(real_source_client, monkeypatch, request):
     client = real_source_client
     admin = admin_token(client)
-    _, _, first_android, first_room = open_room(client, admin, "parallel-first")
-    second = data(send(client, "POST", "/admin/users", admin, {
-        "username": "parallel-second", "workspace_name": "第二工作区", "valid_until": "2099-12-31",
-    }), 201)
+    first, _, first_android, first_room = open_room(client, admin, "parallel-first")
+    if getattr(request, "param", None) == "same-workspace":
+        second, second_android = first, first_android
+    else:
+        second = data(send(client, "POST", "/admin/users", admin, {
+            "username": "parallel-second", "workspace_name": "第二工作区", "valid_until": "2099-12-31",
+        }), 201)
+        second_android = login(client, second["username"], second["initial_password"], "android")
     second_key = "105000002"
     data(send(client, "POST", f"/admin/users/{second['id']}/room-grants", admin, {
         "room_key": second_key, "authorization_ref": "PARALLEL-LOCAL-TEST", "valid_until": "2099-12-31",
         "allow_playback": True,
     }), 201)
-    second_android = login(client, second["username"], second["initial_password"], "android")
     second_room = data(send(client, "POST", "/rooms", second_android, {
         "room_key": second_key, "label": "第二直播间",
     }), 201)["id"]
@@ -166,6 +170,71 @@ def test_holding_one_rooms_tts_does_not_block_another_rooms_reply(parallel_rooms
 
     asyncio.run(run())
     assert all((media / f"{task_id}.wav").is_file() for task_id in (first_task, second_task, other_task))
+
+
+@pytest.mark.parametrize("parallel_rooms", ["same-workspace"], indirect=True)
+def test_busy_quota_reservation_retries_without_blocking_same_workspace_room(parallel_rooms, monkeypatch):
+    sessions, media, now, first, second = parallel_rooms
+    with sessions.begin() as db:
+        primary, other = db.get(LiveSession, first), db.get(LiveSession, second)
+        assert primary.workspace_id == other.workspace_id
+        held = add_reply(db, primary, now - timedelta(milliseconds=200), "等待本场锁")
+        free = add_reply(db, other, now - timedelta(milliseconds=100), "本场可用")
+        subscription = worker.Subscription(other.id, other.generation, other.source_owner, other.platform_room_key)
+
+    blocked = Event()
+    release = Event()
+    reserve = worker.reserve_generation_attempt
+
+    def simulate_held_scene_lock(sessions, generation):
+        if generation.task_id == held and not release.is_set():
+            blocked.set()
+            return "busy"
+        return reserve(sessions, generation)
+
+    monkeypatch.setattr(worker, "reserve_generation_attempt", simulate_held_scene_lock)
+
+    async def run():
+        calls = []
+
+        async def speak(text, _voice):
+            calls.append(text)
+            return sample_audio()
+
+        async def wait_for_ready(task_id):
+            async with asyncio.timeout(3):
+                while True:
+                    with sessions() as db:
+                        if db.get(PlaybackTask, task_id).status == "ready":
+                            return
+                    await asyncio.sleep(0.01)
+
+        process = asyncio.create_task(worker.run_worker(
+            sessions, object(), SimpleNamespace(configured=True, synthesize=speak), media, reply_concurrency=2,
+        ))
+        try:
+            assert await asyncio.to_thread(blocked.wait, 3)
+            assert await worker.worker_db(sessions, worker.maintain_source, subscription)
+            await wait_for_ready(free)
+            assert calls == ["本场可用"]
+            with sessions() as db:
+                waiting = db.get(PlaybackTask, held)
+                assert waiting.status == "generating"
+                generation_owner = waiting.generation_worker
+                assert db.scalar(select(WorkspaceProviderUsage.used)) == 1
+            release.set()
+            await wait_for_ready(held)
+            with sessions() as db:
+                assert db.get(PlaybackTask, held).generation_worker == generation_owner
+                assert db.scalar(select(WorkspaceProviderUsage.used)) == 2
+            assert calls == ["本场可用", "等待本场锁"]
+        finally:
+            release.set()
+            process.cancel()
+            result, = await asyncio.gather(process, return_exceptions=True)
+            assert isinstance(result, asyncio.CancelledError), result
+
+    asyncio.run(run())
 
 
 def test_blocking_one_rooms_database_work_does_not_block_another_attended_reply(parallel_rooms, monkeypatch):

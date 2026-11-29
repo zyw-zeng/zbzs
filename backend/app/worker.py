@@ -44,6 +44,7 @@ STOP_RECONCILIATION_BATCH_SIZE = 32
 GENERATION_LEASE = timedelta(seconds=9)
 MODEL_BUDGET = timedelta(seconds=2.5)
 MODEL_ADMISSION_INTERVAL = timedelta(seconds=5)
+PROVIDER_BUSY_RETRY_SECONDS = 0.1
 
 
 @dataclass(frozen=True)
@@ -299,16 +300,28 @@ def claim_model_decision(sessions):
                         row.workspace_id)
 
 
+def lock_provider_record(db, model, record_id):
+    # Do not wait on a scene or its job while holding the shared workspace quota lock.
+    record = db.get(model, record_id, with_for_update={"skip_locked": True})
+    if record is not None:
+        return record, None
+    return None, "busy" if db.get(model, record_id) is not None else "cancelled"
+
+
 def reserve_model_attempt(sessions, job):
     with worker_transaction(sessions) as db:
         if not lock_provider_workspace(db, job.workspace_id):
             return "cancelled"
-        row = db.get(LiveSession, job.session_id, with_for_update=True)
-        event = db.get(CommentEvent, job.comment_id, with_for_update=True)
+        row, blocked = lock_provider_record(db, LiveSession, job.session_id)
+        if blocked:
+            return blocked
+        event, blocked = lock_provider_record(db, CommentEvent, job.comment_id)
+        if blocked:
+            return blocked
         now = utc_now()
         if job.deadline <= now:
             return "expired"
-        if (not row or row.workspace_id != job.workspace_id or not event or event.session_id != row.id
+        if (row.workspace_id != job.workspace_id or event.session_id != row.id
                 or event.decision != "model_running" or event.model_owner != job.owner):
             return "cancelled"
         if event.model_deadline is None or as_utc(event.model_deadline) <= now:
@@ -372,9 +385,16 @@ def expire_model_decisions(sessions):
         ).values(decision="handoff", reply_action="handoff", reason_code="model_timeout"))
 
 
-async def reserve_worker_attempt(sessions, reserve, job):
+async def reserve_worker_attempt(sessions, reserve, job, *, deadline):
     try:
-        return await worker_db(sessions, reserve, job) or "unavailable"
+        while utc_now() < deadline:
+            outcome = await worker_db(sessions, reserve, job)
+            if outcome != "busy":
+                return outcome or "unavailable"
+            remaining = (deadline - utc_now()).total_seconds()
+            if remaining > 0:
+                await asyncio.sleep(min(PROVIDER_BUSY_RETRY_SECONDS, remaining))
+        return "expired"
     except SQLAlchemyError:
         return "unavailable"
 
@@ -391,7 +411,7 @@ async def classify_comments(sessions, selector):
             await asyncio.sleep(0.2)
             continue
         try:
-            reservation = await reserve_worker_attempt(sessions, reserve_model_attempt, job)
+            reservation = await reserve_worker_attempt(sessions, reserve_model_attempt, job, deadline=job.deadline)
             if reservation != "accepted":
                 code = {"cancelled": "model_cancelled", "expired": "model_timeout", "exhausted": "model_quota_exhausted",
                         "unavailable": "model_quota_unavailable"}[reservation]
@@ -613,12 +633,16 @@ def reserve_generation_attempt(sessions, generation):
     with worker_transaction(sessions) as db:
         if not lock_provider_workspace(db, generation.workspace_id):
             return "cancelled"
-        row = db.get(LiveSession, generation.session_id, with_for_update=True)
-        task = db.get(PlaybackTask, generation.task_id, with_for_update=True)
+        row, blocked = lock_provider_record(db, LiveSession, generation.session_id)
+        if blocked:
+            return blocked
+        task, blocked = lock_provider_record(db, PlaybackTask, generation.task_id)
+        if blocked:
+            return blocked
         now = utc_now()
         if generation.expires_at <= now:
             return "expired"
-        if (not row or row.workspace_id != generation.workspace_id or not task or task.session_id != row.id
+        if (row.workspace_id != generation.workspace_id or task.session_id != row.id
                 or task.generation != row.generation or task.status != "generating"
                 or task.generation_worker != generation.worker):
             return "cancelled"
@@ -721,7 +745,8 @@ async def synthesize(sessions, tts, media: Path, kind: str):
             if audio is None:
                 if not tts.configured:
                     raise TtsError("tts_unconfigured")
-                reservation = await reserve_worker_attempt(sessions, reserve_generation_attempt, generation)
+                reservation = await reserve_worker_attempt(sessions, reserve_generation_attempt, generation,
+                                                           deadline=generation.expires_at)
                 if reservation == "cancelled":
                     await worker_db(sessions, finish_generation, generation, media, cancelled=True)
                     continue
