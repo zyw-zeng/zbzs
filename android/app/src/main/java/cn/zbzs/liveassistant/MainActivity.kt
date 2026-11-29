@@ -59,6 +59,7 @@ class MainActivity : Activity() {
     private val main = Handler(Looper.getMainLooper())
     private val jobs = Executors.newSingleThreadExecutor()
     private val commentJobs = Executors.newSingleThreadExecutor()
+    private val sharedContentJobs = Executors.newFixedThreadPool(2)
     private val sourceCheckJobs = Executors.newSingleThreadExecutor()
     private lateinit var usb: UsbAudio
     private val api get() = AppState.api
@@ -73,8 +74,14 @@ class MainActivity : Activity() {
     private var pendingModelMode: String? = null
     private var rooms = listOf<JSONObject>()
     private var firstRoomAvailable: Boolean? = null
+    private var roomConfigurationFailed = false
+    private var reloadOnForeground = false
+    private var restoreOnForeground = false
+    private var reloadSharedContentOnForeground = false
     private var voices = listOf<JSONObject>()
     private var faqs = listOf<JSONObject>()
+    private val voiceRead = SharedContentRead<LoginScope>()
+    private val faqRead = SharedContentRead<LoginScope>()
     private var session: JSONObject? = null
     private var selectedRoom = ""
     private var temporaryLiveRoom: Pair<LoginScope, String>? = null
@@ -145,6 +152,10 @@ class MainActivity : Activity() {
             val visit = foregroundAuth.foregroundVisit ?: return
             if (!applyForegroundRevocation()) {
                 if (clearRevokedLocalScene()) render() else updateStatus()
+            }
+            if (loggedIn && !busy) {
+                if (reloadOnForeground) reload()
+                else if (restoreOnForeground) restoreLocalScene()
             }
             val available = session
             val scope = api.loginScope
@@ -262,6 +273,11 @@ class MainActivity : Activity() {
     override fun onStart() {
         super.onStart()
         foregroundAuth.enterForeground()
+        if (loggedIn && reloadSharedContentOnForeground) {
+            reloadSharedContentOnForeground = false
+            reloadVoiceList()
+            reloadFaqList()
+        }
         main.post(statusPoll)
     }
 
@@ -275,6 +291,10 @@ class MainActivity : Activity() {
         startReadinessDialog?.dismiss()
         passwordDialog?.dismiss()
         replyPreviewDialog?.dismiss()
+        reloadSharedContentOnForeground = voiceRead.state == SharedContentReadState.LOADING ||
+            faqRead.state == SharedContentReadState.LOADING
+        voiceRead.discardPending()
+        faqRead.discardPending()
         playbackRequestedAt = null
         currentSceneStatus = currentSceneStatus.awaitingRead()
         cancelVoicePreview("已停止试听。")
@@ -299,6 +319,7 @@ class MainActivity : Activity() {
         cancelLoopback()
         jobs.shutdown()
         commentJobs.shutdownNow()
+        sharedContentJobs.shutdownNow()
         sourceCheckJobs.shutdownNow()
         super.onDestroy()
     }
@@ -447,6 +468,7 @@ class MainActivity : Activity() {
         page.description(api.user?.text("workspace_name").orEmpty().ifEmpty { "直播工作区" })
         page.heading("直播")
         status(page)
+        if (roomConfigurationFailed) page.description("直播间和默认设置暂未更新，请刷新共享配置。")
 
         val live = session
         val history = live?.text("status") in terminalStates
@@ -636,6 +658,7 @@ class MainActivity : Activity() {
         page.description("话术与声音")
         page.heading("常用回复")
         status(page)
+        if (roomConfigurationFailed) page.description("直播间和默认设置暂未更新，请刷新共享配置。")
         faqRoomCard(page)
 
         knowledgeCard(page)
@@ -643,16 +666,20 @@ class MainActivity : Activity() {
         modelModeCard(page)
         page.card().apply {
             heading("当前音色", 18)
+            sharedContentReadStatus("音色列表", voiceRead, ::reloadVoiceList)
             val choices = voices.filter { it.text("id").isNotEmpty() }
             val saved = config?.data?.text("voice_profile_id").orEmpty()
             val labels = choices.associate { it.text("id") to it.text("label").ifEmpty { it.text("name") } }
             val display = voicePickerDisplay(saved, labels, selectedPreviewVoice, previousDefaultVoice)
             previousDefaultVoice = saved
             choosePreviewVoice(display.selectedId)
-            description(display.savedLabel)
+            description(if (saved.isNotEmpty() && saved !in labels && voiceRead.state != SharedContentReadState.CURRENT)
+                "默认音色  等待核对可用列表" else display.savedLabel)
             if (choices.isEmpty()) {
                 cancelVoicePreview()
-                description("没有可用的音色。请在「我的」同步配置，仍无可用音色时联系管理员。")
+                if (voiceRead.state == SharedContentReadState.CURRENT) {
+                    description("没有可用的音色。请在「我的」同步配置，仍无可用音色时联系管理员。")
+                }
             } else {
                 val scope = api.loginScope
                 val selected = choices.indexOfFirst { it.text("id") == display.selectedId } + 1
@@ -701,6 +728,7 @@ class MainActivity : Activity() {
         val card = page.card()
         faqView = card
         card.heading("共享问答", 18)
+        card.sharedContentReadStatus("问答列表", faqRead, ::reloadFaqList)
         val authorized = rooms.mapNotNull { room ->
             val id = room.text("id")
             if (id.isEmpty() || faqEditors[id]?.publishDenied == true) null
@@ -1602,6 +1630,10 @@ class MainActivity : Activity() {
             updateQualificationStatus()
             description("服务地址  ${api.origin}")
             description("共享配置版本  ${config?.data?.text("revision").orEmpty().ifEmpty { "待同步" }}")
+            if (roomConfigurationFailed) description("直播间和默认设置暂未更新，请重试同步。")
+            if (listOf(voiceRead.state, faqRead.state).any {
+                    it == SharedContentReadState.STALE || it == SharedContentReadState.UNAVAILABLE
+                }) description("部分回复资料暂未更新，可在「回复」单独重试。")
             action("同步配置", false) { reload() }
             api.loginScope?.takeIf(foregroundAuth::ownsLogin)?.let { scope ->
                 action("今日服务调用", false) { showProviderUsage(scope) }
@@ -1819,25 +1851,59 @@ class MainActivity : Activity() {
         (deviceId.isEmpty() || session == null && api.lastSessionId.isNotEmpty())
 
     private fun restoreLocalScene() {
-        val scope = api.loginScope ?: return
+        val scope = api.loginScope?.takeIf(foregroundAuth::ownsLogin) ?: return
+        val visit = foregroundAuth.foregroundVisit
+        if (visit == null || busy) {
+            restoreOnForeground = true
+            return
+        }
+        restoreOnForeground = false
+        if (api.installationRevoked) {
+            clearRevokedLocalScene()
+            render()
+            return
+        }
+        val epoch = liveViewEpoch
         val remembered = api.lastSessionId
         val knownDevice = deviceId
-        submit({
+        val knownScene = session
+        fun canSend() = foregroundAuth.foregroundVisit == visit && api.isCurrent(scope)
+        submit({ runCatching {
+            if (!canSend()) throw IOException("页面已离开")
             val id = knownDevice.ifEmpty { api.registerInstallation(scope) }
             val current = api.call("GET", "app/sessions/current?device_id=${URLEncoder.encode(id, "UTF-8")}",
-                expectedScope = scope).data
+                expectedScope = scope, canSend = ::canSend).data
             val local = chooseRestoredScene(id, current, remembered, ::sceneIdentity) { previousId ->
                 try {
-                    api.call("GET", "app/sessions/${URLEncoder.encode(previousId, "UTF-8")}", expectedScope = scope).data
+                    api.call("GET", "app/sessions/${URLEncoder.encode(previousId, "UTF-8")}",
+                        expectedScope = scope, canSend = ::canSend).data
                 } catch (error: ApiError) {
                     if (error.status == 404) null else throw error
                 }
             }
             id to local
-        }) { (id, local) ->
-            if (!api.isCurrent(scope)) return@submit
+        } }) { result ->
+            if (handleSharedReadRevocation(scope, result.exceptionOrNull()) || applyForegroundRevocation()) return@submit
+            if (!api.isCurrent(scope) || !foregroundAuth.ownsLogin(scope)) {
+                render()
+                return@submit
+            }
             if (api.installationRevoked) {
-                if (clearRevokedLocalScene()) render()
+                clearRevokedLocalScene()
+                render()
+                return@submit
+            }
+            if (deviceId != knownDevice || session !== knownScene || api.lastSessionId != remembered) {
+                render()
+                return@submit
+            }
+            if (foregroundAuth.foregroundVisit != visit || liveViewEpoch != epoch) {
+                restoreOnForeground = true
+                return@submit
+            }
+            val (id, local) = result.getOrElse {
+                handleError(it)
+                render()
                 return@submit
             }
             deviceId = id
@@ -1848,10 +1914,12 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun readRoomConfiguration(scope: LoginScope): RoomConfiguration = RoomConfiguration(
-        api.call("GET", "settings", expectedScope = scope), collection("rooms", scope).filter { it.optBoolean("authorized") })
+    private fun readRoomConfiguration(scope: LoginScope, canSend: (() -> Boolean)? = null): RoomConfiguration =
+        RoomConfiguration(api.call("GET", "settings", expectedScope = scope, canSend = canSend),
+            collection("rooms", scope, canSend).filter { it.optBoolean("authorized") })
 
     private fun applyRoomConfiguration(snapshot: RoomConfiguration, hasUnboundRoom: Boolean?) {
+        roomConfigurationFailed = false
         config = snapshot.settings
         rooms = snapshot.rooms
         firstRoomAvailable = hasUnboundRoom.takeIf { rooms.isEmpty() }
@@ -1860,8 +1928,9 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun readFirstRoomAvailability(scope: LoginScope): Boolean? = try {
-        val rooms = api.call("GET", "rooms/eligible?limit=1", expectedScope = scope).data.optJSONArray("items")
+    private fun readFirstRoomAvailability(scope: LoginScope, canSend: () -> Boolean): Boolean? = try {
+        val rooms = api.call("GET", "rooms/eligible?limit=1", expectedScope = scope, canSend = canSend)
+            .data.optJSONArray("items")
             ?: throw IOException("获准直播间响应格式有误")
         when {
             rooms.length() == 0 -> false
@@ -1874,34 +1943,94 @@ class MainActivity : Activity() {
     }
 
     private fun reload(expectedScope: LoginScope? = null) {
-        val scope = api.loginScope ?: return
+        val scope = api.loginScope?.takeIf(foregroundAuth::ownsLogin) ?: return
         if (expectedScope != null && expectedScope !== scope) return
-        submit({
-            val roomSetup = readRoomConfiguration(scope)
-            SharedConfigSnapshot(roomSetup, if (roomSetup.rooms.isEmpty()) readFirstRoomAvailability(scope) else null,
-                collection("voice-profiles", scope), collection("faq", scope))
-        }) { snapshot ->
+        val visit = foregroundAuth.foregroundVisit
+        if (visit == null) {
+            reloadOnForeground = true
+            return
+        }
+        if (busy) return
+        reloadOnForeground = false
+        val epoch = liveViewEpoch
+        fun canSend() = foregroundAuth.foregroundVisit == visit && api.isCurrent(scope)
+        reloadVoiceList()
+        reloadFaqList()
+        submit({ runCatching {
+            val roomSetup = readRoomConfiguration(scope, ::canSend)
+            roomSetup to if (roomSetup.rooms.isEmpty()) readFirstRoomAvailability(scope, ::canSend) else null
+        } }) { shared ->
+            if (handleSharedReadRevocation(scope, shared.exceptionOrNull()) || applyForegroundRevocation()) return@submit
             if (!api.isCurrent(scope) || !foregroundAuth.ownsLogin(scope)) {
                 render()
                 return@submit
             }
-            applyRoomConfiguration(snapshot.roomSetup, snapshot.hasUnboundRoom)
-            voices = snapshot.voices
-            faqs = snapshot.faqs
-            if (faqScope === scope) faqEditors.values.forEach { it.publishDenied = false }
-            factRooms.forEach(scope) { it.writeDenied = false }
+            if (foregroundAuth.foregroundVisit != visit || liveViewEpoch != epoch) {
+                reloadOnForeground = true
+                return@submit
+            }
+            shared.onSuccess { (roomSetup, hasUnbound) ->
+                applyRoomConfiguration(roomSetup, hasUnbound)
+                if (faqScope === scope) faqEditors.values.forEach { it.publishDenied = false }
+                factRooms.forEach(scope) { it.writeDenied = false }
+            }.onFailure { roomConfigurationFailed = true }
             if (needsLocalSceneRestore()) restoreLocalScene()
             else render()
         }
     }
 
-    private fun collection(path: String, scope: LoginScope? = null): List<JSONObject> {
+    private fun handleSharedReadRevocation(scope: LoginScope, error: Throwable?): Boolean {
+        if (!foregroundAuth.confirmRevocation(scope, (error as? ApiError)?.status, api.loginScope)) return false
+        applyForegroundRevocation()
+        return true
+    }
+
+    private fun reloadVoiceList() = reloadSharedContent("voice-profiles", voiceRead) { voices = it }
+
+    private fun reloadFaqList() = reloadSharedContent("faq", faqRead) { faqs = it }
+
+    private fun reloadSharedContent(path: String, read: SharedContentRead<LoginScope>, apply: (List<JSONObject>) -> Unit) {
+        val scope = api.loginScope?.takeIf(foregroundAuth::ownsLogin) ?: return
+        val visit = foregroundAuth.foregroundVisit ?: return
+        val request = read.begin(scope, visit) ?: return
+        fun canSend() = read.canSend(request, api.loginScope, foregroundAuth.foregroundVisit)
+        sharedContentJobs.execute {
+            val result = runCatching { collection(path, scope, ::canSend) }
+            main.post {
+                if (isDestroyed || handleSharedReadRevocation(scope, result.exceptionOrNull()) ||
+                    applyForegroundRevocation()) return@post
+                if (!foregroundAuth.ownsLogin(scope) ||
+                    !read.finish(request, api.loginScope, foregroundAuth.foregroundVisit, result.isSuccess)) return@post
+                result.onSuccess(apply)
+                if (!busy && currentPage in listOf("回复", "我的")) render()
+            }
+        }
+    }
+
+    private fun LinearLayout.sharedContentReadStatus(name: String, read: SharedContentRead<LoginScope>, retry: () -> Unit) {
+        val state = read.state
+        description(when (state) {
+            SharedContentReadState.CURRENT -> return
+            SharedContentReadState.LOADING -> if (read.hasSnapshot) "正在同步$name，显示上次读取结果。" else "正在同步$name…"
+            SharedContentReadState.STALE -> "${name}暂未更新，显示上次读取结果。"
+            SharedContentReadState.UNAVAILABLE -> "暂时无法读取$name。"
+            SharedContentReadState.NOT_LOADED -> "${name}尚未同步。"
+        })
+        if (state != SharedContentReadState.LOADING) action("同步$name", false) {
+            if (!busy && currentPage == "回复") {
+                retry()
+                render()
+            }
+        }
+    }
+
+    private fun collection(path: String, scope: LoginScope? = null, canSend: (() -> Boolean)? = null): List<JSONObject> {
         val items = mutableListOf<JSONObject>()
         var cursor = ""
         do {
             val requestPath = if (cursor.isEmpty()) path else
                 "$path${if ('?' in path) "&" else "?"}cursor=${URLEncoder.encode(cursor, "UTF-8")}"
-            val data = api.call("GET", requestPath, expectedScope = scope).data
+            val data = api.call("GET", requestPath, expectedScope = scope, canSend = canSend).data
             val list = data.optJSONArray("items") ?: throw IOException("服务端列表响应格式有误")
             items += (0 until list.length()).mapNotNull(list::optJSONObject)
             val next = data.text("next_cursor")
@@ -1970,6 +2099,7 @@ class MainActivity : Activity() {
             else FaqDraft(reply.data.text("question"), reply.data.text("answer"), reply.etag, reply.etag == null)
         editor.saveKey = null
         editor.withdrawKey = null
+        faqRead.discardPending()
         faqs = faqs.filterNot { it.text("id") == id }.plus(reply.data).sortedBy { it.text("id") }
     }
 
@@ -3877,9 +4007,11 @@ class MainActivity : Activity() {
         }
         if (error is VoiceSettingsConflict) {
             if (!api.isCurrent(error.scope)) return
+            voiceRead.discardPending()
             error.refreshed?.let { (settings, available) ->
                 config = settings
                 voices = available
+                voiceRead.recordSnapshot()
             }
             error.rejectedVoiceId?.let { id ->
                 if (error.refreshed == null) voices = voices.filterNot { it.text("id") == id }
@@ -3943,6 +4075,12 @@ class MainActivity : Activity() {
         pendingModelMode = null
         rooms = emptyList()
         firstRoomAvailable = null
+        roomConfigurationFailed = false
+        reloadOnForeground = false
+        restoreOnForeground = false
+        reloadSharedContentOnForeground = false
+        faqRead.reset()
+        voiceRead.reset()
         faqs = emptyList()
         voices = emptyList()
         faqScope = null
@@ -4064,8 +4202,6 @@ class MainActivity : Activity() {
     }
 
     private data class RoomConfiguration(val settings: ApiReply, val rooms: List<JSONObject>)
-    private data class SharedConfigSnapshot(val roomSetup: RoomConfiguration, val hasUnboundRoom: Boolean?,
-                                            val voices: List<JSONObject>, val faqs: List<JSONObject>)
     private class FaqEditor(var publishDenied: Boolean = false) {
         var id = ""
         var draft = FaqDraft("", "", null)
