@@ -406,7 +406,7 @@ export async function renderReports(container, api, mode, { overview = false, us
   const latency = panel('回复送音时延', latencyDescription, latencyBody);
   const current = panel('当前资格与设备', '资格和在线设备按所选商户显示，正在助播随评论来源筛选。', recentStatus,
     el('a', { href: '#/admin/users', class: 'btn btn-small' }, '管理用户'));
-  const deviceStatus = admin ? null : deviceStatusPanel(api);
+  const deviceStatus = admin ? null : deviceStatusPanel(api, { signal });
   const exceptionEvents = overview ? null : exceptionEventsPanel(api, { admin, prefix, signal, formatTime: pipelineTime,
     showDetail: (event) => openScene(event.session_id, event.room_label) });
   const diagnostics = overview ? null : diagnosticSessionsPanel(api, { admin, getFilters: filtersForRequest, signal,

@@ -3,28 +3,41 @@ import { el, button, panel, facts, table, pill, field, empty, notice, errorArea,
 
 const counts = new Intl.NumberFormat('zh-CN');
 const refreshInterval = 60_000;
+const readDeadlineMs = 15_000;
 
-export function deviceStatusPanel(api, { manage = false } = {}) {
+export function deviceStatusPanel(api, { signal, manage = false }) {
   const snapshot = el('div', { class: 'stack' }, empty('正在读取设备状态…'));
+  const isAttached = () => snapshot.isConnected && !signal.aborted;
   const error = errorArea();
   const refresh = button('刷新设备', load, 'btn-small');
   let hasSnapshot = false;
   let refreshTimer;
   let activeRead;
+  let readController;
+  signal.addEventListener('abort', () => window.clearTimeout(refreshTimer), { once: true });
 
   function load() {
-    if (!snapshot.isConnected) return;
-    if (!activeRead) activeRead = readSnapshot().finally(() => { activeRead = null; });
+    if (!isAttached()) return;
+    if (!activeRead) {
+      readController = new AbortController();
+      activeRead = readSnapshot(readController.signal).finally(() => {
+        activeRead = readController = null;
+      });
+    }
     return activeRead;
   }
 
-  async function readSnapshot() {
+  async function readSnapshot(readSignal) {
     window.clearTimeout(refreshTimer);
     refresh.textContent = '读取设备中…';
     snapshot.setAttribute('aria-busy', 'true');
     await run(refresh, error, async () => {
-      const { data } = await api('/reports/device-status');
-      if (!snapshot.isConnected) return;
+      const requestSignal = AbortSignal.any([signal, readSignal, AbortSignal.timeout(readDeadlineMs)]);
+      const { data } = await api('/reports/device-status', { signal: requestSignal }).catch((failure) => {
+        if (failure.name === 'TimeoutError') throw new Error('读取设备状态超时，请重试。');
+        throw failure;
+      });
+      if (!isAttached() || requestSignal.aborted) return;
       snapshot.replaceChildren(facts([
         ['工作区在线设备', counts.format(data.online_devices)],
         ['USB 路由就绪', counts.format(data.usb_ready_devices)],
@@ -35,7 +48,7 @@ export function deviceStatusPanel(api, { manage = false } = {}) {
       snapshot.append(el('p', { class: 'muted small' }, 'USB 路由状态来自 Android 上报。观众侧听音需要独立核对。'));
       hasSnapshot = true;
     });
-    if (!snapshot.isConnected) return;
+    if (!isAttached()) return;
     if (!error.hidden) {
       if (hasSnapshot) error.append(' 下方显示上次成功的快照。');
       else snapshot.replaceChildren(empty('暂时无法读取当前设备状态。'));
@@ -47,6 +60,10 @@ export function deviceStatusPanel(api, { manage = false } = {}) {
 
   const actions = manage ? el('div', { class: 'actions' }, refresh, button('管理设备', () => {
     showDeviceManager(api, async () => {
+      if (!isAttached()) return;
+      hasSnapshot = false;
+      snapshot.replaceChildren(empty('设备已停用，正在重新核对设备状态…'));
+      readController?.abort();
       await activeRead;
       await load();
     });

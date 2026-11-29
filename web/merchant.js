@@ -688,7 +688,7 @@ export async function renderSettings(container, api, user, signal, { faqId, audi
   const devicePanel = panel('Android 现场操作', '', el('div', { class: 'surface-body' }, facts([
     ['开场', '在 Android 确认房间并启动助播'], ['USB 音频', '连接设备后在 Android 自检'], ['直播中', '在 Android 暂停、接管或结束助播'],
   ])));
-  const deviceStatus = deviceStatusPanel(api, { manage: true });
+  const deviceStatus = deviceStatusPanel(api, { signal, manage: true });
   const usage = providerUsagePanel(api, { workspaceId: user.workspace_id });
   container.replaceChildren(heading('直播配置', `${user.workspace_name || '商户工作区'} · Web 和 Android 共享已保存的配置`), version,
     el('div', { class: 'settings-grid' }, el('div', { class: 'stack' }, roomPanel, voicePanel, modelPanel, usage.element, narration.element),
