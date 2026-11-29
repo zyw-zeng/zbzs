@@ -301,7 +301,7 @@ export async function showSessionDetail(api, id, roomName, { admin = false } = {
   await readDetail();
 }
 
-export async function renderReports(container, api, mode, { overview = false, userId = '', signal } = {}) {
+export async function renderReports(container, api, mode, { overview = false, userId = '', sessionId = '', signal } = {}) {
   const admin = mode === 'admin';
   const prefix = admin ? '/admin/analytics' : '/reports';
   const range = el('select', { name: 'range_days' }, options([['7', '近 7 天'], ['30', '近 30 天']], 7));
@@ -576,5 +576,6 @@ export async function renderReports(container, api, mode, { overview = false, us
   scope.addEventListener('change', changeFilters);
   document.addEventListener('visibilitychange', schedule, { signal });
   signal.addEventListener('abort', () => window.clearTimeout(timer), { once: true });
-  await Promise.all([loadFilter(), load(), deviceStatus?.load()]);
+  await Promise.all([loadFilter(), load(), deviceStatus?.load(),
+    !admin && sessionId && isAttached() ? showSessionDetail(api, sessionId) : undefined]);
 }

@@ -3,14 +3,17 @@ package cn.zbzs.liveassistant
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioDeviceCallback
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -1247,6 +1250,11 @@ class MainActivity : Activity() {
             description("服务地址  ${api.origin}")
             description("共享配置版本  ${config?.data?.text("revision").orEmpty().ifEmpty { "待同步" }}")
             action("同步配置", false) { reload() }
+            api.loginScope?.takeIf(foregroundAuth::ownsLogin)?.let { scope ->
+                action("打开网页数据端", false) {
+                    if (currentPage == "我的") openMerchantReports(scope)
+                }
+            }
             action("退出当前设备") {
                 confirm("退出登录", "退出前停止本机送音。") {
                     cancelVoicePreview()
@@ -1263,6 +1271,16 @@ class MainActivity : Activity() {
 
     private fun JSONObject?.qualificationText(): String =
         accountQualificationText(this?.text("status").orEmpty(), this?.text("valid_until").orEmpty())
+
+    private fun openMerchantReports(scope: LoginScope, sessionId: String? = null) {
+        if (!loggedIn || isDestroyed || !foregroundAuth.ownsLogin(scope)) return
+        val url = api.merchantReportUrl(scope, sessionId) ?: return
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE))
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(this, "未找到可打开网页的浏览器。", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     private fun updateQualificationStatus() {
         val status = qualificationStatus ?: return
@@ -2193,6 +2211,7 @@ class MainActivity : Activity() {
         panel.description("业务场次编号  $displayedId").setTextIsSelectable(true)
         val copy = panel.action("复制本次诊断摘要", false) { }.apply { isEnabled = false }
         val copyHint = panel.description("场次状态已变化，请刷新后复制。").apply { visibility = View.GONE }
+        val webReport = panel.action("在网页查看此场次", false) { }.apply { isEnabled = false }
         val listenerChecks = panel.action("观众端听音记录", false) { }
         val content = linear().also { panel.addView(it) }
         val dialog = AlertDialog.Builder(this)
@@ -2223,6 +2242,7 @@ class MainActivity : Activity() {
             val enabled = diagnosticSummaryCurrent(snapshotScene, current)
             copy.isEnabled = enabled
             copyHint.visibility = if (snapshotScene != null && !enabled) View.VISIBLE else View.GONE
+            webReport.isEnabled = current != null && foregroundAuth.ownsLogin(scope)
             if (listenerDialog?.isShowing == true && listenerScene != current) listenerDialog?.dismiss()
         }
         copy.setOnClickListener {
@@ -2237,6 +2257,10 @@ class MainActivity : Activity() {
             val clipboard = getSystemService(ClipboardManager::class.java) ?: return@setOnClickListener
             clipboard.setPrimaryClip(ClipData.newPlainText("场次诊断摘要", summary))
             Toast.makeText(this, "已复制诊断摘要", Toast.LENGTH_SHORT).show()
+        }
+        webReport.setOnClickListener {
+            val scene = currentSummaryScene() ?: return@setOnClickListener
+            openMerchantReports(scope, scene.id)
         }
         listenerChecks.setOnClickListener {
             val scene = currentSummaryScene() ?: return@setOnClickListener

@@ -21,6 +21,8 @@ internal class ForegroundAuthChecks<Scope : Any> {
         revoked = false
     }
 
+    fun ownsLogin(scope: Scope): Boolean = login === scope
+
     fun enterForeground() {
         foregroundVisit = ++visitNumber
         latestCheckAt = null

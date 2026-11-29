@@ -34,6 +34,7 @@ fun main() {
     val old = checkNotNull(checks.beginIdle(100_000, fresh, busy = false, scenePolling = false))
     val replacement = Any()
     checks.useLogin(replacement)
+    check(checks.ownsLogin(replacement) && !checks.ownsLogin(fresh))
     val current = checkNotNull(checks.beginIdle(100_001, replacement, busy = false, scenePolling = false))
     check(!checks.finishIdle(old, 401, replacement))
     check(checks.takeRevocation(replacement) == null)
