@@ -77,6 +77,49 @@ def test_account_password_is_returned_once_and_reset_invalidates_all_sessions(cl
     assert login(client, "shop_a", reset.json()["data"]["initial_password"], "android")["user"]["id"] == user["id"]
 
 
+def test_admin_validity_update_requires_current_qualification_when_supplied(client):
+    admin = login(client, "test_admin", "Test-only-pass-123")["access_token"]
+    with client.app.state.session_factory() as db:
+        accounts.bootstrap_admin(db, "other_admin", "Other-test-only-pass-123")
+    other = login(client, "other_admin", "Other-test-only-pass-123")["access_token"]
+    _, _, user = onboard(client, admin, "renewal_conflict")
+    path = f"/admin/users/{user['id']}"
+    original = call(client, "GET", path, admin).json()["data"]
+    previous_version = original["qualification_version"]
+    later = str(date.today() + timedelta(days=90))
+    earlier = str(date.today() + timedelta(days=60))
+
+    renewed = call(client, "PATCH", path, other, json={"valid_until": later,
+                                                      "expected_qualification_version": previous_version})
+    assert renewed.status_code == 200, renewed.text
+    current = renewed.json()["data"]
+    assert current["qualification_version"] > previous_version
+    stale = call(client, "PATCH", path, admin, json={"valid_until": earlier,
+                                                   "expected_qualification_version": previous_version})
+    assert stale.status_code == 412
+    failure = stale.json()["error"]
+    assert failure["code"] == "qualification_version_conflict" and failure["details"]["current"] == current
+    wrong_workspace = call(client, "PATCH", path, admin, json={"valid_until": earlier,
+                           "expected_qualification_version": current["qualification_version"],
+                           "expected_workspace_id": "former-workspace"})
+    assert wrong_workspace.status_code == 412 and wrong_workspace.json()["error"]["details"]["current"] == current
+    assert call(client, "GET", path, admin).json()["data"] == current
+    audit_rows = call(client, "GET", path + "/audit", admin).json()["data"]["items"]
+    assert [entry["actor"] for entry in audit_rows if entry["action"] == "change_validity"] == ["other_admin"]
+
+    disabled = call(client, "POST", path + "/disable", other, {"Idempotency-Key": "disable-renewal"},
+                    json={"reason": "scope check"}).json()["data"]
+    assert disabled["qualification_version"] > current["qualification_version"]
+    stale_after_disable = call(client, "PATCH", path, admin, json={"valid_until": earlier,
+                                       "expected_qualification_version": current["qualification_version"]})
+    assert stale_after_disable.status_code == 412
+    restored = call(client, "POST", path + "/reactivate", other, {"Idempotency-Key": "reactivate-renewal"},
+                    json={"reason": "scope check"}).json()["data"]
+    assert restored["qualification_version"] > disabled["qualification_version"]
+    unguarded = call(client, "PATCH", path, other, json={"valid_until": later})
+    assert unguarded.status_code == 200 and unguarded.json()["data"]["valid_until"] == current["valid_until"]
+
+
 def test_shared_settings_and_faq_require_current_versions(client):
     admin = login(client, "test_admin", "Test-only-pass-123")["access_token"]
     _, _, user = onboard(client, admin, "shop_b")

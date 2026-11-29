@@ -328,11 +328,33 @@ export async function renderUser(container, api, id, routeSearch, administrator,
     const submit = submitButton('保存有效期');
     const error = errorArea();
     const form = el('form', { class: 'form' }, field('服务有效期', input, '所选日期当天有效，按北京时间计算。'), error, submit);
+    let qualification = account;
     form.addEventListener('submit', (event) => {
       event.preventDefault();
       run(submit, error, async () => {
-        const { data } = await api(path, { method: 'PATCH', body: { valid_until: input.value } });
-        acceptAccountChange(data, form);
+        if (!Number.isSafeInteger(qualification.qualification_version) || !qualification.workspace_id) {
+          throw new Error('暂时无法核对当前资格版本，请重新加载账号详情。');
+        }
+        try {
+          const { data } = await api(path, { method: 'PATCH', body: { valid_until: input.value,
+            expected_qualification_version: qualification.qualification_version, expected_workspace_id: qualification.workspace_id } });
+          acceptAccountChange(data, form);
+        } catch (failure) {
+          const current = failure.details?.current;
+          if (failure.code !== 'qualification_version_conflict' || current?.id !== account.id ||
+            !Number.isSafeInteger(current.qualification_version)) throw failure;
+          if (signal.aborted || !form.closest('dialog')?.open) return;
+          if (current.workspace_id !== qualification.workspace_id) {
+            reloadAccount();
+            throw new Error('商户工作区已变更。请关闭窗口并核对账号详情后再修改有效期。');
+          }
+          qualification = current;
+          if (account.workspace_id === current.workspace_id && account.qualification_version < current.qualification_version) {
+            account = current;
+            drawAccount();
+          }
+          throw new Error(`商户资格已更新。当前服务有效期为 ${validityDay(current.valid_until)}。本次填写已保留，请核对后再次保存。`);
+        }
       });
     });
     showDialog('修改商户有效期', form);

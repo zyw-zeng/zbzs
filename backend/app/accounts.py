@@ -66,6 +66,8 @@ class CreateUserInput(Input):
 
 class ValidityInput(Input):
     valid_until: date
+    expected_qualification_version: int | None = Field(default=None, ge=1, strict=True)
+    expected_workspace_id: str | None = Field(default=None, min_length=1, max_length=36)
 
 
 class ReasonInput(Input):
@@ -213,7 +215,13 @@ def merchant(db: Session, target_id: str, *, lock: bool = False):
     workspace, entitlement = get_workspace(db, user)
     if workspace is None:
         raise ApiError(404, "user_not_found", "未找到直播商户工作区")
+    if lock:
+        db.refresh(entitlement, with_for_update=True)
     return user, workspace, entitlement
+
+
+def qualification_data(user: User, workspace: Workspace, entitlement: Entitlement, *, now: datetime | None = None) -> dict:
+    return {**user_data(user, workspace, entitlement, now=now), "qualification_version": entitlement.version}
 
 
 def canonical_entitled_workspaces(user_id: str | None = None):
@@ -335,7 +343,7 @@ def create_user(payload: CreateUserInput, request: Request, admin: Principal = D
 
 @router.get("/admin/users/{user_id}")
 def get_user(user_id: str, request: Request, _admin: Principal = Depends(require_admin), db: Session = Depends(get_db)):
-    return success(request, user_data(*merchant(db, user_id)))
+    return success(request, qualification_data(*merchant(db, user_id)))
 
 
 @router.patch("/admin/users/{user_id}")
@@ -343,9 +351,15 @@ def edit_user(user_id: str, payload: ValidityInput, request: Request, admin: Pri
               db: Session = Depends(get_db)):
     user, workspace, entitlement = merchant(db, user_id, lock=True)
     now = utc_now()
+    if (payload.expected_qualification_version not in (None, entitlement.version)
+            or payload.expected_workspace_id not in (None, workspace.id)):
+        raise ApiError(412, "qualification_version_conflict", "商户资格已更新，请核对当前有效期",
+                       {"current": qualification_data(user, workspace, entitlement, now=now)})
     previous = as_utc(entitlement.valid_until)
     cutoff = service_cutoff(payload.valid_until, now=now)
     entitlement.valid_until = cutoff
+    if cutoff != previous:
+        entitlement.version += 1
     sessions = update(AuthSession).where(
         AuthSession.workspace_id == workspace.id, AuthSession.revoked_at.is_(None),
     )
@@ -362,7 +376,7 @@ def edit_user(user_id: str, payload: ValidityInput, request: Request, admin: Pri
     if cutoff < previous:
         invalidate_live(request, db, workspace.id, user_id=user.id, reason="entitlement_shortened", valid_until=cutoff)
     audit(request, db, admin, user, workspace, "change_validity", {"before": iso(previous), "after": iso(cutoff)})
-    result = user_data(user, workspace, entitlement, now=now)
+    result = qualification_data(user, workspace, entitlement, now=now)
     db.commit()
     return success(request, result)
 
@@ -378,7 +392,9 @@ def change_account(user_id: str, action: Literal["disable", "reactivate", "reset
         if action == "reactivate":
             if as_utc(entitlement.valid_until) <= now:
                 raise ApiError(409, "entitlement_expired", "请先调整有效期")
-            entitlement.disabled_at = None
+            if entitlement.disabled_at is not None:
+                entitlement.disabled_at = None
+                entitlement.version += 1
         elif action == "reset-password" or entitlement.disabled_at is None:
             if action == "disable":
                 entitlement.disabled_at = now
@@ -390,7 +406,7 @@ def change_account(user_id: str, action: Literal["disable", "reactivate", "reset
             db.execute(update(AuthSession).where(AuthSession.user_id == user.id,
                                                  AuthSession.revoked_at.is_(None)).values(revoked_at=now))
             invalidate_live(request, db, workspace.id, user_id=user.id, reason=action)
-        result.update(user_data(user, workspace, entitlement))
+        result.update(qualification_data(user, workspace, entitlement))
         audit(request, db, admin, user, workspace, action, {"before": prior, "after": result["status"]}, payload.reason)
         return 200, result, REDACT_HEADERS if action == "reset-password" else None
 
