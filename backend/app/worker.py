@@ -407,6 +407,7 @@ def claim_generation(sessions, kind=None):
             incident(db, row, "voice_unavailable", now)
             return None
         task.status = "generating"
+        task.generation_started_at = task.generation_started_at or utc_now()
         task.generation_worker = id_value()
         task.generation_expires_at = min(as_utc(task.expires_at), now + GENERATION_LEASE)
         return Generation(task.id, row.id, task.generation_worker, task.answer, voice.provider_voice_id,
@@ -456,6 +457,7 @@ def finish_generation(sessions, generation, media, *, audio=None, error=None):
         task.audio_sha256 = hashlib.sha256(audio.wav).hexdigest()
         task.audio_size = len(audio.wav)
         task.duration_ms = audio.duration_ms
+        task.audio_ready_at = utc_now()
         task.status = "ready"
 
 

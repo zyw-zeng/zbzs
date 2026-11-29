@@ -1,0 +1,96 @@
+"""Expose recent comment-to-play timings using persisted device evidence."""
+
+from datetime import timedelta
+
+from fastapi import APIRouter, Request
+from sqlalchemy import and_, func, select
+
+from .contracts import success
+from .db import as_utc, utc_now
+from .narration_runtime import NARRATION_ORIGIN
+from .operations import source_state
+from .runtime import Android, Db, SIGNAL_TIMEOUT, session_for, stamp
+from .runtime_models import CommentEvent, DeviceSignal, PlaybackReceipt, PlaybackTask
+
+
+pipeline_router = APIRouter()
+TRACE_LIMIT = 5
+ACK_STAGES = ("accepted", "playing", "completed")
+
+
+def observed_stamp(value, now):
+    return stamp(value) if value is not None and as_utc(value) <= now else None
+
+
+def scene_receipts(scene, now):
+    return (
+        PlaybackTask.session_id == scene.id,
+        PlaybackReceipt.device_id == scene.device_id,
+        PlaybackReceipt.received_at >= PlaybackTask.created_at,
+        PlaybackReceipt.received_at <= now,
+    )
+
+
+def trace_view(event, stage_receipts, now):
+    accepted, playing, completed = (stage_receipts.get((event.task_id, stage)) for stage in ACK_STAGES)
+    elapsed = as_utc(playing) - as_utc(event.received_at) if playing else None
+    return {
+        "event_id": event.event_id, "source_at": observed_stamp(event.source_at, now),
+        "received_at": stamp(event.received_at), "decision": event.decision, "reason_code": event.reason_code,
+        "task_id": event.task_id, "task_status": event.task_status, "queued_at": observed_stamp(event.queued_at, now),
+        "generation_started_at": observed_stamp(event.generation_started_at, now),
+        "audio_ready_at": observed_stamp(event.audio_ready_at, now), "dispatched_at": observed_stamp(event.dispatched_at, now),
+        "accepted_at": stamp(accepted), "playing_at": stamp(playing), "completed_at": stamp(completed),
+        "receive_to_play_ms": (elapsed // timedelta(milliseconds=1)
+                               if elapsed is not None and elapsed >= timedelta(0) else None),
+    }
+
+
+def pipeline_snapshot(db, scene):
+    now = utc_now()
+    signal = db.execute(select(DeviceSignal.seen_at, DeviceSignal.usb_ready).where(
+        DeviceSignal.device_id == scene.device_id, DeviceSignal.workspace_id == scene.workspace_id,
+        DeviceSignal.seen_at <= now,
+    )).one_or_none()
+    device_state = "missing"
+    if signal:
+        device_state = "online" if as_utc(signal.seen_at) > now - SIGNAL_TIMEOUT else "stale"
+
+    events = db.execute(select(
+        CommentEvent.id.label("event_id"), CommentEvent.source_at, CommentEvent.received_at,
+        CommentEvent.decision, CommentEvent.reason_code, PlaybackTask.id.label("task_id"),
+        PlaybackTask.status.label("task_status"), PlaybackTask.created_at.label("queued_at"),
+        PlaybackTask.generation_started_at, PlaybackTask.audio_ready_at, PlaybackTask.dispatched_at,
+    ).outerjoin(PlaybackTask, and_(
+        PlaybackTask.comment_id == CommentEvent.id, PlaybackTask.session_id == scene.id,
+    )).where(
+        CommentEvent.session_id == scene.id, CommentEvent.source != NARRATION_ORIGIN, CommentEvent.received_at <= now,
+    ).order_by(CommentEvent.received_at.desc(), CommentEvent.id.desc()).limit(TRACE_LIMIT)).all()
+
+    receipt_filters = scene_receipts(scene, now)
+    last_receipt_at = db.scalar(select(func.max(PlaybackReceipt.received_at)).join(
+        PlaybackTask, PlaybackTask.id == PlaybackReceipt.task_id,
+    ).where(*receipt_filters))
+    task_ids = [event.task_id for event in events if event.task_id is not None]
+    stages = {}
+    if task_ids:
+        receipts = db.execute(select(PlaybackReceipt.task_id, PlaybackReceipt.status, func.min(PlaybackReceipt.received_at))
+                              .join(PlaybackTask, PlaybackTask.id == PlaybackReceipt.task_id)
+                              .where(*receipt_filters, PlaybackReceipt.task_id.in_(task_ids),
+                                     PlaybackReceipt.status.in_(ACK_STAGES))
+                              .group_by(PlaybackReceipt.task_id, PlaybackReceipt.status))
+        stages = {(task_id, status): seen_at for task_id, status, seen_at in receipts}
+
+    return {
+        "as_of": stamp(now), "source_state": source_state(scene, now), "device_state": device_state,
+        "usb_ready": bool(device_state == "online" and signal.usb_ready),
+        "last_device_at": stamp(signal.seen_at) if signal else None,
+        "last_comment_at": stamp(events[0].received_at) if events else None, "last_receipt_at": stamp(last_receipt_at),
+        "traces": [trace_view(event, stages, now) for event in events],
+    }
+
+
+@pipeline_router.get("/app/sessions/{session_id}/diagnostics")
+def session_diagnostics(session_id: str, request: Request, db: Db, actor: Android):
+    scene = session_for(db, actor, session_id)
+    return success(request, pipeline_snapshot(db, scene), headers={"Cache-Control": "private, no-store"})

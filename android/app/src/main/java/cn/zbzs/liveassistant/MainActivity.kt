@@ -86,6 +86,7 @@ class MainActivity : Activity() {
     private var commentsLoading = false
     private var showCommentLoading = false
     private var commentsFailed = false
+    private var diagnosticDialog: AlertDialog? = null
     @Volatile private var trialAllowed = false
     private var refreshingSession = false
 
@@ -148,6 +149,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        diagnosticDialog?.dismiss()
         jobs.shutdown()
         commentJobs.shutdownNow()
         super.onDestroy()
@@ -354,6 +356,7 @@ class MainActivity : Activity() {
                 notice = "已停止本机送音"
                 render()
             }
+            if (live != null) action("场次诊断", false) { showDiagnostics(live.text("id")) }
         }
         page.card().apply {
             heading("最近弹幕", 18)
@@ -1169,6 +1172,163 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun showDiagnostics(sessionId: String) {
+        if (sessionId.isEmpty()) return
+        val content = linear().apply { setPadding(dp(22), dp(6), dp(22), dp(10)) }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("场次诊断")
+            .setView(ScrollView(this).apply { addView(content) })
+            .setPositiveButton("关闭", null)
+            .setNeutralButton("刷新", null)
+            .create()
+        var snapshot: JSONObject? = null
+        var selectedEventId = ""
+        dialog.setOnDismissListener {
+            if (diagnosticDialog === dialog) diagnosticDialog = null
+        }
+        dialog.setOnShowListener {
+            val refresh = dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
+            fun load() {
+                refresh.isEnabled = false
+                if (snapshot == null) {
+                    content.removeAllViews()
+                    content.description("正在读取场次诊断…")
+                }
+                commentJobs.execute {
+                    val result = runCatching { api.call("GET", "app/sessions/$sessionId/diagnostics").data }
+                    main.post {
+                        if (isDestroyed || !dialog.isShowing) return@post
+                        if (!loggedIn || session?.text("id") != sessionId) {
+                            dialog.dismiss()
+                            return@post
+                        }
+                        refresh.isEnabled = true
+                        content.removeAllViews()
+                        result.onSuccess { snapshot = it }.onFailure { error ->
+                            if (error is ApiError && error.status in listOf(401, 403, 404)) snapshot = null
+                            content.description(if (snapshot == null) "场次诊断暂不可用，请重试"
+                            else "刷新失败，显示上次读取的快照").setTextColor(ERROR)
+                        }
+                        snapshot?.let { showDiagnosticSnapshot(content, it, selectedEventId) { id -> selectedEventId = id } }
+                    }
+                }
+            }
+            refresh.setOnClickListener { load() }
+            load()
+        }
+        diagnosticDialog = dialog
+        dialog.show()
+    }
+
+    private fun showDiagnosticSnapshot(content: LinearLayout, snapshot: JSONObject, selectedEventId: String,
+                                       selectEvent: (String) -> Unit) {
+        val source = when (snapshot.text("source_state")) {
+            "connected" -> "采集源已连接"
+            "starting" -> "采集源连接中"
+            "expired" -> "采集源信号已过期"
+            "inactive" -> "采集源未运行"
+            "fixture" -> "使用模拟评论源"
+            else -> "采集源状态未知"
+        }
+        val device = when (snapshot.text("device_state")) {
+            "online" -> "设备在线"
+            "stale" -> "设备信号已过期"
+            "missing" -> "未收到设备信号"
+            else -> "设备状态未知"
+        }
+        val usbStatus = if (snapshot.optBoolean("usb_ready")) "USB 已报告就绪" else "USB 未就绪"
+        content.description("$source · $device · $usbStatus")
+        content.diagnosticTimes(snapshot, listOf(
+            "as_of" to "快照时间",
+            "last_device_at" to "最近设备信号",
+            "last_comment_at" to "最近评论",
+            "last_receipt_at" to "最近设备回执"
+        ))
+
+        content.heading("最近送音链路", 17)
+        content.description("设备回执记录本机送音。观众端收听需单独验证。")
+        val rows = snapshot.optJSONArray("traces")
+        val traces = if (rows == null) emptyList() else (0 until rows.length()).mapNotNull(rows::optJSONObject)
+        if (traces.isEmpty()) {
+            content.description("本场暂无可追踪的评论")
+            return
+        }
+        val selected = traces.indexOfFirst { it.text("event_id") == selectedEventId }.coerceAtLeast(0)
+        val details = linear()
+        fun showTrace(index: Int) {
+            val trace = traces.getOrNull(index) ?: return
+            selectEvent(if (index == 0) "" else trace.text("event_id"))
+            details.removeAllViews()
+            renderDiagnosticTrace(details, trace)
+        }
+        if (traces.size > 1) {
+            content.selector(traces.mapIndexed { index, trace ->
+                val label = if (index == 0) "最新" else "第 ${index + 1} 条"
+                val received = diagnosticTime(trace.text("received_at"))
+                if (received == null) label else "$label · $received"
+            }, selected).onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    showTrace(position)
+                }
+
+                override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+            }
+        }
+        content.addView(details)
+        showTrace(selected)
+    }
+
+    private fun renderDiagnosticTrace(details: LinearLayout, trace: JSONObject) {
+        val decision = trace.text("decision")
+        val labels = listOf(commentDecisionLabel(decision).ifEmpty { decision },
+            commentReasonLabel(trace.text("reason_code"))).filter(String::isNotEmpty).distinct()
+        if (labels.isNotEmpty()) details.description(labels.joinToString(" · "))
+        val task = trace.text("task_status")
+        if (task.isNotEmpty()) details.description("播报任务  " + when (task) {
+            "queued" -> "等待合成"
+            "generating" -> "合成中"
+            "ready" -> "音频就绪"
+            "dispatched" -> "已发给设备"
+            "accepted" -> "设备已接单"
+            "playing" -> "本机送音中"
+            "completed" -> "本机送音已完成"
+            "expired" -> "已过期"
+            "stopped" -> "已停止"
+            "failed" -> "失败"
+            else -> task
+        })
+        details.diagnosticTimes(trace, listOf(
+            "source_at" to "平台评论时间",
+            "received_at" to "后端收到评论",
+            "queued_at" to "任务入队",
+            "generation_started_at" to "开始合成",
+            "audio_ready_at" to "音频就绪",
+            "dispatched_at" to "派发设备",
+            "accepted_at" to "设备接单",
+            "playing_at" to "本机起播回执",
+            "completed_at" to "本机完成回执"
+        ))
+        val elapsed = trace.optLong("receive_to_play_ms", -1L)
+        if (elapsed >= 0) details.description("评论接收至本机起播回执  $elapsed ms")
+        listOf("event_id" to "事件", "task_id" to "任务").forEach { (key, label) ->
+            val value = trace.text(key)
+            if (value.isNotEmpty()) details.description("$label  $value").apply {
+                textSize = 12f
+                setTextIsSelectable(true)
+            }
+        }
+    }
+
+    private fun LinearLayout.diagnosticTimes(data: JSONObject, fields: List<Pair<String, String>>) {
+        fields.forEach { (key, label) ->
+            diagnosticTime(data.text(key))?.let { description("$label  $it") }
+        }
+    }
+
+    private fun diagnosticTime(value: String): String? = runCatching {
+        DIAGNOSTIC_TIME.format(OffsetDateTime.parse(value).atZoneSameInstant(ZoneId.systemDefault()))
+    }.getOrNull()
+
     private fun renderComments() {
         val panel = commentPanel ?: return
         panel.removeAllViews()
@@ -1184,16 +1344,7 @@ class MainActivity : Activity() {
             val time = runCatching {
                 "接收 " + COMMENT_TIME.format(Instant.parse(comment.receivedAt).atZone(ZoneId.systemDefault()))
             }.getOrNull()
-            val decision = when (comment.decision) {
-                "handoff" -> "待人工处理"
-                "shadow" -> "影子观察"
-                "queued" -> "已排队"
-                "queue_full" -> "播报队列已满"
-                "voice_unavailable" -> "暂时无法生成语音"
-                "model_pending" -> "等待模型处理"
-                "model_running" -> "模型处理中"
-                else -> ""
-            }
+            val decision = commentDecisionLabel(comment.decision)
             val details = listOfNotNull(time, decision.ifEmpty { null }).joinToString(" · ")
             if (details.isNotEmpty()) panel.description(details).textSize = 12f
             panel.description(comment.text).apply {
@@ -1207,31 +1358,7 @@ class MainActivity : Activity() {
                 "ignore" -> "不播报"
                 else -> comment.action
             }
-            val reason = when (comment.reasonCode) {
-                "faq_match" -> "匹配已发布问答"
-                "product_fact_match" -> "匹配已发布商品事实"
-                "ambiguous_faq" -> "匹配到多条问答"
-                "ambiguous_fact" -> "匹配到多条商品事实"
-                "fact_expired" -> "匹配的商品事实已到期"
-                "comment_too_long" -> "评论过长，已记录"
-                "no_match" -> "没有匹配的已审核内容"
-                "source_unverified" -> "未能确认弹幕来源"
-                "shadow_mode" -> "影子观察"
-                "queue_full" -> "播报队列已满"
-                "voice_unavailable" -> "语音不可用"
-                "model_selected" -> "模型选中已审回复"
-                "model_observed" -> "模型建议已记录"
-                "model_abstained" -> "模型未选出可用回复"
-                "model_timeout" -> "模型处理超时"
-                "model_unavailable" -> "模型服务不可用"
-                "model_invalid_result" -> "模型结果无法验证"
-                "model_forbidden" -> "房间未获模型处理授权"
-                "model_sensitive_input" -> "评论含敏感内容，已跳过模型处理"
-                "model_rate_limited" -> "达到模型处理频率限制"
-                "model_evidence_changed" -> "回复依据已更新"
-                "model_cancelled" -> "模型处理已取消"
-                else -> comment.reasonCode
-            }
+            val reason = commentReasonLabel(comment.reasonCode)
             val outcome = listOf(action, reason).filter(String::isNotEmpty).joinToString(" · ")
             if (outcome.isNotEmpty()) panel.description(outcome).textSize = 12f
             comment.evidence?.let { evidence ->
@@ -1250,6 +1377,43 @@ class MainActivity : Activity() {
                 }
             }
         }
+    }
+
+    private fun commentDecisionLabel(decision: String) = when (decision) {
+        "handoff" -> "待人工处理"
+        "shadow" -> "影子观察"
+        "queued" -> "已排队"
+        "queue_full" -> "播报队列已满"
+        "voice_unavailable" -> "暂时无法生成语音"
+        "model_pending" -> "等待模型处理"
+        "model_running" -> "模型处理中"
+        else -> ""
+    }
+
+    private fun commentReasonLabel(reason: String) = when (reason) {
+        "faq_match" -> "匹配已发布问答"
+        "product_fact_match" -> "匹配已发布商品事实"
+        "ambiguous_faq" -> "匹配到多条问答"
+        "ambiguous_fact" -> "匹配到多条商品事实"
+        "fact_expired" -> "匹配的商品事实已到期"
+        "comment_too_long" -> "评论过长，已记录"
+        "no_match" -> "没有匹配的已审核内容"
+        "source_unverified" -> "未能确认弹幕来源"
+        "shadow_mode" -> "影子观察"
+        "queue_full" -> "播报队列已满"
+        "voice_unavailable" -> "语音不可用"
+        "model_selected" -> "模型选中已审回复"
+        "model_observed" -> "模型建议已记录"
+        "model_abstained" -> "模型未选出可用回复"
+        "model_timeout" -> "模型处理超时"
+        "model_unavailable" -> "模型服务不可用"
+        "model_invalid_result" -> "模型结果无法验证"
+        "model_forbidden" -> "房间未获模型处理授权"
+        "model_sensitive_input" -> "评论含敏感内容，已跳过模型处理"
+        "model_rate_limited" -> "达到模型处理频率限制"
+        "model_evidence_changed" -> "回复依据已更新"
+        "model_cancelled" -> "模型处理已取消"
+        else -> reason
     }
 
     private fun clearComments() {
@@ -1344,6 +1508,7 @@ class MainActivity : Activity() {
     }
 
     private fun signOut() {
+        diagnosticDialog?.dismiss()
         loggedIn = false
         passwordValue = ""
         deviceId = ""
@@ -1497,6 +1662,7 @@ class MainActivity : Activity() {
         private const val NOTIFICATION_PERMISSION = 41
         private const val RECORD_PERMISSION = 42
         private val COMMENT_TIME = DateTimeFormatter.ofPattern("HH:mm:ss")
+        private val DIAGNOSTIC_TIME = DateTimeFormatter.ofPattern("MM-dd HH:mm:ss.SSS")
         private val MODEL_MODES = listOf("off" to "关闭", "observe" to "仅记录", "assist" to "播报已审回复")
         private val FACT_LOCAL_TIME = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm")
             .withResolverStyle(ResolverStyle.STRICT)

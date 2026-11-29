@@ -78,11 +78,13 @@ def next_play(db, row, signal, now, media):
     if not current_task_content(db, row, task, now) or task.kind == "narration" and not row.narration_enabled:
         task.status = "stopped"
         return None
-    if utc(task.expires_at) <= now + timedelta(milliseconds=task.duration_ms + 500):
+    dispatched_at = datetime.now(UTC)
+    if utc(task.expires_at) <= dispatched_at + timedelta(milliseconds=task.duration_ms + 500):
         task.status = "expired"
         return None
     signal.send_sequence += 1
     task.status = "dispatched"
+    task.dispatched_at = dispatched_at
     if task.kind == "narration":
         row.narration_position += 1
     return {

@@ -357,6 +357,7 @@ def fixture_comment(session_id: str, payload: CommentText, request: Request, db:
             directory = request.app.state.runtime_media
             directory.mkdir(parents=True, exist_ok=True)
             (directory / f"{task.id}.wav").write_bytes(audio)
+            task.audio_ready_at = datetime.now(UTC)
             db.add(task)
     db.commit()
     return success(request, {"event_id": event.id, "decision": event.decision, "task_id": task.id if task else None})
@@ -400,6 +401,7 @@ def device_media(media_id: str, task_id: str, request: Request, db: Db, device: 
 
 def configure_runtime(app: FastAPI) -> None:
     from .operations import operations_router
+    from .pipeline import pipeline_router
     from .runtime_reports import reports_router
     from .runtime_stream import stream_router
 
@@ -411,6 +413,7 @@ def configure_runtime(app: FastAPI) -> None:
     app.include_router(stream_router, prefix="/api/v1/live")
     app.include_router(reports_router, prefix="/api/v1/live")
     app.include_router(operations_router, prefix="/api/v1/live")
+    app.include_router(pipeline_router, prefix="/api/v1/live")
     web = Path(__file__).resolve().parents[2] / "web"
     if (web / "index.html").is_file():
         app.mount("/", StaticFiles(directory=web, html=True), name="web")

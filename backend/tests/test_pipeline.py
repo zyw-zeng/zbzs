@@ -1,0 +1,117 @@
+from datetime import timedelta
+from uuid import uuid4
+
+from app.db import utc_now
+from app.narration_runtime import NARRATION_ORIGIN
+from app.runtime_models import CommentEvent, DeviceSignal, LiveSession, PlaybackReceipt, PlaybackTask
+from test_runtime import data, login, send
+from test_worker import PLATFORM_SESSION_ID, provision, real_source_client
+
+
+def admin_token(client):
+    return login(client, "platform-admin", "local-worker-admin-only", "web")
+
+
+def test_empty_pipeline_requires_android_and_scopes_reports(real_source_client):
+    client = real_source_client
+    admin = admin_token(client)
+    android, device, session_id = provision(client)
+    path = f"/app/sessions/{session_id}/diagnostics"
+    empty = data(send(client, "GET", path, android))
+    assert empty["as_of"].endswith("+00:00")
+    assert empty["source_state"] == "inactive" and empty["device_state"] == "missing"
+    assert empty["usb_ready"] is False and empty["traces"] == []
+    assert empty["last_device_at"] is empty["last_comment_at"] is empty["last_receipt_at"] is None
+    assert send(client, "GET", path).status_code == 401
+    assert send(client, "GET", path, admin).status_code == 403
+    assert send(client, "GET", path, device).status_code == 401
+
+    other = data(send(client, "POST", "/admin/users", admin, {
+        "username": "other-pipeline-merchant", "workspace_name": "其他商户", "valid_until": "2099-12-31",
+    }), 201)
+    android_other = login(client, other["username"], other["initial_password"], "android")
+    web_other = login(client, other["username"], other["initial_password"], "web")
+    assert send(client, "GET", path, android_other).status_code == 404
+    assert send(client, "GET", path, web_other).status_code == 401
+    assert send(client, "GET", f"/reports/sessions/{session_id}", web_other).status_code == 404
+
+
+def test_pipeline_uses_only_observed_same_device_stages_and_excludes_text(real_source_client):
+    client = real_source_client
+    admin = admin_token(client)
+    android, _, session_id = provision(client)
+    other_device = data(send(client, "POST", "/app/installations", android, {
+        "installation_id": str(uuid4()), "label": "另一终端",
+    }), 201)["id"]
+    now = utc_now()
+    base = now - timedelta(seconds=30)
+    complete_id, incomplete_id = str(uuid4()), str(uuid4())
+    complete_task, incomplete_task = str(uuid4()), str(uuid4())
+    sessions = client.app.state.session_factory
+    with sessions.begin() as db:
+        row = db.get(LiveSession, session_id)
+        row.status = "active"
+        row.started_at = base
+        row.platform_session_id = PLATFORM_SESSION_ID
+        row.source_owner = str(uuid4())
+        row.source_expires_at = now + timedelta(seconds=40)
+        db.add(DeviceSignal(device_id=row.device_id, workspace_id=row.workspace_id, connection_id=str(uuid4()),
+                            seen_at=now, usb_ready=True, route="private-usb-route"))
+        for event_id, received, source_at, source in (
+            (complete_id, base, base - timedelta(seconds=1), "douyinlive"),
+            (incomplete_id, base + timedelta(seconds=2), None, "douyinlive"),
+            *((str(uuid4()), base - timedelta(seconds=offset), None, "douyinlive") for offset in range(3, 7)),
+            (str(uuid4()), now, None, NARRATION_ORIGIN),
+        ):
+            db.add(CommentEvent(id=event_id, session_id=row.id, text="private-original-comment", source=source,
+                                source_at=source_at, received_at=received, decision="queued", reason_code="faq_match"))
+        db.flush()
+        for task_id, event_id, queued in ((complete_task, complete_id, base + timedelta(milliseconds=100)),
+                                          (incomplete_task, incomplete_id, base + timedelta(seconds=3))):
+            db.add(PlaybackTask(id=task_id, comment_id=event_id, session_id=row.id, generation=0, status="completed",
+                                answer="private-approved-answer", faq_revision=1, config_revision=1,
+                                expires_at=now, created_at=queued, audio_sha256="", audio_size=0, duration_ms=0,
+                                generation_started_at=base + timedelta(milliseconds=200) if task_id == complete_task else None,
+                                audio_ready_at=base + timedelta(milliseconds=600) if task_id == complete_task else None,
+                                dispatched_at=base + timedelta(milliseconds=800) if task_id == complete_task else None))
+        db.flush()
+        for task_id, seen_device, seq, status, seen in (
+            (complete_task, row.device_id, 1, "accepted", base + timedelta(seconds=1)),
+            (complete_task, row.device_id, 2, "playing", base + timedelta(milliseconds=1250)),
+            (complete_task, row.device_id, 3, "completed", base + timedelta(milliseconds=1850)),
+            (incomplete_task, other_device, 1, "playing", now - timedelta(seconds=1)),
+            (incomplete_task, row.device_id, 1, "completed", now + timedelta(seconds=20)),
+        ):
+            db.add(PlaybackReceipt(event_id=str(uuid4()), task_id=task_id, device_id=seen_device,
+                                   ack_seq=seq, status=status, received_at=seen))
+
+    reply = send(client, "GET", f"/app/sessions/{session_id}/diagnostics", android)
+    snapshot = data(reply)
+    assert snapshot["source_state"] == "connected" and snapshot["device_state"] == "online" and snapshot["usb_ready"]
+    assert snapshot["last_device_at"] == now.isoformat()
+    assert snapshot["last_comment_at"] == (base + timedelta(seconds=2)).isoformat()
+    assert snapshot["last_receipt_at"] == (base + timedelta(milliseconds=1850)).isoformat()
+    assert len(snapshot["traces"]) == 5
+    incomplete, complete, *_ = snapshot["traces"]
+    assert complete == {
+        "event_id": complete_id, "source_at": (base - timedelta(seconds=1)).isoformat(),
+        "received_at": base.isoformat(), "decision": "queued", "reason_code": "faq_match",
+        "task_id": complete_task, "task_status": "completed", "queued_at": (base + timedelta(milliseconds=100)).isoformat(),
+        "generation_started_at": (base + timedelta(milliseconds=200)).isoformat(),
+        "audio_ready_at": (base + timedelta(milliseconds=600)).isoformat(),
+        "dispatched_at": (base + timedelta(milliseconds=800)).isoformat(),
+        "accepted_at": (base + timedelta(seconds=1)).isoformat(), "playing_at": (base + timedelta(milliseconds=1250)).isoformat(),
+        "completed_at": (base + timedelta(milliseconds=1850)).isoformat(), "receive_to_play_ms": 1250,
+    }
+    assert incomplete["event_id"] == incomplete_id and incomplete["task_status"] == "completed"
+    assert all(incomplete[key] is None for key in ("source_at", "generation_started_at", "audio_ready_at", "dispatched_at",
+                                                     "accepted_at", "playing_at", "completed_at", "receive_to_play_ms"))
+    assert snapshot["traces"][2]["task_id"] is None
+    assert "private-" not in reply.text
+
+    merchant = data(send(client, "GET", f"/reports/sessions/{session_id}", android))
+    assert merchant["pipeline"]["traces"] == snapshot["traces"] and "comment_decisions" in merchant
+    admin_reply = send(client, "GET", f"/admin/analytics/sessions/{session_id}", admin)
+    detail = data(admin_reply)
+    assert detail["pipeline"]["traces"] == snapshot["traces"] and "comment_decisions" not in detail
+    assert "private-" not in admin_reply.text

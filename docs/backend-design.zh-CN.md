@@ -377,6 +377,7 @@ Android 在确认音轨开始送音时记录 `playing`，按播放位置确认�
 | `POST /app/installations/{id}/token` | Android 用仍有效的商户会话为该安装实例取得或续领设备短期令牌。校验安装归属、状态和凭据版本，响应不可缓存 |
 | `POST /app/sessions`、`GET /app/sessions/{id}` | Android 创建准备中的场次或读取状态。请求指定授权 `room_id`、登记 `device_id` 和允许的 `mode`。读取分别返回会话、平台场次、评论源、USB 及设备租约状态 |
 | `GET /app/sessions/{id}/comments` | Android 查询当前工作区的最近评论。响应包含接收时间、处理状态、`action`、`reason_code` 和 `evidence` |
+| `GET /app/sessions/{id}/diagnostics` | Android 查看本工作区场次的来源、设备及最近 5 条评论到播报的时间线。Web 商户和管理员在各自场次明细中读取同一快照 |
 | `POST /app/sessions/{id}/controls` | Android 发送 `start`、`pause`、`resume`、`takeover`、`stop`、`narration_on` 或 `narration_off`，校验状态与 `expected_generation`。仅值守场次可在创建时设置 `narration_enabled`，或在已启动的场次切换讲解。`start`、`stop` 异步返回 `202`。抖音开停播由授权开播端负责 |
 | `WSS /devices/stream` | 完整路径为 `/api/v1/live/devices/stream`。设备令牌建连，传输播放、取消、租约及 ACK。详细消息见第 8 节 |
 | `GET /devices/media/{id}?task_id=…` | 设备凭令牌下载任务对应的私有音频。下载前核对设备、工作区、有效租约、任务代次和期限 |
@@ -457,6 +458,8 @@ Android 在 `/app/sessions/{id}/controls` 请求体中附上当前读取到的�
 本地验收可用单主机 PostgreSQL、API 和 worker。正式部署把数据库和采集服务置于私网，经 TLS 对 Web 和 Android 提供 HTTPS/WSS。管理员首账号通过部署引导一次性建立，账户密码按 Argon2id 保存摘要。密钥由环境或密钥服务注入，浏览器和 Android 仅持有对应会话凭据。API 的 `/healthz` 仅检查进程，`/readyz` 检查数据库及迁移版本。评论来源可用性、worker 心跳和设备状态分别由内部诊断查询呈现。
 
 worker 每两秒续写一次进程心跳，正常退出时标记停止，八秒未更新的实例显示失联。管理员运行诊断独立展示来源租约、最近收到评论的时刻、设备心跳及 USB 就绪状态。来源已连接且没有收到评论时，可以正常显示为暂无评论。故障汇总使用最近 15 分钟的固定类别，用户正文、设备原始路由和供应商凭据不进入管理视图。
+
+场次诊断把每条评论与对应的播放任务和这台设备的有效回执关联。服务端保存首次领取合成任务、音频就绪和下发的 UTC 时间。历史数据缺少的阶段保留为空。端侧完成回执用于判定 Android 送音完成，观众侧实际可听使用独立设备验证。[现场联调与验收](field-acceptance.zh-CN.md)
 
 [OWASP 密码存储指南](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html)
 

@@ -8,6 +8,7 @@ from sqlalchemy import func, select
 
 from .contracts import ApiError, success
 from .models import Membership, Room, Workspace
+from .pipeline import pipeline_snapshot
 from .runtime import Db, SIGNAL_TIMEOUT, recent_comments, session_view, stamp
 from .runtime_contracts import report_window, utc
 from .runtime_models import DeviceSignal, LiveIncident, LiveSession, PlaybackTask
@@ -120,6 +121,7 @@ def report_detail(db, session_id, workspace_id):
     ))
     detail = {**session_view(row), "workspace_name": workspace.name, "reply_count": replies.get(row.id, 0),
               "narration_count": narration_count,
+              "pipeline": pipeline_snapshot(db, row),
               "incident_count": len(incidents), "incidents": [{"code": item.code, "occurred_at": stamp(item.occurred_at)} for item in incidents]}
     if workspace_id is not None:
         detail["comment_decisions"] = recent_comments(db, row.id, 20)

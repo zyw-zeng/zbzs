@@ -107,6 +107,9 @@ class PlaybackTask(Base):
     duration_ms: Mapped[int] = mapped_column(Integer)
     generation_worker: Mapped[str | None] = mapped_column(String(36))
     generation_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    generation_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    audio_ready_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    dispatched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class PlaybackReceipt(Base):

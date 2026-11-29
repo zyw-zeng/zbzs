@@ -132,6 +132,9 @@ def test_real_source_worker_gates_and_cancels_playback(real_source_client, endin
         media_path = f"/devices/media/{task_id}?task_id={task_id}"
         downloaded = send(client, "GET", media_path, device)
         assert downloaded.status_code == 200 and downloaded.content == audio.wav
+        with sessions() as db:
+            delivered = db.get(PlaybackTask, task_id)
+            assert delivered.created_at <= delivered.generation_started_at <= delivered.audio_ready_at <= delivered.dispatched_at
 
         worker.record_comment(sessions, subscription, candidate("second", utc_now()))
         late = worker.claim_generation(sessions)

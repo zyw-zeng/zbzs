@@ -1,4 +1,4 @@
-import { el, button, field, options, heading, panel, table, facts, empty, notice, datetime, businessDay, validityDay, pill, query, showDialog, message } from './ui.js';
+import { el, button, field, options, heading, panel, table, facts, empty, notice, errorArea, datetime, businessDay, validityDay, pill, query, showDialog, message } from './ui.js';
 
 const incidentLabels = {
   source_disconnect: '评论源断连', comment_disconnect: '评论源断连', tts_failed: '语音合成失败', tts_timeout: '语音合成超时',
@@ -22,6 +22,68 @@ const decisionReasons = {
   model_invalid_result: '模型结果校验失败', model_forbidden: '模型使用受授权限制', model_sensitive_input: '敏感信息触发保护',
   model_rate_limited: '模型调用达到频率上限', model_evidence_changed: '候选资料已变化', model_cancelled: '模型任务已取消',
 };
+
+const traceStages = [
+  ['source_at', '评论源事件时间'], ['received_at', '服务端接收评论'], ['queued_at', '任务入队'],
+  ['generation_started_at', '开始合成'], ['audio_ready_at', '服务端音频就绪'], ['dispatched_at', '任务下发'],
+  ['accepted_at', '设备接收任务'], ['playing_at', '设备开始送音'], ['completed_at', '设备送音完成'],
+];
+const traceStates = {
+  queued: '排队中', generating: '合成中', ready: '音频就绪', dispatched: '已下发', accepted: '设备已接收',
+  playing: '设备送音中', completed: '设备已完成送音', expired: '任务已过期', stopped: '任务已停止', failed: '任务失败',
+};
+const traceDecisions = { ...decisionLabels, queued: '允许入队', shadow: '影子观察', handoff: '转人工', model_pending: '等待模型筛选' };
+const pipelineSourceStates = { connected: ['active', '已连接'], starting: ['starting', '连接中'], expired: ['expired', '租约过期'], inactive: ['', '未连接'], fixture: ['', '联调来源'] };
+const pipelineDeviceStates = { online: ['active', '在线'], stale: ['expired', '心跳过期'], missing: ['', '暂无上报'] };
+const preciseTimeOptions = { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' };
+const preciseSeconds = new Intl.DateTimeFormat('zh-CN', preciseTimeOptions);
+const preciseMilliseconds = new Intl.DateTimeFormat('zh-CN', { ...preciseTimeOptions, fractionalSecondDigits: 3 });
+
+function pipelineTime(value) {
+  if (!value) return null;
+  const date = new Date(value);
+  if (!Number.isFinite(date.valueOf())) return null;
+  return (/T\d{2}:\d{2}:\d{2}\.\d+/.test(value) ? preciseMilliseconds : preciseSeconds).format(date);
+}
+
+function pipelineBadge(labels, state) {
+  const [variant, label] = Object.hasOwn(labels, state) ? labels[state] : ['', '未知'];
+  return pill(variant, label);
+}
+
+function traceCard(trace, index) {
+  const decision = traceDecisions[trace.decision] || decisionReasons[trace.reason_code] || '评论记录';
+  const reason = decisionReasons[trace.reason_code];
+  const task = traceStates[trace.task_status] || (trace.task_id ? '任务状态待确认' : '暂无送音任务');
+  const latency = Number.isFinite(trace.receive_to_play_ms) && trace.receive_to_play_ms >= 0
+    ? `接收至设备开始送音 ${number(trace.receive_to_play_ms)} 毫秒` : null;
+  return el('details', { class: 'pipeline-trace', open: index === 0 },
+    el('summary', {}, el('strong', {}, pipelineTime(trace.received_at) || '接收时间暂无记录'), ' · ', decision, ' · ', task),
+    el('div', { class: 'pipeline-trace-body' }, reason && reason !== decision && el('p', { class: 'muted small' }, reason),
+      latency && el('p', { class: 'small' }, latency),
+      el('ol', { class: 'pipeline-stages', 'aria-label': '送音阶段' }, traceStages.map(([key, label]) => {
+        const observed = pipelineTime(trace[key]);
+        return el('li', { class: observed ? 'observed' : 'muted' }, el('span', {}, label),
+          observed ? el('time', { datetime: trace[key] }, observed) : el('span', { class: 'small' }, '暂无记录'));
+      })),
+      (trace.event_id || trace.task_id) && el('div', { class: 'muted small pipeline-identifiers' },
+        trace.event_id && el('div', {}, '评论事件 ', trace.event_id), trace.task_id && el('div', {}, '送音任务 ', trace.task_id))));
+}
+
+function pipelineSection(pipeline) {
+  const traces = Array.isArray(pipeline?.traces) ? pipeline.traces.slice(0, 5) : [];
+  const timeText = (label, value) => el('p', { class: 'muted small' }, `${label} ${pipelineTime(value) || '暂无记录'}`);
+  return el('section', { class: 'stack pipeline-section' }, el('h3', {}, '送音链路'),
+    el('p', { class: 'muted small' }, '音频就绪表示服务端已备好音频。送音完成取自设备回执，观众侧听音需独立核对。'),
+    pipeline ? [el('div', { class: 'pipeline-snapshot' },
+      el('div', {}, el('h4', {}, '评论源'), pipelineBadge(pipelineSourceStates, pipeline.source_state), timeText('最近评论', pipeline.last_comment_at)),
+      el('div', {}, el('h4', {}, '播放设备'), pipelineBadge(pipelineDeviceStates, pipeline.device_state), timeText('最近上报', pipeline.last_device_at)),
+      el('div', {}, el('h4', {}, 'USB 送音'), el('span', { class: 'small' }, pipeline.device_state === 'online'
+        ? (pipeline.usb_ready ? 'USB 已就绪' : 'USB 待就绪') : 'USB 暂无在线确认'), timeText('最近回执', pipeline.last_receipt_at))),
+    el('p', { class: 'muted small' }, `快照 ${pipelineTime(pipeline.as_of) || '时间暂无记录'} · 北京时间`),
+    traces.length ? el('div', { class: 'stack' }, traces.map(traceCard)) : empty('本场暂无评论送音记录。')]
+      : empty('本场暂无送音链路记录。'));
+}
 
 function decisionSection(decisions) {
   return el('section', { class: 'stack' }, el('h3', {}, '近期评论决策'),
@@ -144,22 +206,45 @@ export async function renderReports(container, api, mode, { overview = false, us
   }
 
   async function detail(id, roomName) {
-    const detailView = el('div', { class: 'stack' }, empty('正在读取场次…'));
+    const refreshDetail = button('刷新详情', readDetail, 'btn-small');
+    const error = errorArea();
+    const body = el('div', { class: 'stack' }, empty('正在读取场次…'));
+    const detailView = el('div', { class: 'stack' }, el('div', { class: 'actions' }, refreshDetail), error, body);
     showDialog(roomName || '场次详情', detailView);
-    try {
-      const { data } = await api(`${prefix}/sessions/${encodeURIComponent(id)}`);
-      if (!detailView.isConnected) return;
-      const incidents = data.incidents || [];
-      detailView.replaceChildren(facts([
-        ...(admin ? [['商户', data.workspace_name]] : []), ['直播间', data.room_label], ['开场时间', datetime(data.started_at)],
-        ['结束时间', datetime(data.ended_at)], ['状态', pill(data.status, data.status === 'active' ? '运行中' : null)], ['已播答复', number(data.reply_count)],
-        ...(data.narration_count != null ? [['已播讲解', number(data.narration_count)]] : []),
-        ['异常次数', number(data.incident_count)], ['终端', data.device_id], ['平台场次', data.platform_session_id],
-      ]), el('h3', {}, '运行异常'), incidents.length ? table(['异常类型', '发生时间'], incidents.map((event) => [incidentName(event.code), datetime(event.occurred_at)])) : empty('本场暂无异常记录。'),
-      ...(!admin ? [decisionSection(data.comment_decisions)] : []));
-    } catch (error) {
-      if (detailView.isConnected && error.name !== 'AbortError') detailView.replaceChildren(loadError(error, () => detail(id, roomName)));
+    let shown = false;
+
+    async function readDetail() {
+      if (refreshDetail.disabled) return;
+      refreshDetail.disabled = true;
+      refreshDetail.textContent = '读取中…';
+      error.hidden = true;
+      if (!shown) body.replaceChildren(empty('正在读取场次…'));
+      try {
+        const { data } = await api(`${prefix}/sessions/${encodeURIComponent(id)}`);
+        if (!detailView.closest('dialog')?.open) return;
+        const incidents = data.incidents || [];
+        body.replaceChildren(facts([
+          ...(admin ? [['商户', data.workspace_name]] : []), ['直播间', data.room_label], ['开场时间', datetime(data.started_at)],
+          ['结束时间', datetime(data.ended_at)], ['状态', pill(data.status, data.status === 'active' ? '运行中' : null)], ['已播答复', number(data.reply_count)],
+          ...(data.narration_count != null ? [['已播讲解', number(data.narration_count)]] : []),
+          ['异常次数', number(data.incident_count)], ['终端', data.device_id], ['平台场次', data.platform_session_id],
+        ]), pipelineSection(data.pipeline), el('h3', {}, '运行异常'),
+        incidents.length ? table(['异常类型', '发生时间'], incidents.map((event) => [incidentName(event.code), datetime(event.occurred_at)])) : empty('本场暂无异常记录。'),
+        ...(!admin ? [decisionSection(data.comment_decisions)] : []));
+        shown = true;
+      } catch (failure) {
+        if (detailView.closest('dialog')?.open && failure.name !== 'AbortError') {
+          if (!shown) body.replaceChildren();
+          error.textContent = message(failure);
+          error.hidden = false;
+        }
+      } finally {
+        refreshDetail.disabled = false;
+        refreshDetail.textContent = '刷新详情';
+      }
     }
+
+    await readDetail();
   }
 
   async function load() {

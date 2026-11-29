@@ -61,6 +61,8 @@ Remove-Item Env:ZBZS_FIXTURE_SOURCE, Env:ZBZS_DEMO_GRANTS -ErrorAction SilentlyC
 
 核验实际场次 ID、稳定消息 ID 和评论时间后，可将 `ZBZS_DOUYINLIVE_TIMESTAMP_UNIT` 设置为核验得到的 `seconds` 或 `milliseconds`，`ZBZS_DOUYINLIVE_TIMESTAMP_FIELD` 支持 `common.createTime` 与 `eventTime`。对应的房间授权需要 `--allow-playback`。供应商密钥通过 `ZBZS_MINIMAX_API_KEY` 注入 worker，端点和模型可分别用 `ZBZS_MINIMAX_ENDPOINT`、`ZBZS_MINIMAX_MODEL` 调整。检查已发布 FAQ、USB 路由和独立观众端的收音，再核对停止、设备拔出和采集断线。 [MiniMax 同步语音合成接口](https://platform.minimax.cn/docs/api-reference/speech-t2a-http)
 
+`python -m app.preflight` 可在开场前检查迁移、房间授权、worker、来源及送音配置。默认读取本地配置和数据库，使用 `--probe-source` 或 `--observe-seconds` 时才访问该授权房间的下游评论服务。测试观众发送评论后可对照 Android「场次诊断」、Web「送音链路」及观众端收听结果。[现场联调与验收](docs/field-acceptance.zh-CN.md)
+
 ## 定向验证
 
 ```powershell

@@ -3,7 +3,7 @@ from datetime import timedelta
 
 from sqlalchemy import and_, select, update
 
-from .db import as_utc, iso, new_id
+from .db import as_utc, iso, new_id, utc_now
 from .models import VoiceProfile, WorkspaceSettings
 from .narration_models import NarrationScript, NarrationVersion
 from .reply_decisions import is_evidence_current
@@ -111,6 +111,7 @@ def prepare_sentence(db, row, now, media, fixture_audio, *, busy):
         media.mkdir(parents=True, exist_ok=True)
         (media / f"{task.id}.wav").write_bytes(wav)
         task.audio_sha256, task.audio_size, task.duration_ms = hashlib.sha256(wav).hexdigest(), len(wav), 350
+        task.audio_ready_at = utc_now()
         task.status = "ready"
     db.add_all((origin, task))
     return task
