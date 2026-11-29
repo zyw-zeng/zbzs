@@ -295,10 +295,22 @@ export async function renderUser(container, api, id, routeSearch, administrator,
     }
   }
 
-  async function reloadAccount() {
-    account = (await api(path)).data;
+  function reloadAccount() {
+    const previous = account;
+    return Promise.allSettled([api(path).then(({ data }) => {
+      if (signal.aborted || account !== previous || data?.id !== previous.id) return;
+      account = data;
+      drawAccount();
+    }), loadAudit()]);
+  }
+
+  function acceptAccountChange(data, form) {
+    if (signal.aborted || !form.closest('dialog')?.open) return;
+    if (data?.id !== account.id) throw new Error('暂时无法核对账号操作结果，请重新加载账号详情。');
+    account = data;
+    closeDialog();
     drawAccount();
-    await loadAudit();
+    reloadAccount();
   }
 
   async function loadActivity() {
@@ -319,10 +331,8 @@ export async function renderUser(container, api, id, routeSearch, administrator,
     form.addEventListener('submit', (event) => {
       event.preventDefault();
       run(submit, error, async () => {
-        await api(path, { method: 'PATCH', body: { valid_until: input.value } });
-        if (!form.closest('dialog')?.open) return;
-        closeDialog();
-        await reloadAccount();
+        const { data } = await api(path, { method: 'PATCH', body: { valid_until: input.value } });
+        acceptAccountChange(data, form);
       });
     });
     showDialog('修改商户有效期', form);
@@ -409,10 +419,8 @@ export async function renderUser(container, api, id, routeSearch, administrator,
         const text = reason.value.trim();
         if (!text) throw new Error('请填写操作原因。');
         if (text !== priorReason) { priorReason = text; key = idempotencyKey(); }
-        await api(`${path}/${action}`, { method: 'POST', body: { reason: text }, headers: { 'Idempotency-Key': key } });
-        if (!form.closest('dialog')?.open) return;
-        closeDialog();
-        await reloadAccount();
+        const { data } = await api(`${path}/${action}`, { method: 'POST', body: { reason: text }, headers: { 'Idempotency-Key': key } });
+        acceptAccountChange(data, form);
       });
     });
     showDialog(label, form);
