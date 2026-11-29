@@ -2,7 +2,7 @@
 
 2026-11-29
 
-[打开交互原型](../../../android-live-assistant-prototype.zh-CN.html) · [后端技术设计](../../../douyinlive-backend-development.zh-CN.md) · [真实弹幕接入](../../../android-live-assistant-plan.zh-CN.md)
+[打开交互原型](android-live-assistant-prototype.zh-CN.html) · [后端技术设计](douyinlive-backend-development.zh-CN.md) · [真实弹幕接入](android-live-assistant-plan.zh-CN.md)
 
 ## 1. 账号与产品分工
 
@@ -71,7 +71,7 @@
 1. **同账号共享设置。** Web 和 Android 使用工作区的同一份已保存配置。允许分别修改房间、常用回复和音色。服务端校验获准房间和已发布内容，并返回配置版本及更新时间。并发修改时提示更新冲突，保留填写内容供重新确认。
 2. **配置生效。** 默认房间用于下次开场。Web 修改默认房间时保留 Android 正在运行或暂停中的场次。已发布回复和音色用于之后进入处理的任务，已开始播放的内容按原任务完成。
 3. **Android 现场操作。** 手机自动带出已保存配置，检查 USB，选择本场房间并开始、暂停、恢复、接管或结束助播。USB 拔出、资格变化或会话撤销时本机停声。重新接入后核对场次再恢复。抖音整场开停播由获准开播端处理。
-4. **范围和会话。** 用户 Web 只查询本工作区的报表并修改本工作区的配置。Web 与 Android 独立登录。管理员停用与密码重置撤销账号下的有效会话。真实评论接入、TTS 和 UAC／MCU 回送见 [后端技术设计](../../../douyinlive-backend-development.zh-CN.md)。
+4. **范围和会话。** 用户 Web 只查询本工作区的报表并修改本工作区的配置。Web 与 Android 独立登录。管理员停用与密码重置撤销账号下的有效会话。真实评论接入、TTS 和 UAC／MCU 回送见 [后端技术设计](douyinlive-backend-development.zh-CN.md)。
 
 ## 5. 原型验收与开发顺序
 
