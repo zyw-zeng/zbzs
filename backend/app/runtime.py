@@ -4,6 +4,7 @@ import math
 import os
 import struct
 import wave
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Literal
@@ -18,7 +19,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .contracts import ApiError, success
-from .db import get_db
+from .db import get_db, reserve_sqlite_writer
 from .models import (
     AuditEvent, AuthSession, Installation, Room, RoomGrant, User, Workspace, WorkspaceSettings,
     active_room_grant_filter, get_active_room_grant,
@@ -280,8 +281,19 @@ def create_session(payload: SessionStart, request: Request, db: Db, actor: Andro
     return success(request, session_view(save_request(db, actor, "create_session", key, digest, row, now)), status=201)
 
 
+def scene_recovery_scope(request: Request) -> Iterator[tuple[Session, Principal]]:
+    # Scene reads can settle expired leases, so reserve the SQLite writer before authentication reads.
+    with request.app.state.session_factory() as db:
+        reserve_sqlite_writer(db)
+        yield db, require_android(require_merchant(get_principal(request, db)))
+
+
+SceneRecovery = Annotated[tuple[Session, Principal], Depends(scene_recovery_scope)]
+
+
 @router.get("/app/sessions/current")
-def current_session(device_id: str, request: Request, db: Db, actor: Android):
+def current_session(device_id: str, request: Request, scope: SceneRecovery):
+    db, actor = scope
     row = db.scalar(select(LiveSession).where(
         LiveSession.device_id == device_id, LiveSession.workspace_id == actor.workspace_id,
         LiveSession.user_id == actor.user_id, LiveSession.status.in_(OCCUPIED),
@@ -319,7 +331,8 @@ def transferable_sessions(request: Request, db: Db, actor: Android,
 
 
 @router.get("/app/sessions/{session_id}")
-def get_session(session_id: str, request: Request, db: Db, actor: Android):
+def get_session(session_id: str, request: Request, scope: SceneRecovery):
+    db, actor = scope
     row = session_for(db, actor, session_id, lock=True)
     now = datetime.now(UTC)
     expire_active(db, row, now)

@@ -364,6 +364,44 @@ def test_sqlite_comment_waits_for_competing_writer(real_source_client):
         assert (comment.source_message_id, comment.reason_code) == ("concurrent", "shadow_mode")
 
 
+@pytest.mark.parametrize("by_device", [False, True], ids=["scene-id", "current-device"])
+def test_sqlite_android_scene_recovery_waits_before_expiring_source(real_source_client, monkeypatch, by_device):
+    client = real_source_client
+    android, _, session_id = provision(client, mode="shadow")
+    scene_path = f"/app/sessions/{session_id}"
+    data(send(client, "POST", scene_path + "/controls", android,
+              {"action": "start", "expected_generation": 0}), 202)
+    sessions = client.app.state.session_factory
+    subscription = worker.claim_source(sessions)
+    assert subscription and worker.maintain_source(sessions, subscription, PLATFORM_SESSION_ID)
+
+    with sessions() as db:
+        original = db.get(LiveSession, session_id)
+        assert original.status == "active"
+        deadline = as_utc(original.source_expires_at)
+        old_generation = original.generation
+        current_path = f"/app/sessions/current?device_id={original.device_id}"
+
+    class ExpiredDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(deadline.timestamp(), tz)
+
+    monkeypatch.setattr(runtime, "datetime", ExpiredDateTime)
+    path = current_path if by_device else scene_path
+    response = with_competing_sqlite_writer(client, lambda: send(client, "GET", path, android))
+    recovered = data(response)
+    assert (recovered["id"], recovered["status"], recovered["status_reason_code"], recovered["generation"]) == (
+        session_id, "paused", "source_lease_expired", old_generation + 1,
+    )
+    assert data(send(client, "GET", current_path if not by_device else scene_path, android)) == recovered
+    with sessions() as db:
+        recovered_row = db.get(LiveSession, session_id)
+        assert recovered_row.status == "paused" and recovered_row.source_owner is None
+        incidents = db.scalars(select(LiveIncident).where(LiveIncident.session_id == session_id)).all()
+        assert [item.code for item in incidents] == ["source_lease_expired"]
+
+
 @pytest.mark.parametrize("blocked_at", ["scene_lock", "playback_ack", "queue_update"])
 def test_device_tick_does_not_use_a_source_lease_that_expired_while_waiting(real_source_client, monkeypatch, blocked_at):
     client = real_source_client
