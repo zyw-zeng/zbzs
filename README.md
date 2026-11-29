@@ -28,6 +28,8 @@ if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 
 `check` 只校验配置值。首次部署及版本升级先执行 `migrate`，也可在此次启动中使用 `serve --migrate --host 127.0.0.1 --port 8010`。`serve` 先启动 API 并等待 `/readyz`，真实来源已配置时再启动 worker。演示配置只启动 API。等启动器输出 `status` 为 `ready` 后再访问服务。在前台按 Ctrl+C 停止本次 `serve` 启动的进程。若只需自检，在同一 `serve` 命令加 `--verify-only`，启动器核对 API 就绪及本次启动的 worker 心跳后自行退出。
 
+填写自定义 `ZBZS_MINIMAX_ENDPOINT` 时使用有效的 HTTPS 地址，并将 API 密钥单独填入 `ZBZS_MINIMAX_API_KEY`。启动检查报告错误时只显示变量名。开播检查中的语音服务配置表示地址、密钥和模型通过本地校验，供应商访问及音色权限通过试听确认。仅观察评论的试点可先留空语音凭据。
+
 多房间试点可在实例 `.env` 用 `ZBZS_REPLY_SYNTHESIS_CONCURRENCY` 设置每个 worker 的互动回复合成并发数，允许 1 至 8，默认 1。按语音服务的配额和现场负载选择，讲解合成另占一个位置。修改后重启对应 worker，再核对运行诊断的待发队列和起播回执。
 
 ## 接入已授权的房间

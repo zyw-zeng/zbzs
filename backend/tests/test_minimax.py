@@ -60,6 +60,49 @@ def test_converts_valid_minimax_response_to_pcm_wav(monkeypatch):
         assert audio.readframes(audio.getnframes()) == pcm
 
 
+@pytest.mark.parametrize("endpoint", [
+    "https://voice.example.test:8443/custom/speech?GroupId=fixture-tenant",
+    "https://[2001:db8::42]:8443/custom/speech",
+    "https://127.0.0.1:8443/custom/speech",
+])
+def test_preserves_valid_https_provider_overrides(endpoint):
+    def respond(request):
+        assert str(request.url) == endpoint
+        return httpx.Response(200, json=audio_response(b"\x01\x02" * 480))
+
+    provider = MiniMaxTTS(TEST_KEY, endpoint=endpoint, http_transport=httpx.MockTransport(respond))
+    assert provider.configured
+    assert asyncio.run(provider.synthesize(APPROVED_TEXT, "test-voice")).duration_ms == 20
+
+
+@pytest.mark.parametrize("overrides", [
+    {"endpoint": ""},
+    {"endpoint": "http://voice.example.test/api"},
+    {"endpoint": "https:///api"},
+    {"endpoint": "https://operator:private-password@voice.example.test/api"},
+    {"endpoint": "https://@voice.example.test/api"},
+    {"endpoint": "https://voice.example.test:0/api"},
+    {"endpoint": "https://voice.example.test:65536/api"},
+    {"endpoint": "https://bad..example.test/api"},
+    {"endpoint": "https://999.0.0.1/api"},
+    {"endpoint": "https://voice.example.test/api#"},
+    {"api_key": None},
+    {"api_key": "fixture key"},
+    {"api_key": " fixture-key "},
+    {"model": " "},
+    {"timeout_seconds": float("nan")},
+])
+def test_invalid_or_partial_configuration_is_never_reported_ready_and_never_sent(overrides):
+    def forbid_request(_request):
+        pytest.fail("invalid MiniMax configuration tried to send a request")
+
+    options = {"api_key": TEST_KEY, "endpoint": ENDPOINT, **overrides}
+    provider = MiniMaxTTS(**options, http_transport=httpx.MockTransport(forbid_request))
+    assert not provider.configured
+    with pytest.raises(TtsError, match="^tts_unconfigured$"):
+        asyncio.run(provider.synthesize(APPROVED_TEXT, "test-voice"))
+
+
 def test_keeps_complete_audio_at_twelve_seconds():
     pcm = b"\x01\x02" * (24_000 * 12)
     result = run_synthesis(lambda request: httpx.Response(200, json=audio_response(pcm)))

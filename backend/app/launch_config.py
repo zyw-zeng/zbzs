@@ -12,6 +12,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
 
 from .adapters.douyinlive import _fixed_base
+from .adapters.minimax import MINIMAX_ENDPOINT_ENV, minimax_endpoint
 from .config import REPLY_SYNTHESIS_CONCURRENCY_ENV, parse_reply_synthesis_concurrency
 from .contracts import ApiError
 from .security import checked_username
@@ -172,5 +173,8 @@ def validate_environment(env: Mapping[str, str], *, backend_dir: Path) -> Launch
     media_dir = _backend_path(values.get(media_key, "").strip() or "data/media", backend_dir, media_key)
     values[media_key] = str(media_dir)
     _source(values, mode)
+    endpoint = values.get(MINIMAX_ENDPOINT_ENV, "")
+    if endpoint.strip() and minimax_endpoint(endpoint) is None:
+        raise LaunchConfigError(f"{MINIMAX_ENDPOINT_ENV} 须为有效且不含凭据的 HTTPS 地址。")
     return LaunchConfig(mode=mode, database_kind=database_kind, media_dir=media_dir, dev_mode=dev_mode,
                         environment=values, sqlite_path=sqlite_path)

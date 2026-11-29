@@ -70,6 +70,29 @@ def test_source_config_is_valid_for_observation_without_timestamp_unit(tmp_path)
     assert "db-test-secret" not in repr(result)
 
 
+def test_source_startup_allows_absent_partial_and_legitimate_minimax_config(tmp_path):
+    key = "ZBZS_MINIMAX_ENDPOINT"
+    custom = "https://voice.example.test:8443/custom/speech?GroupId=fixture-tenant"
+    for overrides in ({key: ""}, {key: custom}, {"ZBZS_MINIMAX_API_KEY": "fixture-key", "ZBZS_MINIMAX_MODEL": ""}):
+        result = validate_environment({**SOURCE, **overrides}, backend_dir=tmp_path)
+        assert result.mode == "source"
+        assert all(result.environment[name] == value for name, value in overrides.items())
+
+
+@pytest.mark.parametrize("endpoint", [
+    "http://voice.example.test/private-secret",
+    "https://operator:private-secret@voice.example.test/speech",
+    "https://bad..example.test/private-secret",
+    "https://voice.example.test:65536/private-secret",
+    "https://voice.example.test/speech#private-secret",
+])
+def test_launch_rejects_malformed_minimax_endpoint_without_exposing_it(tmp_path, endpoint):
+    key = "ZBZS_MINIMAX_ENDPOINT"
+    with pytest.raises(LaunchConfigError, match=key) as raised:
+        validate_environment({**SOURCE, key: endpoint}, backend_dir=tmp_path)
+    assert "private-secret" not in str(raised.value) and endpoint not in str(raised.value)
+
+
 @pytest.mark.parametrize(("raw", "expected"), [(None, "1"), ("", "1"), ("  ", "1"), ("1", "1"), (" 8 ", "8")])
 def test_reply_synthesis_concurrency_is_normalized_for_the_worker(tmp_path, raw, expected):
     key = "ZBZS_REPLY_SYNTHESIS_CONCURRENCY"

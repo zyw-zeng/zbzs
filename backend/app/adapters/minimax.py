@@ -5,13 +5,17 @@ import io
 import json
 import math
 import os
+import re
 import wave
 from dataclasses import dataclass
+from ipaddress import ip_address
+from urllib.parse import urlsplit
 
 import httpx
 
 
 DEFAULT_ENDPOINT = "https://api.minimax.cn/v1/t2a_v2"
+MINIMAX_ENDPOINT_ENV = "ZBZS_MINIMAX_ENDPOINT"
 DEFAULT_MODEL = "speech-2.8-turbo"
 SAMPLE_RATE = 24_000
 SAMPLE_WIDTH = 2
@@ -22,6 +26,7 @@ VOICE_SPEED = 1
 PROVIDER_AUDIO_FORMAT = "pcm"
 PROVIDER_OUTPUT_FORMAT = "hex"
 WAV_RENDERER = "wave/pcm-v1"
+HOST_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,6 +39,29 @@ class TtsError(Exception):
     def __init__(self, code: str):
         self.code = code
         super().__init__(code)
+
+
+def minimax_endpoint(value: str) -> httpx.URL | None:
+    if re.search(r"[\s\\#\x00-\x1f\x7f]", value):
+        return None
+    try:
+        parts = urlsplit(value)
+        if (parts.scheme != "https" or not parts.hostname or parts.username is not None
+                or parts.port == 0 or parts.netloc.endswith(":")):
+            return None
+        endpoint = httpx.URL(value)
+    except (ValueError, httpx.InvalidURL):
+        return None
+
+    host = endpoint.raw_host.decode("ascii").removesuffix(".")
+    try:
+        ip_address(host)
+    except ValueError:
+        if "." in host and re.fullmatch(r"[0-9.]+", host):
+            return None
+        if len(host) > 253 or not all(HOST_LABEL.fullmatch(label) for label in host.split(".")):
+            return None
+    return endpoint
 
 
 class MiniMaxTTS:
@@ -50,14 +78,21 @@ class MiniMaxTTS:
     def from_env(cls, *, http_transport: httpx.AsyncBaseTransport | None = None) -> "MiniMaxTTS":
         return cls(
             api_key=os.getenv("ZBZS_MINIMAX_API_KEY"),
-            endpoint=os.getenv("ZBZS_MINIMAX_ENDPOINT", DEFAULT_ENDPOINT),
+            endpoint=os.getenv(MINIMAX_ENDPOINT_ENV, DEFAULT_ENDPOINT),
             model=os.getenv("ZBZS_MINIMAX_MODEL", DEFAULT_MODEL),
             http_transport=http_transport,
         )
 
     @property
     def configured(self) -> bool:
-        return bool(self._api_key.strip() and self._model.strip())
+        return self._configured_endpoint() is not None
+
+    def _configured_endpoint(self) -> httpx.URL | None:
+        if (not self._api_key or not self._api_key.isascii() or not self._api_key.isprintable()
+                or any(character.isspace() for character in self._api_key)
+                or not self._model.strip() or not math.isfinite(self._timeout) or self._timeout <= 0):
+            return None
+        return minimax_endpoint(self._endpoint)
 
     @property
     def cache_profile(self) -> str:
@@ -73,14 +108,8 @@ class MiniMaxTTS:
         """Send only caller-approved speech text and the selected provider voice ID."""
         if (not text.strip() or len(text) >= 10_000 or not provider_voice_id.strip()):
             raise TtsError("tts_invalid_input")
-        try:
-            endpoint = httpx.URL(self._endpoint)
-        except httpx.InvalidURL:
-            raise TtsError("tts_unconfigured") from None
-        if (endpoint.scheme != "https" or not endpoint.host or endpoint.userinfo or endpoint.fragment
-                or not self._api_key or not self._api_key.isascii() or not self._api_key.isprintable()
-                or any(character.isspace() for character in self._api_key)
-                or not self._model.strip() or not math.isfinite(self._timeout) or self._timeout <= 0):
+        endpoint = self._configured_endpoint()
+        if endpoint is None:
             raise TtsError("tts_unconfigured")
 
         payload = {
