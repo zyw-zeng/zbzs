@@ -19,7 +19,8 @@ from sqlalchemy.orm import Session
 
 from .contracts import ApiError, success
 from .db import get_db
-from .models import Faq, FaqVersion, Installation, Room, WorkspaceSettings, get_active_room_grant
+from .models import Installation, Room, WorkspaceSettings, get_active_room_grant
+from .reply_decisions import ReplyDecision, determine_reply, is_evidence_current
 from .runtime_contracts import utc
 from .runtime_models import CommentEvent, DeviceSignal, LiveIncident, LiveSession, PlaybackTask, RuntimeRequest
 from .runtime_source_config import SourceConfig
@@ -35,6 +36,7 @@ OPEN_TASKS = ("queued", "generating", "ready", "dispatched", "accepted", "playin
 LEASE_DURATION = timedelta(seconds=6)
 SIGNAL_TIMEOUT = timedelta(seconds=4)
 SOURCE_START_TIMEOUT = timedelta(seconds=12)
+TASK_LIFETIME = timedelta(seconds=12)
 
 
 class SessionStart(BaseModel):
@@ -192,12 +194,17 @@ def get_session(session_id: str, request: Request, db: Db, actor: Android):
 @router.get("/app/sessions/{session_id}/comments")
 def session_comments(session_id: str, request: Request, db: Db, actor: Android, limit: int = Query(30, ge=1, le=100)):
     row = session_for(db, actor, session_id)
-    events = db.scalars(select(CommentEvent).where(CommentEvent.session_id == row.id)
+    return success(request, {"items": recent_comments(db, row.id, limit)})
+
+
+def recent_comments(db, session_id, limit):
+    events = db.scalars(select(CommentEvent).where(CommentEvent.session_id == session_id)
                         .order_by(CommentEvent.received_at.desc(), CommentEvent.id.desc()).limit(limit))
-    return success(request, {"items": [{
+    return [{
         "id": event.id, "text": event.text, "source_at": stamp(event.source_at),
         "received_at": stamp(event.received_at), "decision": event.decision,
-    } for event in events]})
+        "action": event.reply_action, "reason_code": event.reason_code, "evidence": event.evidence,
+    } for event in events]
 
 
 @router.post("/app/sessions/{session_id}/controls")
@@ -267,13 +274,6 @@ def lease_deadline(now, valid_until, grant, source_expires_at=None):
     return min(cutoffs)
 
 
-def published_answer(db, row, text):
-    return db.scalar(select(FaqVersion).join(Faq, Faq.id == FaqVersion.faq_id).where(
-        FaqVersion.workspace_id == row.workspace_id, FaqVersion.room_id == row.room_id,
-        FaqVersion.revision == Faq.published_revision, func.lower(FaqVersion.question) == text.casefold(),
-    ).order_by(FaqVersion.faq_id).limit(1))
-
-
 def queue_has_room(db, row, now):
     waiting = db.scalar(select(func.count()).select_from(PlaybackTask).where(
         PlaybackTask.session_id == row.id, PlaybackTask.status.in_(OPEN_TASKS), PlaybackTask.expires_at > now,
@@ -307,21 +307,26 @@ def fixture_comment(session_id: str, payload: CommentText, request: Request, db:
     text = payload.text.strip()
     if not text:
         raise ApiError(422, "empty_comment", "评论正文不能为空。")
-    faq = published_answer(db, row, text)
-    decision = "handoff" if faq is None else "shadow" if row.mode == "shadow" else "queued"
+    reply = determine_reply(db, row, text, now)
+    decision = "shadow" if row.mode == "shadow" else "queued" if reply.answer else "handoff"
     event = CommentEvent(id=id_value(), session_id=row.id, text=text, source="fixture", received_at=now, decision=decision)
+    if decision == "shadow" and reply.answer:
+        ReplyDecision("ignore", "shadow_mode", evidence=reply.evidence).record(event)
+    else:
+        reply.record(event)
     db.add(event)
     task = None
     if decision == "queued":
         if not queue_has_room(db, row, now):
             event.decision = "queue_full"
+            ReplyDecision("ignore", "queue_full", evidence=reply.evidence).record(event)
         else:
             settings = db.get(WorkspaceSettings, row.workspace_id)
             audio = fixture_audio()
             task = PlaybackTask(
-                id=id_value(), session_id=row.id, comment_id=event.id, answer=faq.answer,
-                generation=row.generation, faq_revision=faq.revision, config_revision=settings.revision,
-                voice_profile_id=settings.voice_profile_id, expires_at=now + timedelta(seconds=12), created_at=now,
+                id=id_value(), session_id=row.id, comment_id=event.id, answer=reply.answer,
+                generation=row.generation, faq_revision=faq_revision(reply), config_revision=settings.revision,
+                voice_profile_id=settings.voice_profile_id, expires_at=reply_deadline(now, reply), created_at=now,
                 audio_sha256=hashlib.sha256(audio).hexdigest(), audio_size=len(audio), duration_ms=350,
             )
             directory = request.app.state.runtime_media
@@ -330,6 +335,15 @@ def fixture_comment(session_id: str, payload: CommentText, request: Request, db:
             db.add(task)
     db.commit()
     return success(request, {"event_id": event.id, "decision": event.decision, "task_id": task.id if task else None})
+
+
+def faq_revision(reply: ReplyDecision) -> int:
+    return reply.evidence["revision"] if reply.evidence["type"] == "faq" else 0
+
+
+def reply_deadline(source_at: datetime, reply: ReplyDecision) -> datetime:
+    deadline = source_at + TASK_LIFETIME
+    return min(deadline, reply.expires_at) if reply.expires_at else deadline
 
 
 def playback_session(db, session_id, device, now, *, lock=False):
@@ -350,6 +364,8 @@ def device_media(media_id: str, task_id: str, request: Request, db: Db, device: 
     now = datetime.now(UTC)
     row = playback_session(db, task.session_id, device, now) if task else None
     if not task or not row or task.generation != row.generation or task.status not in {"dispatched", "accepted", "playing"} or utc(task.expires_at) <= now:
+        raise ApiError(404, "media_not_available", "音频不再可用。")
+    if not is_evidence_current(db, row, task.comment_id, now):
         raise ApiError(404, "media_not_available", "音频不再可用。")
     path = request.app.state.runtime_media / f"{task.id}.wav"
     if not path.is_file():

@@ -90,6 +90,8 @@ textarea { resize: vertical; min-height: 94px; }
 .notice, .inline-error { border: 1px solid #cee5d5; color: #1e513c; background: var(--soft); border-radius: 8px; padding: 10px 12px; }
 .inline-error { border-color: #ebc9c3; color: var(--danger); background: var(--danger-bg); overflow-wrap: anywhere; }
 .notice.warning { color: #674710; border-color: #e9d8aa; background: #fbf3e2; }
+.version-badges, .form-version { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.decision-text { min-width: 92px; overflow-wrap: anywhere; }
 .empty { padding: 20px 15px; color: var(--muted); }
 .empty + .btn { margin-inline: 15px; margin-bottom: 12px; }
 .muted { color: var(--muted); }

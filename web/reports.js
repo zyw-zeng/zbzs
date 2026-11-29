@@ -4,10 +4,33 @@ const incidentLabels = {
   source_disconnect: '评论源断连', comment_disconnect: '评论源断连', tts_failed: '语音合成失败', tts_timeout: '语音合成超时',
   device_offline: '终端失联', device_disconnect: '终端断连', usb_disconnect: 'USB 音频断开', usb_route_lost: 'USB 路由中断',
   authorization_revoked: '授权撤销', authorization_expired: '授权到期', playback_failed: '播放失败', session_interrupted: '场次中断',
+  product_fact_changed: '播报中的商品资料已撤回或变更',
 };
 const counts = new Intl.NumberFormat('zh-CN');
 const number = (value) => value == null ? '—' : counts.format(value);
 const incidentName = (code) => incidentLabels[code] || code || '未知异常';
+const decisionLabels = { speak: '准备回复', handoff: '转人工', ignore: '仅记录' };
+const decisionReasons = {
+  faq_match: '命中已发布常用回复', product_fact_match: '命中已发布商品资料',
+  ambiguous_faq: '常用回复有多条匹配', ambiguous_fact: '商品资料有多条匹配', fact_expired: '商品资料已过期',
+  no_match: '没有可用的答复依据', source_unverified: '评论来源或时间未核实', shadow_mode: '影子模式',
+  queue_full: '播报队列已满', voice_unavailable: '音色不可用', comment_too_long: '评论过长，已记录',
+};
+
+function decisionSection(decisions) {
+  return el('section', { class: 'stack' }, el('h3', {}, '近期评论决策'),
+    Array.isArray(decisions) && decisions.length ? table(['接收时间', '评论', '决策与原因', '引用依据'], decisions.map((row) => {
+      const evidence = row.evidence;
+      const label = evidence?.type === 'faq' ? '常用回复' : evidence?.type === 'product_fact' ? '商品资料' : null;
+      return [datetime(row.received_at), el('div', { class: 'decision-text' }, row.text || '—'),
+        el('div', { class: 'decision-text' }, decisionLabels[row.action] || '—',
+          row.reason_code && el('div', { class: 'muted small' }, decisionReasons[row.reason_code] || row.reason_code)),
+        label && el('div', { class: 'decision-text' }, `${label}${evidence.revision != null ? ` v${evidence.revision}` : ''}`,
+          (evidence.product || evidence.topic) && el('div', { class: 'muted small' }, [evidence.product, evidence.topic].filter(Boolean).join(' · ')),
+          evidence.id && el('div', { class: 'muted small' }, evidence.id)),
+      ];
+    })) : empty('本场暂无评论决策记录。'));
+}
 
 function metric(label, value) {
   return el('div', { class: 'surface metric' }, el('span', {}, label), el('strong', {}, number(value)));
@@ -124,7 +147,8 @@ export async function renderReports(container, api, mode, { overview = false, us
         ...(admin ? [['商户', data.workspace_name]] : []), ['直播间', data.room_label], ['开场时间', datetime(data.started_at)],
         ['结束时间', datetime(data.ended_at)], ['状态', pill(data.status, data.status === 'active' ? '运行中' : null)], ['已播答复', number(data.reply_count)],
         ['异常次数', number(data.incident_count)], ['终端', data.device_id], ['平台场次', data.platform_session_id],
-      ]), el('h3', {}, '运行异常'), incidents.length ? table(['异常类型', '发生时间'], incidents.map((event) => [incidentName(event.code), datetime(event.occurred_at)])) : empty('本场暂无异常记录。'));
+      ]), el('h3', {}, '运行异常'), incidents.length ? table(['异常类型', '发生时间'], incidents.map((event) => [incidentName(event.code), datetime(event.occurred_at)])) : empty('本场暂无异常记录。'),
+      ...(!admin ? [decisionSection(data.comment_decisions)] : []));
     } catch (error) {
       if (detailView.isConnected && error.name !== 'AbortError') detailView.replaceChildren(loadError(error, () => detail(id, roomName)));
     }

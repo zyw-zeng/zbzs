@@ -12,8 +12,10 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.Editable
 import android.text.InputType
 import android.text.TextUtils
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.inputmethod.InputMethodManager
 import android.widget.ArrayAdapter
@@ -23,12 +25,16 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.net.URLEncoder
 import java.time.Instant
+import java.time.LocalDateTime
+import java.time.OffsetDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.time.format.ResolverStyle
 import java.util.UUID
 import java.util.concurrent.Executors
 
@@ -54,6 +60,10 @@ class MainActivity : Activity() {
     private var selectedMode = "shadow"
     private var editingFaq = ""
     private var draft: FaqDraft? = null
+    private var factRoomId = ""
+    private var knowledge: List<JSONObject>? = null
+    private var factEditor: FactEditor? = null
+    private var factRequestKey: ActionKey? = null
     private var serverAddress = ""
     private var usernameValue = ""
     private var passwordValue = ""
@@ -174,6 +184,9 @@ class MainActivity : Activity() {
                         currentPage = tab
                         render()
                         if (tab == "直播") refreshComments()
+                        if (tab == "回复" && knowledge == null) {
+                            preferredFactRoom()?.let { loadKnowledge(it.text("id")) }
+                        }
                     }
                     addView(item, LinearLayout.LayoutParams(0, dp(45), 1f).apply { setMargins(dp(3), 0, dp(3), 0) })
                 }
@@ -381,6 +394,7 @@ class MainActivity : Activity() {
             }
         }
 
+        knowledgeCard(page)
         page.card().apply {
             heading("当前音色", 18)
             val selected = config?.data?.text("voice_profile_id")
@@ -396,6 +410,216 @@ class MainActivity : Activity() {
             description("新的回复任务使用已保存的音色。")
         }
         page.action("刷新已发布内容", false) { reload() }
+    }
+
+    private fun knowledgeCard(page: LinearLayout) {
+        val card = page.card()
+        card.heading("商品事实", 18)
+        val room = preferredFactRoom()
+        if (room == null) {
+            card.description("请先添加获准直播间")
+            return
+        }
+        val roomSelector = card.selector(rooms.map { it.text("label") }, rooms.indexOf(room))
+        card.action("加载或刷新所选房间", false) {
+            val selected = rooms.getOrNull(roomSelector.selectedItemPosition) ?: return@action
+            loadKnowledge(selected.text("id"))
+        }
+        val items = knowledge
+        if (items == null || room.text("id") != factRoomId) {
+            card.description("选择直播间后读取商品事实")
+            return
+        }
+        card.description("当前编辑房间  " + room.text("label"))
+        if (items.isEmpty()) card.description("这个直播间还没有商品事实")
+        val labels = items.map {
+            val published = it.optInt("published_revision")
+            val draftVersion = it.optInt("draft_revision")
+            val draftLabel = if (published > 0 && published != draftVersion) " · 草稿 v$draftVersion" else ""
+            "${it.text("product")} / ${it.text("topic")} · ${factStatus(it)}$draftLabel"
+        }
+        val selected = items.indexOfFirst { it.text("id") == factEditor?.saved?.data?.text("id") }
+        val itemSelector = card.selector(listOf("新建商品事实") + labels, selected + 1)
+        card.action("打开所选条目", false) {
+            val id = items.getOrNull(itemSelector.selectedItemPosition - 1)?.text("id").orEmpty()
+            if (id.isEmpty()) {
+                factEditor = FactEditor(FactForm())
+                factRequestKey = null
+                render()
+            } else submit({ api.call("GET", "knowledge/$id") }) { result ->
+                factEditor = FactEditor(FactForm.from(result.data), result)
+                factRequestKey = null
+                render()
+            }
+        }
+        factEditor?.let { editFact(card, it) }
+    }
+
+    private fun preferredFactRoom(): JSONObject? =
+        rooms.firstOrNull { it.text("id") == factRoomId }
+            ?: session?.takeIf { it.text("status") !in terminalStates }?.let { active ->
+                rooms.firstOrNull { it.text("id") == active.text("room_id") }
+            }
+            ?: rooms.firstOrNull { it.text("id") == selectedRoom }
+            ?: rooms.firstOrNull()
+
+    private fun loadKnowledge(roomId: String) {
+        if (roomId != factRoomId) {
+            factRoomId = roomId
+            knowledge = null
+            factEditor = null
+            factRequestKey = null
+        }
+        val encodedRoomId = URLEncoder.encode(roomId, "UTF-8")
+        submit({ collection("knowledge?room_id=$encodedRoomId&limit=100") }) { items ->
+            knowledge = items
+            render()
+        }
+    }
+
+    private fun factStatus(item: JSONObject): String {
+        val revision = item.optInt("published_revision")
+        if (revision <= 0) return "未发布"
+        val expiry = runCatching {
+            OffsetDateTime.parse(item.text("published_expires_at")).toInstant()
+        }.getOrNull()
+        return if (expiry != null && !expiry.isAfter(Instant.now())) "已到期 v$revision" else "已发布 v$revision"
+    }
+
+    private fun editFact(card: LinearLayout, editor: FactEditor) {
+        val saved = editor.saved?.data
+        if (saved != null) card.description("草稿 v${saved.optInt("draft_revision")} · ${factStatus(saved)}")
+        val product = card.field("商品", editor.form.product, "商品名称")
+        val topic = card.field("主题", editor.form.topic, "如 尺寸、安装")
+        val words = card.field("匹配词", editor.form.keywords, "每行一个匹配词", lines = 2)
+        val answer = card.field("已审核话术（最多 56 字）", editor.form.answer, "可以直接播报的短句", lines = 3)
+        val expiry = card.field("到期时间（选填）", editor.form.expiry, "本地时间 YYYY-MM-DD HH:mm")
+        fun readForm(): FactEditor = editor.copy(form = FactForm(
+            product.text.toString().trim(), topic.text.toString().trim(), words.text.toString().trim(),
+            answer.text.toString().trim(), expiry.text.toString().trim()
+        )).also { factEditor = it }
+        val observeInput = object : TextWatcher {
+            override fun beforeTextChanged(value: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(value: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(value: Editable?) { readForm() }
+        }
+        listOf(product, topic, words, answer, expiry).forEach { it.addTextChangedListener(observeInput) }
+
+        if (editor.needsRefresh) {
+            card.action("读取最新版本并保留填写", false) {
+                val entered = readForm()
+                val id = saved?.text("id").orEmpty()
+                submit({ api.call("GET", "knowledge/$id") }) { newest ->
+                    factEditor = entered.copy(saved = newest, needsRefresh = false)
+                    factRequestKey = null
+                    notice = "已读取最新版本，保留了当前填写。请核对后再操作。"
+                    render()
+                }
+            }
+            return
+        }
+        card.action("保存草稿") { saveFact(readForm()) }
+        if (saved != null) {
+            card.action("发布草稿", false) { updateFactPublication(readForm(), "publish") }
+            if (saved.optInt("published_revision") > 0) {
+                card.action("撤回已发布版本", false) {
+                    val entered = readForm()
+                    confirm("撤回商品事实", "撤回后停止用于新的回复，草稿会保留。") {
+                        updateFactPublication(entered, "withdraw")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun factPayload(form: FactForm): JSONObject? {
+        val keywords = form.keywords.lineSequence().map(String::trim).filter(String::isNotEmpty).distinct().toList()
+        if (form.product.isEmpty() || form.topic.isEmpty() || keywords.isEmpty() || form.answer.isEmpty()) {
+            failure = "请填写商品、主题、匹配词和已审核话术"
+            render()
+            return null
+        }
+        if (form.answer.codePointCount(0, form.answer.length) > 56) {
+            failure = "已审核话术最多 56 字"
+            render()
+            return null
+        }
+        val expiry = if (form.expiry.isEmpty()) null else runCatching {
+            val offset = runCatching { OffsetDateTime.parse(form.expiry) }.getOrNull()
+            if (offset != null) offset.toInstant() else {
+                val local = LocalDateTime.parse(form.expiry, FACT_LOCAL_TIME)
+                val validOffset = ZoneId.systemDefault().rules.getValidOffsets(local).single()
+                local.toInstant(validOffset)
+            }
+        }.getOrElse {
+            failure = "到期时间格式为 YYYY-MM-DD HH:mm，遇到时区切换可填写带偏移量的 ISO 时间"
+            render()
+            return null
+        }
+        return json("product" to form.product, "topic" to form.topic, "keywords" to JSONArray(keywords),
+            "answer" to form.answer, "expires_at" to expiry?.toString())
+    }
+
+    private fun saveFact(editor: FactEditor) {
+        val payload = factPayload(editor.form) ?: return
+        val id = editor.saved?.data?.text("id").orEmpty()
+        val etag = editor.saved?.etag
+        if (id.isEmpty()) payload.put("room_id", factRoomId)
+        val requestKey = if (id.isEmpty()) factKey("create:$payload") else null
+        submit({
+            factVersion {
+                if (id.isEmpty()) api.call("POST", "knowledge", payload, idempotencyKey = requestKey)
+                else api.call("PATCH", "knowledge/$id", payload, etag = etag
+                    ?: throw IOException("请先读取草稿版本"))
+            }
+        }) { result ->
+            applyFact(result)
+            notice = "商品事实草稿已保存"
+            render()
+        }
+    }
+
+    private fun updateFactPublication(editor: FactEditor, action: String) {
+        val saved = editor.saved ?: return
+        if (action == "publish") {
+            val current = factPayload(editor.form) ?: return
+            val stored = factPayload(FactForm.from(saved.data)) ?: return
+            if (current.toString() != stored.toString()) {
+                failure = "请先保存当前填写，再发布草稿。"
+                render()
+                return
+            }
+        }
+        val id = saved.data.text("id")
+        val key = factKey("$action:$id:${saved.etag}")
+        submit({
+            factVersion {
+                api.call("POST", "knowledge/$id/$action", json(), etag = saved.etag
+                    ?: throw IOException("请先读取草稿版本"), idempotencyKey = key)
+            }
+        }) { result ->
+            applyFact(result, if (action == "withdraw") editor.form else null)
+            notice = if (action == "publish") "商品事实已发布" else "已撤回商品事实，草稿已保留"
+            render()
+        }
+    }
+
+    private fun factKey(signature: String): String =
+        factRequestKey?.takeIf { it.signature == signature }?.value
+            ?: UUID.randomUUID().toString().also { factRequestKey = ActionKey(signature, it) }
+
+    private fun factVersion(operation: () -> ApiReply): ApiReply = try {
+        operation()
+    } catch (error: ApiError) {
+        if (error.status == 412) throw FactConflict()
+        throw error
+    }
+
+    private fun applyFact(result: ApiReply, retainedForm: FactForm? = null) {
+        val id = result.data.text("id")
+        knowledge = listOf(result.data) + knowledge.orEmpty().filterNot { it.text("id") == id }
+        factEditor = FactEditor(retainedForm ?: FactForm.from(result.data), result)
+        factRequestKey = null
     }
 
     private fun devicePage(page: LinearLayout) {
@@ -514,7 +738,7 @@ class MainActivity : Activity() {
         var cursor = ""
         do {
             val requestPath = if (cursor.isEmpty()) path else
-                "$path?cursor=${URLEncoder.encode(cursor, "UTF-8")}"
+                "$path${if ('?' in path) "&" else "?"}cursor=${URLEncoder.encode(cursor, "UTF-8")}"
             val data = api.call("GET", requestPath).data
             val list = data.optJSONArray("items") ?: throw IOException("服务端列表响应格式有误")
             items += (0 until list.length()).mapNotNull(list::optJSONObject)
@@ -716,8 +940,12 @@ class MainActivity : Activity() {
                 val data = api.call("GET", "app/sessions/$id/comments?limit=10").data
                 val items = data.optJSONArray("items") ?: throw IOException("弹幕列表响应格式有误")
                 (0 until items.length()).mapNotNull(items::optJSONObject).map { item ->
+                    val evidence = item.optJSONObject("evidence")?.let {
+                        CommentEvidence(it.text("type"), it.text("id"), it.text("revision"),
+                            it.text("product"), it.text("topic"))
+                    }
                     RecentComment(item.text("id"), item.text("text"), item.text("received_at"),
-                        item.text("decision"))
+                        item.text("decision"), item.text("action"), item.text("reason_code"), evidence)
                 }
             }
             main.post {
@@ -768,6 +996,42 @@ class MainActivity : Activity() {
                 setTextColor(INK)
                 maxLines = 3
                 ellipsize = TextUtils.TruncateAt.END
+            }
+            val action = when (comment.action) {
+                "speak" -> "语音回复"
+                "handoff" -> "转人工"
+                "ignore" -> "不播报"
+                else -> comment.action
+            }
+            val reason = when (comment.reasonCode) {
+                "faq_match" -> "匹配已发布问答"
+                "product_fact_match" -> "匹配已发布商品事实"
+                "ambiguous_faq" -> "匹配到多条问答"
+                "ambiguous_fact" -> "匹配到多条商品事实"
+                "fact_expired" -> "匹配的商品事实已到期"
+                "comment_too_long" -> "评论过长，已记录"
+                "no_match" -> "没有匹配的已审核内容"
+                "source_unverified" -> "未能确认弹幕来源"
+                "shadow_mode" -> "影子观察"
+                "queue_full" -> "播报队列已满"
+                "voice_unavailable" -> "语音不可用"
+                else -> comment.reasonCode
+            }
+            val outcome = listOf(action, reason).filter(String::isNotEmpty).joinToString(" · ")
+            if (outcome.isNotEmpty()) panel.description(outcome).textSize = 12f
+            comment.evidence?.let { evidence ->
+                val type = when (evidence.type) {
+                    "faq" -> "问答"
+                    "product_fact" -> "商品事实"
+                    else -> evidence.type
+                }
+                val reference = listOf(type, evidence.product, evidence.topic, evidence.id,
+                    if (evidence.revision.isEmpty()) "" else "版本 ${evidence.revision}")
+                    .filter(String::isNotEmpty).joinToString(" · ")
+                if (reference.isNotEmpty()) panel.description("依据  $reference").apply {
+                    textSize = 12f
+                    setTextIsSelectable(true)
+                }
             }
         }
     }
@@ -841,6 +1105,11 @@ class MainActivity : Activity() {
             api.clear()
             signOut()
         }
+        if (error is FactConflict) {
+            factEditor = factEditor?.copy(needsRefresh = true)
+            failure = "商品事实已从其他端更新。请读取最新版本后确认。"
+            return
+        }
         if (error is ApiError && error.status == 412) {
             draft = draft?.copy(needsRefresh = editingFaq.isNotEmpty() && currentPage == "回复")
             failure = "共享内容已从其他端更新。请读取最新版本后确认。"
@@ -861,6 +1130,10 @@ class MainActivity : Activity() {
         voices = emptyList()
         draft = null
         editingFaq = ""
+        factRoomId = ""
+        knowledge = null
+        factEditor = null
+        factRequestKey = null
         currentActionKey = null
         draftKey = null
         createSessionKey = null
@@ -968,14 +1241,33 @@ class MainActivity : Activity() {
     }
 
     private data class FaqDraft(val question: String, val answer: String, val etag: String?, val needsRefresh: Boolean = false)
-    private data class RecentComment(val id: String, val text: String, val receivedAt: String, val decision: String)
+    private data class RecentComment(val id: String, val text: String, val receivedAt: String, val decision: String,
+                                     val action: String, val reasonCode: String, val evidence: CommentEvidence?)
+    private data class CommentEvidence(val type: String, val id: String, val revision: String, val product: String,
+                                       val topic: String)
+    private data class FactEditor(val form: FactForm, val saved: ApiReply? = null, val needsRefresh: Boolean = false)
+    private data class FactForm(val product: String = "", val topic: String = "", val keywords: String = "",
+                                val answer: String = "", val expiry: String = "") {
+        companion object {
+            fun from(item: JSONObject): FactForm {
+                val words = item.optJSONArray("keywords")
+                val keywords = if (words == null) "" else
+                    (0 until words.length()).map(words::optString).joinToString("\n")
+                return FactForm(item.text("product"), item.text("topic"), keywords,
+                    item.text("answer"), item.text("expires_at"))
+            }
+        }
+    }
     private data class ActionKey(val signature: String, val value: String)
     private class SessionConflict(val latest: JSONObject, message: String) : IOException(message)
+    private class FactConflict : IOException()
 
     companion object {
         private const val NOTIFICATION_PERMISSION = 41
         private const val RECORD_PERMISSION = 42
         private val COMMENT_TIME = DateTimeFormatter.ofPattern("HH:mm:ss")
+        private val FACT_LOCAL_TIME = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm")
+            .withResolverStyle(ResolverStyle.STRICT)
         private val terminalStates = setOf("ended", "interrupted", "failed")
         private val INK = Color.rgb(21, 52, 43)
         private val ACCENT = Color.rgb(32, 101, 73)

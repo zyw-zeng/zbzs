@@ -4,6 +4,7 @@ from sqlalchemy import create_engine, pool
 from app.config import Settings, database_url
 from app.db import Base
 from app import models  # noqa: F401 - register foundation tables
+from app import knowledge_models  # noqa: F401 - register product facts
 
 try:
     from app import runtime_models  # noqa: F401 - register runtime tables for comparison
@@ -15,13 +16,21 @@ except ImportError as exc:
 url = database_url(Settings.from_env().database_url)
 
 
+def run_online(connection):
+    context.configure(connection=connection, target_metadata=Base.metadata)
+    with context.begin_transaction():
+        context.run_migrations()
+
+
 if context.is_offline_mode():
     context.configure(url=url, target_metadata=Base.metadata, literal_binds=True)
     with context.begin_transaction():
         context.run_migrations()
 else:
-    engine = create_engine(url, poolclass=pool.NullPool)
-    with engine.connect() as connection:
-        context.configure(connection=connection, target_metadata=Base.metadata)
-        with context.begin_transaction():
-            context.run_migrations()
+    external_connection = context.config.attributes.get("connection")
+    if external_connection is not None:
+        run_online(external_connection)
+    else:
+        engine = create_engine(url, poolclass=pool.NullPool)
+        with engine.connect() as connection:
+            run_online(connection)

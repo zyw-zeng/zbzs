@@ -94,7 +94,8 @@ export function validityDay(value) {
 
 const states = {
   active: ['有效', 'success'], enabled: ['有效', 'success'], expired: ['已到期', 'warning'], disabled: ['已停用', 'danger'],
-  starting: ['准备中', 'warning'], stopped: ['已结束', 'success'], completed: ['已结束', 'success'],
+  ready: ['待开场', ''], starting: ['准备中', 'warning'], stopping: ['结束中', 'warning'],
+  ended: ['已结束', 'success'], stopped: ['已结束', 'success'], completed: ['已结束', 'success'],
   failed: ['失败', 'danger'], interrupted: ['已中断', 'warning'], paused: ['已暂停', 'warning'],
 };
 

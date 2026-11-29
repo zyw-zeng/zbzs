@@ -16,7 +16,7 @@ from app.adapters.minimax import AudioResult
 from app.config import Settings
 from app.db import utc_now
 from app.main import create_app
-from app.runtime_models import CommentEvent, LiveIncident, LiveSession, PlaybackTask
+from app.runtime_models import CommentEvent, DeviceSignal, LiveIncident, LiveSession, PlaybackTask
 from test_runtime import PREFIX, data, login, send
 
 
@@ -213,3 +213,100 @@ def test_source_reader_processes_online_comment_then_offline(real_source_client)
         incident = db.scalars(select(LiveIncident).where(LiveIncident.session_id == session_id)).one()
         assert incident.code == "source_offline"
         assert db.scalar(select(PlaybackTask).where(PlaybackTask.session_id == session_id)) is None
+
+
+def test_product_fact_decisions_and_withdrawal(real_source_client):
+    client = real_source_client
+    android, _, session_id = provision(client)
+    sessions = client.app.state.session_factory
+    path = f"/app/sessions/{session_id}"
+    with sessions.begin() as db:
+        live = db.get(LiveSession, session_id)
+        room_id = live.room_id
+        db.add(DeviceSignal(device_id=live.device_id, workspace_id=live.workspace_id,
+                            connection_id=str(uuid4()), seen_at=utc_now(), usb_ready=True))
+
+    expiry = utc_now() + timedelta(hours=1)
+    product = {"room_id": room_id, "product": "轻行椅", "topic": "包装",
+               "keywords": ["包装"], "answer": "轻行椅含独立收纳袋。", "expires_at": expiry.isoformat()}
+    draft = send(client, "POST", "/knowledge", android, product)
+    fact = data(draft, 201)
+    publish = send(client, "POST", f"/knowledge/{fact['id']}/publish", android, etag=draft.headers["ETag"])
+    published = data(publish)
+    revision = published["published_revision"]
+    data(send(client, "POST", path + "/controls", android, {"action": "start", "expected_generation": 0}), 202)
+    subscription = worker.claim_source(sessions)
+    assert worker.maintain_source(sessions, subscription, PLATFORM_SESSION_ID)
+    worker.record_comment(sessions, subscription, candidate("product-only", utc_now(), "轻行椅怎么样"))
+    worker.record_comment(sessions, subscription, candidate("no-product", utc_now(), "说下包装"))
+    worker.record_comment(sessions, subscription, candidate("product-fact", utc_now(), "轻行椅的包装是什么？"))
+    job = worker.claim_generation(sessions)
+    assert job is not None and job.text == product["answer"]
+
+    extra = send(client, "POST", "/knowledge", android, {**product, "topic": "配件", "answer": "使用纸箱。"})
+    extra_id = data(extra, 201)["id"]
+    data(send(client, "POST", f"/knowledge/{extra_id}/publish", android, etag=extra.headers["ETag"]))
+    worker.record_comment(sessions, subscription, candidate("ambiguous", utc_now(), "轻行椅有哪些包装"))
+    detail = data(send(client, "GET", f"/reports/sessions/{session_id}", android))
+    decisions = {item["text"]: item for item in detail["comment_decisions"]}
+    assert decisions["说下包装"]["reason_code"] == "no_match"
+    assert decisions["轻行椅有哪些包装"]["reason_code"] == "ambiguous_fact"
+    matched = decisions["轻行椅的包装是什么？"]
+    assert matched["action"] == "speak" and matched["reason_code"] == "product_fact_match"
+    assert matched["evidence"] == {"type": "product_fact", "id": fact["id"], "revision": revision,
+                                  "product": "轻行椅", "topic": "包装", "published_at": published["published_at"]}
+
+    withdrawal = send(client, "POST", f"/knowledge/{fact['id']}/withdraw", android, etag=publish.headers["ETag"])
+    data(withdrawal)
+    republication = data(send(client, "POST", f"/knowledge/{fact['id']}/publish", android,
+                              etag=withdrawal.headers["ETag"]))
+    assert republication["published_revision"] == revision
+    worker.finish_generation(sessions, job, client.app.state.runtime_media, audio=sample_audio())
+    with sessions() as db:
+        assert db.get(PlaybackTask, job.task_id).status == "stopped"
+    assert not (client.app.state.runtime_media / f"{job.task_id}.wav").exists()
+
+    from app.reply_decisions import determine_reply
+
+    with sessions() as db:
+        live = db.get(LiveSession, session_id)
+        after = determine_reply(db, live, "轻行椅的包装好收纳吗", expiry + timedelta(seconds=1))
+        assert (after.action, after.reason_code, after.answer) == ("handoff", "fact_expired", None)
+    admin = login(client, "platform-admin", "local-worker-admin-only", "web")
+    assert "comment_decisions" not in data(send(client, "GET", f"/admin/analytics/sessions/{session_id}", admin))
+
+
+def test_product_withdrawal_revokes_dispatched_audio(real_source_client):
+    client = real_source_client
+    android, device, session_id = provision(client)
+    path = f"/app/sessions/{session_id}"
+    room_id = data(send(client, "GET", path, android))["room_id"]
+    draft = send(client, "POST", "/knowledge", android, {
+        "room_id": room_id, "product": "轻行椅", "topic": "包装",
+        "keywords": ["包装"], "answer": "轻行椅含独立收纳袋。",
+    })
+    fact_path = f"/knowledge/{data(draft, 201)['id']}"
+    publish = send(client, "POST", fact_path + "/publish", android, etag=draft.headers["ETag"])
+    data(publish)
+    sessions = client.app.state.session_factory
+
+    with client.websocket_connect(PREFIX + "/devices/stream", headers={"Authorization": f"Bearer {device}"}) as stream:
+        stream.send_json({"v": 1, "type": "hello", "payload": {"usb_ready": True, "route": "USB"}})
+        assert stream.receive_json()["payload"]["status"] == "idle"
+        data(send(client, "POST", path + "/controls", android, {"action": "start", "expected_generation": 0}), 202)
+        assert stream.receive_json()["payload"]["status"] == "starting"
+        subscription = worker.claim_source(sessions)
+        assert worker.maintain_source(sessions, subscription, PLATFORM_SESSION_ID)
+        assert stream.receive_json()["payload"]["status"] == "active"
+        worker.record_comment(sessions, subscription, candidate("eligible", utc_now(), "轻行椅怎么包装"))
+        job = worker.claim_generation(sessions)
+        worker.finish_generation(sessions, job, client.app.state.runtime_media, audio=sample_audio())
+        play = stream.receive_json()
+        assert play["type"] == "play" and play["task_id"] == job.task_id
+
+        data(send(client, "POST", fact_path + "/withdraw", android, etag=publish.headers["ETag"]))
+        cancelled = stream.receive_json()
+        assert cancelled["type"] == "cancel" and cancelled["payload"]["status"] == "paused"
+        assert cancelled["generation"] > play["generation"]
+        media_path = f"/devices/media/{job.task_id}?task_id={job.task_id}"
+        assert send(client, "GET", media_path, device).status_code == 404

@@ -8,7 +8,7 @@ from sqlalchemy import func, select
 
 from .contracts import ApiError, success
 from .models import Membership, Room, Workspace
-from .runtime import Db, SIGNAL_TIMEOUT, session_view, stamp
+from .runtime import Db, SIGNAL_TIMEOUT, recent_comments, session_view, stamp
 from .runtime_contracts import report_window, utc
 from .runtime_models import DeviceSignal, LiveIncident, LiveSession, PlaybackTask
 from .security import Principal, require_admin, require_merchant
@@ -115,8 +115,11 @@ def report_detail(db, session_id, workspace_id):
         raise ApiError(404, "session_not_found", "场次不存在。")
     replies, incidents = report_counts(db, [row.id])
     workspace = db.get(Workspace, row.workspace_id)
-    return {**session_view(row), "workspace_name": workspace.name, "reply_count": replies.get(row.id, 0),
-            "incident_count": len(incidents), "incidents": [{"code": item.code, "occurred_at": stamp(item.occurred_at)} for item in incidents]}
+    detail = {**session_view(row), "workspace_name": workspace.name, "reply_count": replies.get(row.id, 0),
+              "incident_count": len(incidents), "incidents": [{"code": item.code, "occurred_at": stamp(item.occurred_at)} for item in incidents]}
+    if workspace_id is not None:
+        detail["comment_decisions"] = recent_comments(db, row.id, 20)
+    return detail
 
 
 @reports_router.get("/reports/sessions/{session_id}")

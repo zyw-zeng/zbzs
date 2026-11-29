@@ -15,14 +15,14 @@ from .adapters.minimax import MiniMaxTTS, TtsError
 from .config import Settings
 from .db import as_utc, create_engine_for, utc_now
 from .models import AuthSession, Entitlement, Installation, VoiceProfile, WorkspaceSettings
-from .runtime import SIGNAL_TIMEOUT, expire_active, id_value, incident, invalidate, lease_deadline, media_directory, published_answer, queue_has_room, room_grant
+from .reply_decisions import ReplyDecision, determine_reply, is_evidence_current
+from .runtime import SIGNAL_TIMEOUT, expire_active, faq_revision, id_value, incident, invalidate, lease_deadline, media_directory, queue_has_room, reply_deadline, room_grant
 from .runtime_models import CommentEvent, DeviceSignal, LiveSession, PlaybackTask
 from .runtime_source_config import SourceConfig
 
 
 SOURCE_LEASE = timedelta(seconds=5)
 COMMENT_MAX_AGE = timedelta(seconds=8)
-TASK_LIFETIME = timedelta(seconds=12)
 GENERATION_LEASE = timedelta(seconds=9)
 
 
@@ -136,26 +136,36 @@ def record_comment(sessions, subscription, event: CommentCandidate):
             source_message_id=event.source_message_id, source_at=event.source_at, received_at=event.received_at,
         )
         db.add(result)
-        if (row.mode != "attended" or not event.fresh_for_playback or not event.source_message_id
-                or not event.source_at or not now - COMMENT_MAX_AGE <= as_utc(event.source_at) <= now):
+        if len(event.text.strip()) > 400:
+            ReplyDecision("ignore", "comment_too_long").record(result)
             return
-        faq = published_answer(db, row, message) if len(event.text.strip()) <= 400 else None
-        if faq is None:
+        if row.mode == "attended" and (not event.fresh_for_playback or not event.source_message_id
+                or not event.source_at or not now - COMMENT_MAX_AGE <= as_utc(event.source_at) <= now):
+            ReplyDecision("ignore", "source_unverified").record(result)
+            return
+        reply = determine_reply(db, row, message, now)
+        if row.mode == "shadow":
+            (ReplyDecision("ignore", "shadow_mode", evidence=reply.evidence) if reply.answer else reply).record(result)
+            return
+        reply.record(result)
+        if not reply.answer:
             result.decision = "handoff"
             return
         settings = db.get(WorkspaceSettings, row.workspace_id)
         voice = db.get(VoiceProfile, settings.voice_profile_id) if settings and settings.voice_profile_id else None
         if not voice or not voice.enabled or voice.workspace_id != row.workspace_id:
             result.decision = "voice_unavailable"
+            ReplyDecision("ignore", "voice_unavailable", evidence=reply.evidence).record(result)
             return
         if not queue_has_room(db, row, now):
             result.decision = "queue_full"
+            ReplyDecision("ignore", "queue_full", evidence=reply.evidence).record(result)
             return
         result.decision = "queued"
         db.add(PlaybackTask(
             id=id_value(), session_id=row.id, comment_id=result.id, generation=row.generation, status="queued",
-            answer=faq.answer, faq_revision=faq.revision, config_revision=settings.revision, voice_profile_id=voice.id,
-            expires_at=as_utc(event.source_at) + TASK_LIFETIME, created_at=now, audio_sha256="", audio_size=0, duration_ms=0,
+            answer=reply.answer, faq_revision=faq_revision(reply), config_revision=settings.revision, voice_profile_id=voice.id,
+            expires_at=reply_deadline(as_utc(event.source_at), reply), created_at=now, audio_sha256="", audio_size=0, duration_ms=0,
         ))
 
 
@@ -230,6 +240,9 @@ def claim_generation(sessions):
         ).order_by(PlaybackTask.created_at, PlaybackTask.id).limit(1).with_for_update())
         if not task:
             return None
+        if not is_evidence_current(db, row, task.comment_id, now):
+            task.status = "stopped"
+            return None
         voice = db.get(VoiceProfile, task.voice_profile_id) if task.voice_profile_id else None
         if not voice or not voice.enabled or voice.workspace_id != row.workspace_id:
             task.status = "failed"
@@ -258,6 +271,9 @@ def finish_generation(sessions, generation, media, *, audio=None, error=None):
             return
         if as_utc(task.expires_at) <= now:
             task.status = "expired"
+            return
+        if not is_evidence_current(db, row, task.comment_id, now):
+            task.status = "stopped"
             return
         if generation.expires_at <= now:
             return

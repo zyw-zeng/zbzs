@@ -8,6 +8,7 @@ from starlette.concurrency import run_in_threadpool
 
 from .contracts import ApiError
 from .models import Installation
+from .reply_decisions import is_evidence_current
 from .runtime import OCCUPIED, SIGNAL_TIMEOUT, expire_active, id_value, incident, invalidate, lease_deadline, room_grant, stamp
 from .runtime_contracts import allows_receipt, utc
 from .runtime_models import DeviceSignal, LiveSession, PlaybackReceipt, PlaybackTask
@@ -58,6 +59,9 @@ def next_play(db, row, signal, now):
         PlaybackTask.status == "ready", PlaybackTask.expires_at > now,
     ).order_by(PlaybackTask.created_at, PlaybackTask.id).limit(1).with_for_update(skip_locked=True))
     if not task:
+        return None
+    if not is_evidence_current(db, row, task.comment_id, now):
+        task.status = "stopped"
         return None
     if utc(task.expires_at) <= now + timedelta(milliseconds=task.duration_ms + 500):
         task.status = "expired"
@@ -121,6 +125,13 @@ def tick(app, token, connection_id, incoming, marker):
                 reason = "usb_unavailable"
             elif utc(signal.seen_at) <= now - SIGNAL_TIMEOUT:
                 reason = "device_heartbeat_timeout"
+            else:
+                running_comment = db.scalar(select(PlaybackTask.comment_id).where(
+                    PlaybackTask.session_id == row.id, PlaybackTask.generation == row.generation,
+                    PlaybackTask.status.in_(("dispatched", "accepted", "playing")), PlaybackTask.expires_at > now,
+                ).limit(1))
+                if running_comment and not is_evidence_current(db, row, running_comment, now):
+                    reason = "product_fact_changed"
             if reason:
                 invalidate(db, row, "paused")
                 incident(db, row, reason, now)

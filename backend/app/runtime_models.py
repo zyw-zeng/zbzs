@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, text
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .db import Base
@@ -71,6 +71,10 @@ class CommentEvent(Base):
     source_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     decision: Mapped[str] = mapped_column(String(32))
+    reply_action: Mapped[str | None] = mapped_column(String(12))
+    reason_code: Mapped[str | None] = mapped_column(String(40))
+    evidence: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
+    reply_policy_version: Mapped[int | None] = mapped_column(Integer)
 
 
 class PlaybackTask(Base):
