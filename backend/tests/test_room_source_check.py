@@ -6,12 +6,13 @@ from threading import Event
 import pytest
 from sqlalchemy import func, select
 
+from app import room_source_check
 from app.adapters.douyinlive import CommentCandidate, DouyinLiveAdapter, RoomProbe, RoomStatus
 from app.db import utc_now
 from app.models import RoomGrant
 from app.runtime_models import CommentEvent, LiveSession, PlaybackTask
 from test_audio_readiness import open_room
-from test_runtime import data, login, send
+from test_runtime import PREFIX, data, login, send
 from test_worker import PLATFORM_SESSION_ID, ROOM_KEY, real_source_client
 
 
@@ -104,6 +105,62 @@ def test_source_check_remains_bounded_and_rechecks_authorization_before_respondi
             release.set()
         response = pending.result(timeout=5)
     assert response.status_code == 403 and "private-observation" not in response.text
+
+
+def test_source_check_releases_subscription_and_slot_when_client_disconnects(real_source_client, monkeypatch):
+    client = real_source_client
+    admin = login(client, "platform-admin", "local-worker-admin-only", "web")
+    owner, web, _, room_id = open_room(client, admin, "source-check-disconnected")
+    next_key = str(int(ROOM_KEY) + 1)
+    data(send(client, "POST", f"/admin/users/{owner['id']}/room-grants", admin, {
+        "room_key": next_key, "authorization_ref": "isolated-approval", "valid_until": "2099-12-31",
+    }), 201)
+    next_room = data(send(client, "POST", "/rooms", web, {"room_key": next_key, "label": "另一间获准直播间"}), 201)
+    path, next_path = (f"/rooms/{key}/source-check" for key in (room_id, next_room["id"]))
+    entered, release, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def probe(_adapter, _room_key):
+        return RoomProbe("online", PLATFORM_SESSION_ID, True)
+
+    async def events(_adapter, room_key, **_options):
+        yield RoomStatus("ROOM_ONLINE", "online", room_key, utc_now())
+        if room_key == ROOM_KEY:
+            entered.set()
+            try:
+                await release.wait()
+            finally:
+                closed.set()
+        now = utc_now()
+        yield CommentCandidate("isolated observation", "1", now, now, PLATFORM_SESSION_ID, True)
+
+    monkeypatch.setattr(room_source_check, "MAX_ACTIVE_CHECKS", 1)
+    monkeypatch.setattr(DouyinLiveAdapter, "probe", probe)
+    monkeypatch.setattr(DouyinLiveAdapter, "events", events)
+
+    async def disconnected_request():
+        messages = asyncio.Queue()
+        messages.put_nowait({"type": "http.request", "body": b"{}", "more_body": False})
+        scope = {"type": "http", "http_version": "1.1", "method": "POST", "scheme": "http",
+                 "path": PREFIX + path, "query_string": b"", "root_path": "",
+                 "headers": [(b"authorization", f"Bearer {web}".encode())]}
+
+        async def discard(_message):
+            pass
+
+        active = asyncio.create_task(client.app(scope, messages.get, discard))
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            blocked = await asyncio.to_thread(send, client, "POST", next_path, web, {})
+            assert blocked.status_code == 429
+            messages.put_nowait({"type": "http.disconnect"})
+            await asyncio.wait_for(closed.wait(), 2)
+        finally:
+            release.set()
+            await asyncio.wait_for(active, 3)
+
+    asyncio.run(disconnected_request())
+    assert data(send(client, "POST", next_path, web, {}))["source_observation"] == "received"
+    assert send(client, "POST", path, web, {}).status_code == 429
 
 
 @pytest.mark.parametrize(("result", "expected_probe", "expected_observation"), [

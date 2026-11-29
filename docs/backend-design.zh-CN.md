@@ -99,7 +99,7 @@ CLI 只在初次授权有效时发出下游探测。探测结束后使用独立�
 
 已收到本连接的在线确认，且本次订阅窗口内的评论具有稳定标识、符合八秒新鲜度并明确携带另一个平台场次编号时，适配器报告来源待核对。worker 立即按 `source_unknown` 暂停旧业务场次并撤销旧租约及任务。冲突评论不会进入本场记录。现场手动恢复时重新执行 HTTP 核验，由核验结果决定恢复原场或结束旧场。未确认在线、时间缺失或超出窗口、缺少消息标识的跨场帧继续跳过。[固定版本 WebSocket 消息格式](https://raw.githubusercontent.com/jwwsjlm/douyinLive/v2.3.2/docs/websocket-client.md)
 
-商户可以在 Web 或 Android 手动检查已授权房间的弹幕接入。后端先通过 HTTP 核对房间状态与平台场次，在线时打开短时 WebSocket，收到 `ROOM_ONLINE` 后才观察同场评论。最多观察 10 秒，优先返回能证明发生在本次检查期间的评论。只有旧帧或时间待核验的评论时，单独显示该结果。探测只返回状态、接收时间和来源时间。启动和结束检查分别核对登录和房间授权，临时连接结束时释放。检查不创建助播场次、播报任务或评论历史。固定版本在同一房间及凭据下复用上游连接，回收逻辑会保留仍有订阅者的房间。[douyinLive v2.3.2 房间复用](https://github.com/jwwsjlm/douyinLive/blob/v2.3.2/internal/server/room_manager.go#L430-L481) · [连接回收](https://github.com/jwwsjlm/douyinLive/blob/v2.3.2/internal/server/room.go#L288-L350)
+商户可以在 Web 或 Android 手动检查已授权房间的弹幕接入。后端先通过 HTTP 核对房间状态与平台场次，在线时打开短时 WebSocket，收到 `ROOM_ONLINE` 后才观察同场评论。最多观察 10 秒，优先返回能证明发生在本次检查期间的评论。只有旧帧或时间待核验的评论时，单独显示该结果。探测只返回状态、接收时间和来源时间。正常返回前再次核对登录和房间授权。调用方断开 HTTP 连接时，后端取消当前探测，关闭临时订阅后释放全局检查名额，同房间仍按原冷却时间限流。检查不创建助播场次、播报任务或评论历史。固定版本在同一房间及凭据下复用上游连接，回收逻辑会保留仍有订阅者的房间。[douyinLive v2.3.2 房间复用](https://github.com/jwwsjlm/douyinLive/blob/v2.3.2/internal/server/room_manager.go#L430-L481) · [连接回收](https://github.com/jwwsjlm/douyinLive/blob/v2.3.2/internal/server/room.go#L288-L350)
 
 网页单次弹幕检查从点击起最多等待 20 秒，包含登录续期、请求及响应正文。超时后提示结果未返回并恢复「重新检查」。关闭弹窗或离开页面时取消等待。手动重试继续按服务端的房间冷却间隔执行。
 

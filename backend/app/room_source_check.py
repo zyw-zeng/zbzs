@@ -1,3 +1,4 @@
+import asyncio
 import json
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -6,7 +7,7 @@ from threading import Lock
 from time import monotonic
 from types import SimpleNamespace
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Request, Response
 from sqlalchemy import select
 from starlette.concurrency import run_in_threadpool
 
@@ -97,6 +98,11 @@ async def validate_empty_request(request: Request) -> None:
             raise invalid
 
 
+async def wait_for_disconnect(request: Request) -> None:
+    while (await request.receive())["type"] != "http.disconnect":
+        pass
+
+
 @router.post("/rooms/{room_id}/source-check")
 async def check_room_source(room_id: str, request: Request):
     await validate_empty_request(request)
@@ -118,7 +124,18 @@ async def check_room_source(room_id: str, request: Request):
                 checks["source_probe"] = "not_checked"
                 # The CLI's strict observation mode waits for a verifiably fresh comment.
                 args = SimpleNamespace(room_key=authorization.room_key, observe_seconds=OBSERVATION_SECONDS, mode="attended")
-                observation = await inspect_source(adapter, args, checks, probe_timeout=SOURCE_IO_SECONDS)
+                inspection = asyncio.create_task(inspect_source(adapter, args, checks, probe_timeout=SOURCE_IO_SECONDS))
+                disconnect = asyncio.create_task(wait_for_disconnect(request))
+                try:
+                    completed, _ = await asyncio.wait((inspection, disconnect), return_when=asyncio.FIRST_COMPLETED)
+                    if disconnect in completed:
+                        disconnect.result()
+                        return Response(status_code=204)
+                    observation = inspection.result()
+                finally:
+                    inspection.cancel()
+                    disconnect.cancel()
+                    await asyncio.gather(inspection, disconnect, return_exceptions=True)
         current = await run_in_threadpool(authorized_source_room, request, room_id)
         if current != authorization:
             raise ApiError(403, "room_authorization_required", "房间授权已变更，请重新检查")
