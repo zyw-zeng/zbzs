@@ -16,6 +16,7 @@ from ..db import as_utc, utc_now
 
 MAX_FRAME_BYTES = 64 * 1024
 MAX_COMMENT_LENGTH = 1000
+TIMESTAMP_PROXIMITY_SECONDS = 60
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _STATUS_CODES = {
     "ROOM_ONLINE": "online",
@@ -54,6 +55,7 @@ class CommentCandidate:
     received_at: datetime
     platform_session_id: str | None
     fresh_for_playback: bool
+    timestamp_evidence: tuple[str, str] | None = None
 
 
 def _fixed_base(value: str, schemes: tuple[str, ...]) -> str:
@@ -82,6 +84,32 @@ def _numeric_id(value: object) -> str | None:
         number = int(value)
         return str(number) if 0 < number < 2**64 else None
     return None
+
+
+def _source_time(value: str, unit: str) -> datetime | None:
+    try:
+        if unit == "milliseconds":
+            return _EPOCH + timedelta(milliseconds=int(value))
+        return _EPOCH + timedelta(seconds=int(value))
+    except OverflowError:
+        return None
+
+
+def _timestamp_evidence(value: object, received: datetime) -> str:
+    if value is None:
+        return "missing"
+    number = _numeric_id(value)
+    if number is None:
+        return "invalid"
+    tolerance = timedelta(seconds=TIMESTAMP_PROXIMITY_SECONDS)
+    matches = []
+    for unit in ("seconds", "milliseconds"):
+        interpreted = _source_time(number, unit)
+        if interpreted is not None and abs(interpreted - received) <= tolerance:
+            matches.append(unit)
+    if len(matches) > 1:
+        return "ambiguous"
+    return matches[0] if matches else "outside_window"
 
 
 class DouyinLiveAdapter:
@@ -137,18 +165,12 @@ class DouyinLiveAdapter:
             return None
         field = common.get("createTime") if self._timestamp_field == "common.createTime" else frame.get("eventTime")
         value = _numeric_id(field)
-        if value is None:
-            return None
-        try:
-            if self._timestamp_unit == "milliseconds":
-                return _EPOCH + timedelta(milliseconds=int(value))
-            return _EPOCH + timedelta(seconds=int(value))
-        except OverflowError:
-            return None
+        return _source_time(value, self._timestamp_unit) if value is not None else None
 
     def parse_frame(self, raw: str | bytes, live_id: str, *, confirmed_platform_session_id: str | None = None,
                     freshness_since: datetime | None = None,
-                    received_at: datetime | None = None) -> RoomStatus | CommentCandidate | None:
+                    received_at: datetime | None = None,
+                    timestamp_diagnostics: bool = False) -> RoomStatus | CommentCandidate | None:
         if not isinstance(raw, (str, bytes)) or len(raw) > MAX_FRAME_BYTES:
             return None
         try:
@@ -185,11 +207,16 @@ class DouyinLiveAdapter:
         source_at = self._source_at(frame, common)
         fresh = (confirmed_id is not None and event_room == confirmed_id and source_at is not None and freshness_since is not None
                  and as_utc(freshness_since) <= source_at <= received)
+        timestamp_evidence = None
+        if timestamp_diagnostics and event_room is not None and event_room == confirmed_id:
+            timestamp_evidence = (_timestamp_evidence(common.get("createTime"), received),
+                                  _timestamp_evidence(frame.get("eventTime"), received))
         return CommentCandidate(content.strip(), _numeric_id(common.get("msgId")), source_at, received,
-                                event_room or confirmed_id, fresh)
+                                event_room or confirmed_id, fresh, timestamp_evidence)
 
     async def events(self, live_id: str, *, confirmed_platform_session_id: str | None = None,
-                     freshness_since: datetime | None = None) -> AsyncIterator[RoomStatus | CommentCandidate]:
+                     freshness_since: datetime | None = None,
+                     timestamp_diagnostics: bool = False) -> AsyncIterator[RoomStatus | CommentCandidate]:
         live_id = _room_key(live_id)
         since = max(as_utc(freshness_since), utc_now()) if freshness_since is not None else None
         status_confirmed = False
@@ -201,7 +228,8 @@ class DouyinLiveAdapter:
                 async for raw in stream:
                     event = self.parse_frame(raw, live_id, confirmed_platform_session_id=confirmed_platform_session_id,
                                              freshness_since=since if status_confirmed and not boundary_lost else None,
-                                             received_at=utc_now())
+                                             received_at=utc_now(),
+                                             timestamp_diagnostics=timestamp_diagnostics and status_confirmed and not boundary_lost)
                     if isinstance(event, RoomStatus):
                         status_confirmed = event.status == "online"
                         if not status_confirmed:

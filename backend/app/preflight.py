@@ -13,7 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from .adapters.douyinlive import CommentCandidate, DouyinLiveAdapter, RoomStatus, SourceUnavailable
+from .adapters.douyinlive import TIMESTAMP_PROXIMITY_SECONDS, CommentCandidate, DouyinLiveAdapter, RoomStatus, SourceUnavailable
 from .config import Settings
 from .db import as_utc, create_engine_for, iso, utc_now
 from .models import Entitlement, Membership, Room, User, VoiceProfile, WorkspaceSettings, get_active_room_grant
@@ -23,6 +23,39 @@ from .security import normalize_username
 from .worker_health import fresh_worker_capabilities
 
 
+TIMESTAMP_SAMPLE_LIMIT = 20
+TIMESTAMP_FIELDS = ("common.createTime", "eventTime")
+TIMESTAMP_OUTCOMES = ("seconds", "milliseconds", "missing", "invalid", "outside_window", "ambiguous")
+
+
+class TimestampDiagnosis:
+    def __init__(self):
+        self.samples = 0
+        self.fields = {field: dict.fromkeys(TIMESTAMP_OUTCOMES, 0) for field in TIMESTAMP_FIELDS}
+        self.ids_present = 0
+        self.message_ids: set[str] = set()
+
+    @property
+    def full(self) -> bool:
+        return self.samples >= TIMESTAMP_SAMPLE_LIMIT
+
+    def observe(self, event: CommentCandidate) -> None:
+        if event.timestamp_evidence is None or self.full:
+            return
+        self.samples += 1
+        for field, outcome in zip(TIMESTAMP_FIELDS, event.timestamp_evidence, strict=True):
+            self.fields[field][outcome] += 1
+        if event.source_message_id is not None:
+            self.ids_present += 1
+            self.message_ids.add(event.source_message_id)
+
+    def result(self) -> dict:
+        distinct = len(self.message_ids)
+        return {"samples": self.samples, "proximity_seconds": TIMESTAMP_PROXIMITY_SECONDS, "fields": self.fields,
+                "source_message_id": {"present": self.ids_present, "distinct": distinct,
+                                      "duplicates": self.ids_present - distinct}}
+
+
 def options_for_check(argv):
     parser = argparse.ArgumentParser(prog="python -m app.preflight", description="只读检查已授权房间的现场联调条件。")
     parser.add_argument("--workspace", required=True, help="工作区 UUID 或商户所有者账号")
@@ -30,11 +63,14 @@ def options_for_check(argv):
     parser.add_argument("--mode", choices=("shadow", "attended"), default="shadow")
     parser.add_argument("--probe-source", action="store_true", help="调用已授权房间的下游状态接口")
     parser.add_argument("--observe-seconds", type=int, help="连接下游观察评论，最长 30 秒")
+    parser.add_argument("--diagnose-timestamps", action="store_true", help="观察同场评论并汇总候选时间字段，须指定观察时长")
     args = parser.parse_args(argv)
     if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,79}", args.room_key):
         parser.error("请提供网页房间标识")
     if args.observe_seconds is not None and not 1 <= args.observe_seconds <= 30:
         parser.error("观察秒数须在 1–30 之间")
+    if args.diagnose_timestamps and args.observe_seconds is None:
+        parser.error("--diagnose-timestamps 需要 --observe-seconds")
     return args
 
 
@@ -90,7 +126,8 @@ def database_checks(args, checks, now):
         checks["database"] = "unavailable"
 
 
-async def inspect_source(adapter, args, checks, *, probe_timeout: float | None = None):
+async def inspect_source(adapter, args, checks, *, probe_timeout: float | None = None,
+                         diagnosis: TimestampDiagnosis | None = None):
     observation = None
     online = False
     try:
@@ -100,8 +137,9 @@ async def inspect_source(adapter, args, checks, *, probe_timeout: float | None =
         if not probe.online or not probe.platform_session_id or args.observe_seconds is None:
             return observation
         checks["source_observation"] = "no_comment"
+        options = {"timestamp_diagnostics": True} if diagnosis is not None else {}
         stream = adapter.events(args.room_key, confirmed_platform_session_id=probe.platform_session_id,
-                                freshness_since=utc_now())
+                                freshness_since=utc_now(), **options)
         async with aclosing(stream):
             async with asyncio.timeout(args.observe_seconds):
                 async for event in stream:
@@ -111,14 +149,21 @@ async def inspect_source(adapter, args, checks, *, probe_timeout: float | None =
                             return observation
                         online = True
                     elif online and isinstance(event, CommentCandidate) and event.platform_session_id == probe.platform_session_id:
-                        fresh = bool(event.fresh_for_playback and event.source_message_id and event.source_at)
-                        observation = {"received_at": iso(event.received_at), "source_at": iso(event.source_at),
-                                       "fresh_comment": fresh}
-                        if args.mode == "shadow" or fresh:
-                            checks["source_observation"] = "received"
+                        if diagnosis is not None:
+                            if event.timestamp_evidence is None:
+                                if checks["source_observation"] == "no_comment":
+                                    checks["source_observation"] = "unverified_comment"
+                                continue
+                            diagnosis.observe(event)
+                        if checks["source_observation"] != "received":
+                            fresh = bool(event.fresh_for_playback and event.source_message_id and event.source_at)
+                            observation = {"received_at": iso(event.received_at), "source_at": iso(event.source_at),
+                                           "fresh_comment": fresh}
+                            checks["source_observation"] = "received" if args.mode == "shadow" or fresh else "unverified_comment"
+                        if checks["source_observation"] == "received" and (diagnosis is None or diagnosis.full):
                             return observation
-                        checks["source_observation"] = "unverified_comment"
-        checks["source_observation"] = "connection_closed"
+        if checks["source_observation"] != "received":
+            checks["source_observation"] = "connection_closed"
     except TimeoutError:
         if checks["source_probe"] == "not_checked":
             checks["source_probe"] = "unavailable"
@@ -126,7 +171,8 @@ async def inspect_source(adapter, args, checks, *, probe_timeout: float | None =
             checks["source_observation"] = "not_confirmed"
     except (SourceUnavailable, ValueError):
         key = "source_probe" if checks["source_probe"] == "not_checked" else "source_observation"
-        checks[key] = "unavailable"
+        if checks[key] != "received":
+            checks[key] = "unavailable"
     return observation
 
 
@@ -156,15 +202,19 @@ def main(argv=None) -> int:
     except (RuntimeError, ValueError):
         checks["source"] = "invalid"
     observation = None
+    diagnosis = TimestampDiagnosis() if args.diagnose_timestamps else None
     if args.probe_source or args.observe_seconds is not None:
         requirements["source_probe"] = "online"
         if args.observe_seconds is not None:
             requirements["source_observation"] = "received"
         if adapter and checks["room_authorization"] == "valid" and checks["database"] == "ready":
-            observation = asyncio.run(inspect_source(adapter, args, checks))
+            observation = asyncio.run(inspect_source(adapter, args, checks, diagnosis=diagnosis))
     ready = all(checks[name] == expected for name, expected in requirements.items())
-    print(json.dumps({"as_of": iso(utc_now()), "mode": args.mode, "ready_for_field_check": ready,
-                      "checks": checks, "observation": observation}, ensure_ascii=False))
+    result = {"as_of": iso(utc_now()), "mode": args.mode, "ready_for_field_check": ready,
+              "checks": checks, "observation": observation}
+    if diagnosis is not None:
+        result["timestamp_evidence"] = diagnosis.result()
+    print(json.dumps(result, ensure_ascii=False))
     return 0 if ready else 2
 
 
