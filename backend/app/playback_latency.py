@@ -108,20 +108,23 @@ def recent_slow_replies(db: Session, now: datetime, since: datetime, budget_ms: 
 
 
 def playback_latency_report(db: Session, now: datetime, start: datetime, end: datetime,
-                            workspace_id: str | None, room_id: str | None) -> dict:
+                            workspace_id: str | None, room_id: str | None, *, source: str | None = None) -> dict:
     scope = [LiveSession.started_at >= start, LiveSession.started_at < end]
     if workspace_id is not None:
         scope.append(LiveSession.workspace_id == workspace_id)
     if room_id is not None:
         scope.append(LiveSession.room_id == room_id)
-    totals = {source: ReplyLatency() for source in SOURCES}
+    if source is not None:
+        scope.append(LiveSession.source == source)
+    sources = (source,) if source is not None else SOURCES
+    totals = {key: ReplyLatency() for key in sources}
     days = defaultdict(lambda: defaultdict(ReplyLatency))
-    for _, source, started_at, status, latency_ms, _ in _reply_attempts(db, now, *scope):
-        totals[source].add(status, latency_ms)
-        days[started_at.astimezone(SHANGHAI).date()][source].add(status, latency_ms)
+    for _, key, started_at, status, latency_ms, _ in _reply_attempts(db, now, *scope):
+        totals[key].add(status, latency_ms)
+        days[started_at.astimezone(SHANGHAI).date()][key].add(status, latency_ms)
     return {
-        "items": [totals[source].item(source) for source in SOURCES],
-        "days": [{"day": day.isoformat(), "items": [groups[source].item(source) for source in SOURCES if source in groups]}
+        "items": [totals[key].item(key) for key in sources],
+        "days": [{"day": day.isoformat(), "items": [groups[key].item(key) for key in sources if key in groups]}
                  for day, groups in sorted(days.items())],
     }
 

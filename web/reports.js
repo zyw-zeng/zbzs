@@ -333,8 +333,12 @@ export async function renderReports(container, api, mode, { overview = false, us
   const prefix = admin ? '/admin/analytics' : '/reports';
   const range = el('select', { name: 'range_days' }, options([['7', '近 7 天'], ['30', '近 30 天']], 7));
   const scope = el('select', { name: admin ? 'user_id' : 'room_id', disabled: true }, options([['', '正在读取…']], ''));
+  const source = el('select', { name: 'source' }, options([
+    ['', '全部来源（含本地联调）'], ['douyinlive', sessionSourceLabel('douyinlive')], ['fixture', sessionSourceLabel('fixture')],
+  ], ''));
   const refresh = button('刷新', () => load());
-  const filters = el('div', { class: 'reports-filters' }, field('时间范围', range), field(admin ? '商户' : '直播间', scope), refresh);
+  const filters = el('div', { class: 'reports-filters' }, field('时间范围', range),
+    field(admin ? '商户' : '直播间', scope), field('评论来源', source), refresh);
   const filterWarning = el('p', { class: 'notice warning', role: 'status', hidden: true });
   const refreshWarning = el('p', { class: 'notice warning', role: 'status', hidden: true });
   const metrics = el('div', { class: 'metrics' });
@@ -349,7 +353,7 @@ export async function renderReports(container, api, mode, { overview = false, us
   const exceptions = panel('异常分类', '按异常事件次数汇总。', exceptionBody);
   const trends = panel('助播趋势', '按北京时间和场次开场日期统计。', trendBody);
   const latency = panel('回复送音时延', latencyDescription, latencyBody);
-  const current = panel('当前资格与设备', '资格和设备状态按所选商户显示当前快照。', recentStatus,
+  const current = panel('当前资格与设备', '资格和在线设备按所选商户显示，正在助播随评论来源筛选。', recentStatus,
     el('a', { href: '#/admin/users', class: 'btn btn-small' }, '管理用户'));
   const deviceStatus = admin ? null : deviceStatusPanel(api);
   const exceptionEvents = overview ? null : exceptionEventsPanel(api, { admin, prefix, signal, formatTime: pipelineTime,
@@ -379,7 +383,7 @@ export async function renderReports(container, api, mode, { overview = false, us
   const dialogOpen = () => Boolean(document.querySelector('dialog[open]'));
 
   function filtersForRequest() {
-    return { range_days: range.value, [admin ? 'user_id' : 'room_id']: scope.disabled ? selectedUser : scope.value };
+    return { range_days: range.value, [admin ? 'user_id' : 'room_id']: scope.disabled ? selectedUser : scope.value, source: source.value };
   }
 
   function drawSummary(data, selection) {
@@ -441,9 +445,10 @@ export async function renderReports(container, api, mode, { overview = false, us
     nextButton = null;
     updatePagination();
     if (!rows.length) { sessionBody.replaceChildren(empty('当前范围内没有助播场次。')); return; }
-    const columns = [...(admin ? ['商户'] : []), '直播间', '开场时间', '状态', '已播答复', '异常', '详情'];
+    const columns = [...(admin ? ['商户'] : []), '直播间', '来源', '开场时间', '状态', '已播答复', '异常', '详情'];
     sessionBody.replaceChildren(table(columns, rows.map((item) => [
-      ...(admin ? [item.workspace_name] : []), item.room_label, datetime(item.started_at), pill(item.status, item.status === 'active' ? '运行中' : null),
+      ...(admin ? [item.workspace_name] : []), item.room_label, sessionSourceLabel(item.source),
+      datetime(item.started_at), pill(item.status, item.status === 'active' ? '运行中' : null),
       number(item.reply_count), number(item.incident_count), el('button', { class: 'button-link', type: 'button', 'data-session-action': item.id,
         onclick: () => showSessionDetail(api, item.id, item.room_label, { admin }) }, '查看'),
     ])));
@@ -601,6 +606,7 @@ export async function renderReports(container, api, mode, { overview = false, us
   }
   range.addEventListener('change', changeFilters);
   scope.addEventListener('change', changeFilters);
+  source.addEventListener('change', changeFilters);
   document.addEventListener('visibilitychange', schedule, { signal });
   signal.addEventListener('abort', () => window.clearTimeout(timer), { once: true });
   await Promise.all([loadFilter(), load(), deviceStatus?.load(),
