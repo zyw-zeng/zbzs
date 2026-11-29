@@ -15,6 +15,19 @@ function settingsValue(data, key) {
   return data[key] ?? (key === 'reply_model_mode' ? 'off' : '');
 }
 
+async function readBoundRooms(api, signal) {
+  const rooms = [];
+  let cursor;
+  do {
+    signal.throwIfAborted();
+    const { data } = await api(`/rooms${query({ cursor, limit: 100 })}`, { signal });
+    rooms.push(...data.items);
+    if (data.next_cursor && cursor && data.next_cursor <= cursor) throw new Error('房间列表分页信息无效。');
+    cursor = data.next_cursor;
+  } while (cursor);
+  return rooms;
+}
+
 function showRoomForm(api, onCreated) {
   const identifier = el('select', { name: 'room_key', required: true });
   const label = el('input', { name: 'label', maxlength: '100' });
@@ -99,15 +112,20 @@ function showRoomForm(api, onCreated) {
 }
 
 export async function renderSettings(container, api, user, signal) {
-  const [settingsAnswer, roomsAnswer, voicesAnswer] = await Promise.all([api('/settings'), api('/rooms'), api('/voice-profiles')]);
+  const [settingsAnswer, initialRooms, voicesAnswer] = await Promise.all([api('/settings'), readBoundRooms(api, signal), api('/voice-profiles')]);
+  if (signal.aborted || !container.isConnected) return;
   let settings = settingsAnswer.data;
   let etag = settingsAnswer.etag;
-  let rooms = roomsAnswer.data.items || [];
+  let rooms = initialRooms;
+  let roomRequest;
+  let roomRevision = 0;
   const voices = voicesAnswer.data.items || [];
   const version = notice('');
   const roomList = el('div');
   const settingsError = errorArea();
   const roomFeedback = errorArea();
+  const roomRefresh = button('刷新房间授权', reloadRooms, 'btn-small');
+  roomFeedback.setAttribute('role', 'status');
   const settingRoom = el('select', { name: 'default_room_id' });
   const settingVoice = el('select', { name: 'voice_profile_id' });
   const audition = voicePreview(api, settingVoice, signal);
@@ -124,12 +142,14 @@ export async function renderSettings(container, api, user, signal) {
     version.replaceChildren(el('strong', {}, `配置版本 ${settings.revision}`), ' · 最近更新 ', datetime(settings.updated_at));
   }
 
-  function applySettings({ data, etag: nextTag }, { refreshReadiness = true } = {}) {
+  function applySettings({ data, etag: nextTag }, { refreshReadiness = true, syncDefaultRoom = true } = {}) {
+    if (data.revision < settings.revision) return;
     const previous = settings;
     const previousVoice = settingVoice.value;
     settings = data;
     etag = nextTag;
     for (const { key, control } of settingsFields) {
+      if (key === 'default_room_id' && !syncDefaultRoom) continue;
       if (control.value !== settingsValue(previous, key)) continue;
       const value = settingsValue(settings, key);
       if (value && !Array.from(control.options).some((option) => option.value === value)) {
@@ -144,24 +164,18 @@ export async function renderSettings(container, api, user, signal) {
   }
 
   async function refreshReadinessScope(isCurrent) {
-    if (chooseRoom.value) return;
+    if (chooseRoom.value || roomRequest) return;
+    const revision = roomRevision;
     const latest = await api('/settings');
-    const stillRelevant = () => isCurrent() && !chooseRoom.value && latest.data.revision >= settings.revision;
+    const stillRelevant = () => isCurrent() && !chooseRoom.value && revision === roomRevision && latest.data.revision >= settings.revision;
     if (!stillRelevant()) return;
     const roomId = latest.data.default_room_id;
-    let missingRoom;
     if (roomId && !rooms.some((room) => room.id === roomId)) {
-      let cursor;
-      do {
-        const { data } = await api(`/rooms${query({ cursor, limit: 100 })}`);
-        if (!stillRelevant()) return;
-        missingRoom = data.items.find((room) => room.id === roomId);
-        cursor = data.next_cursor;
-      } while (!missingRoom && cursor);
-      if (missingRoom && !rooms.some((room) => room.id === roomId)) rooms = [...rooms, missingRoom];
-    }
-    applySettings(latest, { refreshReadiness: false });
-    if (missingRoom) loadRoomPanels();
+      const currentRooms = await readBoundRooms(api, signal);
+      if (!stillRelevant()) return;
+      applyRoomScope(currentRooms, latest);
+      await loadRoomPanels();
+    } else applySettings(latest, { refreshReadiness: false });
   }
 
   function refreshRoomControls(selectedRoom = settings.default_room_id) {
@@ -207,24 +221,53 @@ export async function renderSettings(container, api, user, signal) {
     return form;
   }
 
-  function loadRoomPanels() {
-    refreshRoomControls(settingRoom.value);
+  function applyRoomScope(nextRooms, latest) {
+    const authorized = (id) => rooms.some((room) => room.id === id && room.authorized);
+    const previousDefault = authorized(settings.default_room_id) ? settings.default_room_id : '';
+    const draft = settingRoom.value === previousDefault ? null : settingRoom.value;
+    const previousFilter = chooseRoom.value;
+    rooms = nextRooms;
+    const invalidDraft = Boolean(draft && !authorized(draft));
+    applySettings(latest, { refreshReadiness: false, syncDefaultRoom: false });
+    refreshRoomControls(invalidDraft ? settings.default_room_id : draft ?? settings.default_room_id);
     knowledge.updateRooms();
     narration.updateRooms();
-    return Promise.all([knowledge.load(), narration.load()]);
+    return invalidDraft || Boolean(previousFilter && !chooseRoom.value);
+  }
+
+  function loadRoomPanels() {
+    return Promise.all([loadFaq(), knowledge.load(), narration.load()]);
   }
 
   async function reloadRooms() {
-    try {
-      rooms = (await api('/rooms')).data.items || [];
-      await Promise.all([loadRoomPanels(), readiness.load()]);
-      roomFeedback.textContent = '房间列表已更新。';
-      roomFeedback.className = 'notice';
-    } catch (error) {
-      roomFeedback.textContent = message(error);
-      roomFeedback.className = 'inline-error';
-    }
+    if (signal.aborted || !container.isConnected) return;
+    roomRequest?.abort();
+    const controller = new AbortController();
+    roomRequest = controller;
+    roomRevision += 1;
+    const current = () => roomRequest === controller && !signal.aborted && container.isConnected;
+    roomRefresh.disabled = true;
+    roomFeedback.textContent = '正在刷新房间授权…';
+    roomFeedback.className = 'muted';
     roomFeedback.hidden = false;
+    try {
+      const [nextRooms, latest] = await Promise.all([readBoundRooms(api, controller.signal), api('/settings', { signal: controller.signal })]);
+      if (!current()) return;
+      const cleared = applyRoomScope(nextRooms, latest);
+      roomFeedback.textContent = cleared ? '房间授权已更新。已调整失效的房间选择。' : '房间授权已更新。';
+      roomFeedback.className = 'notice';
+      await Promise.all([loadRoomPanels(), readiness.load()]);
+    } catch (error) {
+      if (current() && error.name !== 'AbortError') {
+        roomFeedback.textContent = `刷新房间授权失败，仍显示上次读取的房间。${message(error)}`;
+        roomFeedback.className = 'inline-error';
+      }
+    } finally {
+      if (current()) {
+        roomRequest = null;
+        roomRefresh.disabled = false;
+      }
+    }
   }
 
   const faqArea = el('div');
@@ -394,12 +437,13 @@ export async function renderSettings(container, api, user, signal) {
   }
 
   chooseRoom.addEventListener('change', () => { loadFaq(); readiness.load(); });
+  signal.addEventListener('abort', () => roomRequest?.abort(), { once: true });
   updateVersion();
   refreshRoomControls();
   refreshVoiceControl();
   const roomPanel = panel('授权直播间', '默认房间用于下一场。', el('div', { class: 'stack' },
     el('div', { class: 'surface-body stack' }, saveSetting('默认直播间', '保存默认房间', settingRoom, 'default_room_id'), roomFeedback), roomList),
-    button('添加直播间', () => showRoomForm(api, reloadRooms), 'btn-small'));
+    el('div', { class: 'actions' }, roomRefresh, button('添加直播间', () => showRoomForm(api, reloadRooms), 'btn-small')));
   const voicePanel = panel('声音', '保存的音色用于随后生成的回复。', el('div', { class: 'surface-body stack' },
     saveSetting('默认音色', '保存音色', settingVoice, 'voice_profile_id'), audition.element));
   const modelPanel = panel('模型辅助', '模式仅在获准使用模型的直播间生效。',
