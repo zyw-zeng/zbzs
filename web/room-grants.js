@@ -94,6 +94,7 @@ export function roomGrantsPanel(api, accountPath, refreshAudit) {
     let current = initial;
     let editableVersion = initial;
     let blocked = false;
+    let createConflict;
     let fingerprint, key;
     const room = el('input', { name: 'room_key', required: true, maxlength: '80', autocomplete: 'off', pattern: String.raw`[A-Za-z0-9_\-][A-Za-z0-9_.\-]{0,79}` });
     const reference = el('input', { name: 'authorization_ref', required: true, maxlength: '120', autocomplete: 'off',
@@ -122,6 +123,15 @@ export function roomGrantsPanel(api, accountPath, refreshAudit) {
     const updateWarning = () => { downgrade.hidden = action !== 'edit' || current?.status !== 'active' || !current.allow_playback || playback.checked; };
     playback.addEventListener('change', updateWarning);
     updateWarning();
+    room.addEventListener('input', () => {
+      if (!createConflict || room.value.trim() === createConflict.roomKey) return;
+      createConflict = undefined;
+      current = null;
+      fingerprint = undefined;
+      blocked = submit.disabled = false;
+      conflict.hidden = error.hidden = reloadError.hidden = true;
+      currentView.replaceChildren();
+    });
 
     function draftValues() {
       return { authorization_ref: reference.value.trim(), valid_until: valid.value,
@@ -129,11 +139,18 @@ export function roomGrantsPanel(api, accountPath, refreshAudit) {
     }
 
     async function reloadVersion() {
+      const expectedCreateConflict = createConflict;
       const roomKey = initial?.room_key || room.value.trim();
-      const { data } = await api(`${path}${query({ room_key: roomKey, limit: 1 })}`);
-      if (!isOpen()) return;
-      if (isCreate && room.value.trim() !== roomKey) throw new Error('直播间标识已修改，请重新读取当前版本。');
-      current = data.items.find((grant) => grant.room_key === roomKey) || null;
+      const isCurrent = () => isOpen() && (!isCreate || (createConflict === expectedCreateConflict && room.value.trim() === roomKey));
+      let response;
+      try {
+        response = await api(`${path}${query({ room_key: roomKey, limit: 1 })}`);
+      } catch (failure) {
+        if (isCurrent()) throw failure;
+        return;
+      }
+      if (!isCurrent()) return;
+      current = response.data.items.find((grant) => grant.room_key === roomKey) || null;
       if (action === 'edit' && current && current.status !== 'revoked') {
         if (valid.value === validityDay(editableVersion.valid_until)) valid.value = validityDay(current.valid_until);
         if (playback.checked === editableVersion.allow_playback) playback.checked = current.allow_playback;
@@ -148,7 +165,10 @@ export function roomGrantsPanel(api, accountPath, refreshAudit) {
         el('strong', {}, current.room_label || current.room_key),
         el('div', { class: 'actions' }, state(current), `有效期 ${endDay(current)}`), scope(current)) : el('p', {}, '未查到此房间的授权。'),
       isCreate && current ? button(current.status === 'revoked' ? '打开现有授权的恢复表单' : '带入草稿编辑现有授权',
-        () => showEditor(editAction(current), current, draftValues()), 'btn-small')
+        () => {
+          if (!isCurrent() || current?.room_key !== roomKey) return;
+          showEditor(editAction(current), current, draftValues());
+        }, 'btn-small')
         : el('p', {}, blocked ? '当前状态已变化。关闭窗口并刷新授权后可查看最新操作。' : '请核对当前记录和本次输入，再确认提交。'));
       error.hidden = true;
     }
@@ -186,6 +206,7 @@ export function roomGrantsPanel(api, accountPath, refreshAudit) {
         error.hidden = false;
         if (failure.code === 'idempotency_conflict') fingerprint = undefined;
         if (failure.status === 412 || (failure.status === 409 && stateConflicts.has(failure.code))) {
+          if (isCreate) createConflict = { roomKey: body.room_key };
           blocked = true;
           conflict.hidden = false;
           reloadError.hidden = true;
