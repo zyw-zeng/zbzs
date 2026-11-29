@@ -22,7 +22,7 @@ from app.db import as_utc, reserve_sqlite_writer, utc_now
 from app.main import create_app
 from app.models import AuthSession, User
 from app.provision import main as provision_command
-from app.runtime_models import CommentEvent, DeviceSignal, LiveIncident, LiveSession, PlaybackReceipt, PlaybackTask
+from app.runtime_models import CommentEvent, DeviceSignal, LiveIncident, LiveSession, PlaybackReceipt, PlaybackTask, RuntimeRequest
 from test_runtime import PREFIX, data, login, send
 
 
@@ -248,6 +248,63 @@ def test_real_source_heartbeat_keeps_controller_deadline_on_wire_and_in_database
             assert send(client, "GET", media, device).status_code == 404
             with sessions() as db:
                 assert db.get(LiveSession, scene_id).status == "paused"
+
+
+@pytest.mark.parametrize("action", ["start", "stop"])
+def test_replayed_control_settles_scene_before_reporting_current_state(real_source_client, monkeypatch, action):
+    client = real_source_client
+    android, device, scene_id = provision(client)
+    sessions = client.app.state.session_factory
+    clock = utc_now()
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(clock.timestamp(), tz)
+
+    monkeypatch.setattr(runtime, "datetime", FrozenDateTime)
+    monkeypatch.setattr(runtime_stream, "datetime", FrozenDateTime)
+    monkeypatch.setattr(worker, "utc_now", lambda: clock)
+    controls = f"/app/sessions/{scene_id}/controls"
+
+    def control(kind, generation, key=None):
+        return send(client, "POST", controls, android, {"action": kind, "expected_generation": generation}, key=key)
+
+    with client.websocket_connect(PREFIX + "/devices/stream", headers={"Authorization": f"Bearer {device}"}) as stream:
+        stream.send_json({"v": 1, "type": "hello", "payload": {"usb_ready": True, "route": "USB"}})
+        assert stream.receive_json()["payload"]["status"] == "idle"
+        assert data(control("start", 0, "field-start"), 202)["status"] == "starting"
+        assert stream.receive_json()["payload"]["status"] == "starting"
+        if action == "stop":
+            source = worker.claim_source(sessions)
+            assert worker.maintain_source(sessions, source, PLATFORM_SESSION_ID)
+            assert stream.receive_json()["payload"]["status"] == "active"
+            assert data(control("stop", 1, "field-stop"), 202)["status"] == "stopping"
+            assert stream.receive_json()["payload"]["status"] == "stopping"
+        # Lost HTTP response followed by a device disconnect with no more heartbeats or stop ACK.
+
+    original_status = "starting" if action == "start" else "stopping"
+    original_generation = 1 if action == "start" else 2
+    with sessions() as db:
+        original = db.get(LiveSession, scene_id)
+        assert (original.status, original.generation) == (original_status, original_generation)
+        clock = as_utc(original.source_expires_at if action == "start" else original.lease_expires_at)
+
+    key, generation = ("field-start", 0) if action == "start" else ("field-stop", 1)
+    changed = control(action, generation + 1, key)
+    assert changed.status_code == 409 and changed.json()["error"]["code"] == "idempotency_conflict"
+    result = data(control(action, generation, key), 202)
+    expected = ("paused", "source_lease_expired", 2, None) if action == "start" else (
+        "ended", "user_stopped", 2, "lease_expired",
+    )
+    assert (result["status"], result["status_reason_code"], result["generation"], result["stop_confirmation"]) == expected
+    assert data(control(action, generation, key), 202) == result
+    with sessions() as db:
+        assert db.get(LiveSession, scene_id).status == expected[0]
+        receipts = db.scalars(select(RuntimeRequest).where(RuntimeRequest.operation == f"session:{scene_id}")).all()
+        assert {receipt.key for receipt in receipts} == ({"field-start"} if action == "start" else {"field-start", "field-stop"})
+        incidents = db.scalars(select(LiveIncident.code).where(LiveIncident.session_id == scene_id)).all()
+        assert incidents == (["source_lease_expired"] if action == "start" else [])
 
 
 def test_media_requires_fresh_device_route_before_the_socket_can_cancel(real_source_client, monkeypatch):

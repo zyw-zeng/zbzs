@@ -457,7 +457,11 @@ def control_session(session_id: str, payload: Control, request: Request, db: Db,
         operation = f"transferred_end:{row.id}:{actor.session_id}"
     record, digest = prior_request(db, actor, operation, key, payload)
     if record:
-        return success(request, session_view(row), status=202 if action in {"start", "stop"} else 200)
+        # A command retry reports the current scene, including elapsed leases.
+        expire_active(db, row, now)
+        view = session_view(row)
+        db.commit()
+        return success(request, view, status=202 if action in {"start", "stop"} else 200)
     if transferred_control_mismatch:
         if row.status != "paused":
             raise controller_changed
