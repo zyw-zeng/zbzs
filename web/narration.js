@@ -15,11 +15,14 @@ function versions(script) {
     hasNewDraft(script) && pill('', `草稿 v${script.draft_revision}`));
 }
 
-function matchesDraft(script, draft) {
-  return script?.label === draft.label && script.interval_seconds === draft.interval_seconds
-    && JSON.stringify(script.lines) === JSON.stringify(draft.lines)
-    && script.playback_window?.start === draft.playback_window?.start
-    && script.playback_window?.end === draft.playback_window?.end;
+function draftChanges(script, draft) {
+  const changes = {};
+  if (script.label !== draft.label) changes.label = draft.label;
+  if (JSON.stringify(script.lines) !== JSON.stringify(draft.lines)) changes.lines = draft.lines;
+  if (script.interval_seconds !== draft.interval_seconds) changes.interval_seconds = draft.interval_seconds;
+  if (script.playback_window?.start !== draft.playback_window?.start
+      || script.playback_window?.end !== draft.playback_window?.end) changes.playback_window = draft.playback_window;
+  return changes;
 }
 
 export function narrationPanel(api, getRooms, getDefaultRoom, onPublicationChange) {
@@ -123,15 +126,35 @@ export function narrationPanel(api, getRooms, getDefaultRoom, onPublicationChang
       withdraw.disabled = false;
     }
 
+    function readDraft() {
+      const playbackWindow = start.value || end.value ? { start: start.value, end: end.value } : null;
+      return { label: name.value.trim(), lines: shortLines(), interval_seconds: interval.valueAsNumber, playback_window: playbackWindow };
+    }
+
+    function hasPartialTimeInput() { return start.validity.badInput || end.validity.badInput; }
+
     function draftValues() {
-      let playbackWindow = null;
-      if (start.value || end.value) {
-        if (!start.value || !end.value) throw new Error('请同时填写开始和结束时间，或同时留空。');
+      const draft = readDraft();
+      if (hasPartialTimeInput() || (draft.playback_window && (!start.value || !end.value))) {
+        throw new Error('请同时填写开始和结束时间，或同时留空。');
+      }
+      if (draft.playback_window) {
         if (!start.validity.valid || !end.validity.valid) throw new Error('请填写精确到分钟的开始和结束时间。');
         if (start.value === end.value) throw new Error('开始和结束时间不能相同。全天播报请同时留空。');
-        playbackWindow = { start: start.value, end: end.value };
       }
-      return { label: name.value.trim(), lines: shortLines(), interval_seconds: interval.valueAsNumber, playback_window: playbackWindow };
+      return draft;
+    }
+
+    function syncUntouchedFields(previous) {
+      const edits = draftChanges(previous, readDraft());
+      if (!Object.hasOwn(edits, 'label')) name.value = current.label;
+      if (!Object.hasOwn(edits, 'lines')) lines.value = current.lines.join('\n');
+      if (!Object.hasOwn(edits, 'interval_seconds')) interval.value = current.interval_seconds;
+      if (!hasPartialTimeInput() && !Object.hasOwn(edits, 'playback_window')) {
+        start.value = current.playback_window?.start || '';
+        end.value = current.playback_window?.end || '';
+      }
+      drawPreview();
     }
 
     function getKey(fingerprint) {
@@ -149,10 +172,13 @@ export function narrationPanel(api, getRooms, getDefaultRoom, onPublicationChang
           try { await perform(); }
           catch (failure) {
             if (failure.status !== 412 || !current) throw failure;
+            const previous = current;
             ({ data: current, etag } = await api(`/narration/${encodeURIComponent(current.id)}`));
+            if (!view.closest('dialog')?.open) return;
+            syncUntouchedFields(previous);
             onPublicationChange(roomId);
             await load();
-            throw new Error(`服务器草稿已更新为 v${current.draft_revision}，名称为「${current.label}」，共 ${current.lines.length} 条短句，${cadence(current.interval_seconds)}，播报时段 ${windowText(current.playback_window)}（北京时间）。本次输入已保留，核对后可再次保存。`);
+            throw new Error(`服务器草稿已更新为 v${current.draft_revision}，名称为「${current.label}」，共 ${current.lines.length} 条短句，${cadence(current.interval_seconds)}，播报时段 ${windowText(current.playback_window)}（北京时间）。本次修改已保留，其余字段已同步。请核对后再操作。`);
           }
         });
       } finally { busy = false; save.disabled = false; drawStatus(); }
@@ -166,7 +192,7 @@ export function narrationPanel(api, getRooms, getDefaultRoom, onPublicationChang
     }
 
     async function setPublication(action) {
-      if (action === 'publish' && !matchesDraft(current, draftValues())) throw new Error('请先保存当前修改，再发布脚本。');
+      if (action === 'publish' && Object.keys(draftChanges(current, draftValues())).length) throw new Error('请先保存当前修改，再发布脚本。');
       if (!etag) throw new Error('缺少脚本版本，请重新打开后再操作。');
       const path = `/narration/${encodeURIComponent(current.id)}/${action}`;
       const fingerprint = `${path}:${etag}`;
@@ -187,9 +213,9 @@ export function narrationPanel(api, getRooms, getDefaultRoom, onPublicationChang
         if (!draft.lines.length || draft.lines.length > 30) throw new Error('请填写 1 至 30 条讲解短句。');
         const longLine = draft.lines.findIndex((line) => [...line].length > 28);
         if (longLine >= 0) throw new Error(`第 ${longLine + 1} 条短句超过 28 字。`);
-        if (matchesDraft(current, draft)) { success.textContent = '草稿已保存。'; success.hidden = false; return; }
+        const body = current ? draftChanges(current, draft) : { ...draft, room_id: roomId };
+        if (current && !Object.keys(body).length) { success.textContent = '草稿已保存。'; success.hidden = false; return; }
         if (current && !etag) throw new Error('缺少脚本版本，请重新打开后再保存。');
-        const body = current ? draft : { ...draft, room_id: roomId };
         const response = current
           ? await api(`/narration/${encodeURIComponent(current.id)}`, { method: 'PATCH', body, headers: { 'If-Match': etag } })
           : await api('/narration', { method: 'POST', body, headers: { 'Idempotency-Key': getKey(JSON.stringify(body)) } });
