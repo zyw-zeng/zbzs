@@ -4,22 +4,31 @@
 
 ## 1. 核对评论源
 
-按[运行手册](../README.md)启动经过迁移的 API、独立 worker 和经过授权的评论源。API 与 worker 使用同一数据库和媒体目录。使用录入后的房间标识，先安排影子验收。
+按[运行手册](../README.md)使用实例 `.env` 迁移并启动 API 和 worker。两者共用数据库和媒体目录。在同一 `backend` 目录另开 PowerShell 窗口执行预检。平台授权、下游 API 密钥与工作区资格应分别对应本次试点。现场记录使用非密审批编号和内部场次 ID。
+
+用已获准的抖音账号开播，定位批准的网页房间标识。管理员录入影子授权、商户在工作区添加对应房间后，再执行以下检查。
 
 ```powershell
+$python = '.\.venv\Scripts\python.exe'
 $workspace = '替换为商户账号或工作区 UUID'
 $roomKey = '替换为已授权房间标识'
-& $python -m app.preflight --workspace $workspace --room-key $roomKey
-& $python -m app.preflight --workspace $workspace --room-key $roomKey --observe-seconds 20
+& $python -m app.launch --env-file .env run preflight --workspace $workspace --room-key $roomKey
+& $python -m app.launch --env-file .env run preflight --workspace $workspace --room-key $roomKey --observe-seconds 20
 ```
 
-首条命令读取迁移、工作区和房间授权、绑定、来源配置及 worker 心跳。第二条另行调用已授权房间的下游状态接口并观察评论。让测试观众在观察窗口发一条可识别的评论。`source_probe=online` 表示核对到开播，`source_observation=received` 表示观察到评论。预检仅记录时间和新鲜性。通过 Android 影子场次的最近弹幕核对显示的实际文本。
+首条命令读取迁移、工作区和房间授权、绑定、来源配置及 worker 心跳。第二条另行调用已授权房间的下游状态接口并观察评论。让测试观众在 20 秒窗口内发一条可识别的新评论。`source_probe=online` 表示核对到开播，`source_observation=received` 表示观察到评论。用 Android 商户账号启动影子场次，核对 HTTP 当前场次与 WebSocket 开播通知对应同一平台场次，再从最近弹幕核对实际文本与 UTC 接收时间。预检的评论样本使用时间和新鲜性字段。
 
-准备送音时，把已核对的时间字段与单位录入配置，并加入 `--mode attended` 再运行预检。观察成功且 `fresh_comment=true` 说明下游事件通过当前场次及时间识别。受权的房间仍须在实际场控中打开播放模式。
+获准送音后更新房间授权，并把核验所得时间字段与单位录入同一 `.env`。字段支持 `common.createTime` 或 `eventTime`，单位支持 `seconds` 或 `milliseconds`。设置 MiniMax 密钥、选中已获准音色并重新启动配置进程。在实际开启值守助播前再检查一次。
+
+```powershell
+& $python -m app.launch --env-file .env run preflight --workspace $workspace --room-key $roomKey --mode attended --observe-seconds 20
+```
+
+`fresh_comment=true` 说明观察到的事件通过当前场次和时间识别。Android USB 自检、设备送音和观众端实际听音分别验收。
 
 ## 2. 验证本机 USB
 
-使用 Android「设备」内的离线 USB 自检。连接目标设备与 MCU，确认 USB 输出、实际路由和 UAC 麦克风回录。记录设备拔插、USB 权限、重连和回录结果。收音链路以[USB 串口协议](串口通讯协议.md)和目标固件实现为准。
+在目标机型安装现场使用的 Android 版本，以商户账号登录试点 HTTPS 地址并登记设备。使用「设备」内的离线 USB 自检。连接目标设备与 MCU，确认 USB 输出、实际路由和 UAC 麦克风回录。记录设备拔插、USB 权限、重连和回录结果。收音链路以[USB 串口协议](串口通讯协议.md)和目标固件实现为准。
 
 ## 3. 核对一条真实评论的送音链路
 

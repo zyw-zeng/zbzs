@@ -9,9 +9,7 @@ from contextlib import aclosing
 from pathlib import Path
 from uuid import UUID
 
-from alembic.config import Config
-from alembic.script import ScriptDirectory
-from sqlalchemy import select, text
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -21,6 +19,7 @@ from .db import as_utc, create_engine_for, iso, utc_now
 from .models import Entitlement, Membership, Room, User, VoiceProfile, WorkspaceSettings, get_active_room_grant
 from .runtime_models import RuntimeWorker
 from .runtime_source_config import SourceConfig
+from .schema import current_revision
 from .security import normalize_username
 from .worker_health import WORKER_STALE_AFTER
 
@@ -62,10 +61,7 @@ def database_checks(args, checks, now):
                 checks["database"] = "missing"
                 return
             with Session(engine) as db:
-                config = Config()
-                config.set_main_option("script_location", str(Path(__file__).resolve().parent.parent / "migrations"))
-                revisions = ScriptDirectory.from_config(config).get_heads()
-                if set(db.execute(text("SELECT version_num FROM alembic_version")).scalars()) != set(revisions):
+                if not current_revision(db.connection()):
                     checks["database"] = "migration_needed"
                     return
                 checks["database"] = "ready"

@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import os
 from collections import OrderedDict
 from contextlib import aclosing
 from dataclasses import dataclass, replace
@@ -487,9 +488,10 @@ async def synthesize(sessions, tts, media: Path, kind: str):
             finish_generation(sessions, generation, media, audio=audio)
 
 
-async def run_worker(sessions, adapter, tts, media, selector=None):
+async def run_worker(sessions, adapter, tts, media, selector=None, *, identity=None):
     async with asyncio.TaskGroup() as group:
-        group.create_task(publish_heartbeats(sessions, tts_configured=tts.configured, model_configured=selector is not None))
+        group.create_task(publish_heartbeats(sessions, tts_configured=tts.configured,
+                                             model_configured=selector is not None, identity=identity))
         group.create_task(synthesize(sessions, tts, media, "reply"))
         group.create_task(synthesize(sessions, tts, media, "narration"))
         group.create_task(classify_comments(sessions, selector))
@@ -514,7 +516,8 @@ def main():
     adapter = DouyinLiveAdapter(source.http_url, source.ws_url, source.api_key, timestamp_unit=source.timestamp_unit,
                                 timestamp_field=source.timestamp_field)
     try:
-        asyncio.run(run_worker(sessionmaker(engine), adapter, MiniMaxTTS.from_env(), media_directory(), DeepSeekSelector.from_env()))
+        asyncio.run(run_worker(sessionmaker(engine), adapter, MiniMaxTTS.from_env(), media_directory(), DeepSeekSelector.from_env(),
+                               identity=os.getenv("ZBZS_LAUNCH_WORKER_ID")))
     except KeyboardInterrupt:
         pass
     finally:

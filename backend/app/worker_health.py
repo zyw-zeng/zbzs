@@ -13,8 +13,8 @@ WORKER_STALE_AFTER = timedelta(seconds=8)
 logger = logging.getLogger(__name__)
 
 
-async def publish_heartbeats(sessions, *, tts_configured: bool, model_configured: bool) -> None:
-    identity = new_id()
+async def publish_heartbeats(sessions, *, tts_configured: bool, model_configured: bool, identity: str | None = None) -> None:
+    identity = identity or new_id()
     started = utc_now()
     with sessions.begin() as db:
         db.add(RuntimeWorker(id=identity, started_at=started, seen_at=started,

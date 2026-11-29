@@ -1,0 +1,177 @@
+"""Start the API and worker from an explicit, shared environment profile."""
+
+import argparse
+import json
+import subprocess
+import sys
+import time
+from http.client import HTTPConnection, HTTPException
+from pathlib import Path
+
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from .config import Settings
+from .db import as_utc, create_engine_for, new_id, utc_now
+from .launch_config import LaunchConfigError, load_environment, validate_environment
+from .runtime_models import RuntimeWorker
+from .worker_health import WORKER_STALE_AFTER
+
+
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+TOOLS = ("preflight", "provision", "retention")
+
+
+class LaunchFailure(RuntimeError):
+    pass
+
+
+def options(argv):
+    parser = argparse.ArgumentParser(prog="python -m app.launch", description="使用同一配置启动直播助手。")
+    parser.add_argument("--env-file", type=Path, help="显式指定配置文件")
+    commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("check", help="验证配置值，不访问数据库或供应商")
+    commands.add_parser("migrate", help="将指定数据库迁移到当前版本")
+    start = commands.add_parser("serve", help="启动 API 和适用的独立 worker")
+    start.add_argument("--host", default="127.0.0.1")
+    start.add_argument("--port", type=int, default=8010)
+    start.add_argument("--startup-timeout", type=int, default=20, help="各进程启动等待秒数")
+    start.add_argument("--migrate", action="store_true", help="启动前执行数据库迁移")
+    start.add_argument("--verify-only", action="store_true", help="启动验证完成后关闭本次创建的进程")
+    run = commands.add_parser("run", help="将同一配置传给运维工具")
+    run.add_argument("tool", choices=TOOLS)
+    run.add_argument("parameters", nargs=argparse.REMAINDER)
+    args = parser.parse_args(argv)
+    if args.action == "serve" and (not 1 <= args.port <= 65535 or not 1 <= args.startup_timeout <= 120):
+        parser.error("端口须在 1–65535 之间，启动等待须在 1–120 秒之间")
+    return args
+
+
+def spawn(module, args, environment):
+    return subprocess.Popen([sys.executable, "-m", module, *args], cwd=BACKEND_DIR, env=environment)
+
+
+def run_module(module, args, environment) -> int:
+    return subprocess.run([sys.executable, "-m", module, *args], cwd=BACKEND_DIR, env=environment, check=False).returncode
+
+
+def api_is_ready(host, port, identity):
+    target = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
+    connection = HTTPConnection(target, port, timeout=0.5)
+    try:
+        connection.request("GET", "/readyz")
+        response = connection.getresponse()
+        return response.status == 200 and response.getheader("X-ZBZS-Launch-ID") == identity
+    except (OSError, HTTPException, ValueError):
+        return False
+    finally:
+        connection.close()
+
+
+def worker_is_ready(engine, identity):
+    try:
+        with Session(engine) as db:
+            row = db.get(RuntimeWorker, identity)
+            return bool(row and row.stopped_at is None and as_utc(row.seen_at) > utc_now() - WORKER_STALE_AFTER)
+    except SQLAlchemyError:
+        return False
+
+
+def mark_worker_stopped(engine, identity):
+    try:
+        with Session(engine) as db, db.begin():
+            row = db.get(RuntimeWorker, identity)
+            if row and row.stopped_at is None:
+                row.stopped_at = utc_now()
+    except SQLAlchemyError:
+        print("后台进程已退出，心跳状态将按到期时间更新。", file=sys.stderr)
+
+
+def wait_ready(child, check, seconds, label, *, companion=None):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if child.poll() is not None or companion is not None and companion.poll() is not None:
+            raise LaunchFailure(f"{label}启动时有进程提前退出。")
+        if check():
+            return
+        time.sleep(0.15)
+    raise LaunchFailure(f"未在规定时间内观察到{label}就绪。")
+
+
+def stop_children(children) -> None:
+    for child in reversed(children):
+        if child.poll() is None:
+            try:
+                child.terminate()
+            except ProcessLookupError:
+                pass
+    for child in reversed(children):
+        try:
+            child.wait(timeout=4)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait(timeout=2)
+
+
+def serve(config, args):
+    if args.migrate and run_module("app.schema", [], config.environment):
+        raise LaunchFailure("数据库迁移失败，服务未启动。")
+    if config.sqlite_path:
+        config.sqlite_path.parent.mkdir(parents=True, exist_ok=True)
+    config.media_dir.mkdir(parents=True, exist_ok=True)
+    children = []
+    api_id = new_id()
+    worker = worker_id = worker_engine = None
+    try:
+        api = spawn("uvicorn", ["app.main:app", "--host", args.host, "--port", str(args.port)],
+                    {**config.environment, "ZBZS_LAUNCH_API_ID": api_id})
+        children.append(api)
+        wait_ready(api, lambda: api_is_ready(args.host, args.port, api_id), args.startup_timeout, "API")
+        if config.mode == "source":
+            worker_id = new_id()
+            worker_engine = create_engine_for(Settings(database_url=config.environment["ZBZS_DATABASE_URL"]))
+            worker = spawn("app.worker", [], {**config.environment, "ZBZS_LAUNCH_WORKER_ID": worker_id})
+            children.append(worker)
+            wait_ready(worker, lambda: worker_is_ready(worker_engine, worker_id), args.startup_timeout, "worker", companion=api)
+        print(json.dumps({"status": "ready", "mode": config.mode, "api": "ready",
+                          "worker": "ready" if config.mode == "source" else "not_needed"}), flush=True)
+        if args.verify_only:
+            return 0
+        while all(child.poll() is None for child in children):
+            time.sleep(0.25)
+        raise LaunchFailure("服务进程提前退出，已停止同批启动的其他进程。")
+    finally:
+        try:
+            stop_children(children)
+            if worker is not None and worker.poll() is not None:
+                mark_worker_stopped(worker_engine, worker_id)
+        finally:
+            if worker_engine is not None:
+                worker_engine.dispose()
+
+
+def main(argv=None) -> int:
+    args = options(argv)
+    try:
+        environment = load_environment(args.env_file)
+        if args.action == "run":
+            return run_module(f"app.{args.tool}", args.parameters, environment)
+        if args.action == "migrate":
+            return run_module("app.schema", [], environment)
+        config = validate_environment(environment, backend_dir=BACKEND_DIR)
+        if args.action == "check":
+            print(json.dumps({"status": "valid", "mode": config.mode, "database": config.database_kind}))
+            return 0
+        return serve(config, args)
+    except (LaunchConfigError, LaunchFailure) as error:
+        print(str(error), file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
+    except (OSError, SQLAlchemyError, subprocess.SubprocessError):
+        print("无法启动或收束本次服务，请核对目录、资源占用及运行日志。", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

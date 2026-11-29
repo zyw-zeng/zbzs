@@ -2,9 +2,63 @@
 
 项目包含 FastAPI 后端、管理员与商户 Web、Kotlin Android 客户端。产品与原型见[设计资料](docs/README.md)，接口与状态约定见[后端详细设计](docs/backend-design.zh-CN.md)。
 
+## 部署真实房间试点
+
+在 Windows PowerShell 中进入 `backend`，安装 Python 3.12 的运行依赖。准备 PostgreSQL 数据库，以及固定版本 douyinLive v2.3.2 的私网下游服务。通过 HTTPS/WSS 网关向 Web 和 Android 提供访问。下游评论服务留在本机或受控私网。
+
+```powershell
+cd backend
+python -m venv .venv
+$python = '.\.venv\Scripts\python.exe'
+& $python -m pip install -r requirements.txt
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+```
+
+在 `.env` 填写 PostgreSQL 连接串、至少 32 字节的稳定签名密钥和下游服务地址及密钥。初次建立平台管理员时填写账号和至少 12 个字符的密码。配置专用媒体目录，API 和 worker 共用数据库及媒体路径。建议限制 `.env` 的文件访问权限。Git 已忽略实例配置，版本库只保留[空白配置样例](backend/.env.example)。
+
+启动器读取 UTF-8 的 `KEY=value` 配置，每个 `ZBZS_*` 键写一次。文件内的键覆盖当前进程的同名环境变量，`KEY=` 也会覆盖。未列出的键从当前环境继承。`$VAR` 和 `${VAR}` 在值中保持原样。使用实例专用 `.env`，让启动、维护和现场预检共用一份配置。
+
+依次执行下面的命令，每条成功后再继续。
+
+```powershell
+& $python -m app.launch --env-file .env check
+& $python -m app.launch --env-file .env migrate
+& $python -m app.launch --env-file .env serve --host 127.0.0.1 --port 8010
+```
+
+`check` 只校验配置值。首次部署及版本升级先执行 `migrate`，也可在此次启动中使用 `serve --migrate --host 127.0.0.1 --port 8010`。`serve` 先启动 API 并等待 `/readyz`，真实来源已配置时再启动 worker。演示配置只启动 API。等启动器输出 `status` 为 `ready` 后再访问服务。在前台按 Ctrl+C 停止本次 `serve` 启动的进程。若只需自检，在同一 `serve` 命令加 `--verify-only`，启动器核对 API 就绪及本次启动的 worker 心跳后自行退出。
+
+## 接入已授权的房间
+
+管理员在 Web 创建商户。在另一个 PowerShell 窗口回到同一 `backend` 目录，设置 `$python = '.\.venv\Scripts\python.exe'`，录入实际审批信息。`run` 将同一份 `.env` 交给操作命令，由该命令校验所需配置。首次录入使用影子模式。商户在 Web 或 Android 添加房间，再运行房间预检。
+
+```powershell
+$actor = '替换为平台管理员账号'
+$workspace = '替换为商户账号或工作区 UUID'
+$roomKey = '替换为已获准的网页房间标识'
+$approval = '替换为非密审批编号'
+$validUntil = '替换为有效期，格式 YYYY-MM-DD'
+& $python -m app.launch --env-file .env run provision room-grant --actor $actor --workspace $workspace --room-key $roomKey --authorization-ref $approval --valid-until $validUntil --shadow-only
+```
+
+房间已添加后观察真实评论。
+
+```powershell
+& $python -m app.launch --env-file .env run preflight --workspace $workspace --room-key $roomKey --observe-seconds 20
+```
+
+拿到目标平台场次、稳定消息标识和实际评论时间后，再按核验所得值设置 `ZBZS_DOUYINLIVE_TIMESTAMP_UNIT` 与 `ZBZS_DOUYINLIVE_TIMESTAMP_FIELD`。获准播报后，将房间录入命令的 `--shadow-only` 替换为 `--allow-playback`，并填写 `ZBZS_MINIMAX_API_KEY`。录入获准音色后，由商户选为工作区默认音色。模型权限按用途单独录入。 [douyinLive HTTP 接口](https://github.com/jwwsjlm/douyinLive/blob/v2.3.2/docs/http-api.md) · [douyinLive WebSocket 接口](https://github.com/jwwsjlm/douyinLive/blob/v2.3.2/docs/websocket-client.md) · [MiniMax 语音接口](https://platform.minimax.cn/docs/api-reference/speech-t2a-http)
+
+```powershell
+$voiceId = '替换为获准使用的 MiniMax 音色 ID'
+& $python -m app.launch --env-file .env run provision voice --actor $actor --workspace $workspace --provider-voice-id $voiceId --label '试点音色'
+```
+
+现场按[验收清单](docs/field-acceptance.zh-CN.md)分别检查房间权限、真实评论、Android USB 和独立观众听音。
+
 ## 启动本地联调
 
-安装 Python 3.12。在 PowerShell 中使用项目内的虚拟环境。测试数据库和音频资产进入本机忽略目录。
+在单独的 PowerShell 窗口使用项目虚拟环境和本地 SQLite。测试数据库和音频放在本机忽略目录。
 
 ```powershell
 cd backend
@@ -15,6 +69,7 @@ New-Item -ItemType Directory -Path data -Force | Out-Null
 $env:ZBZS_DEV_MODE = '1'
 $env:ZBZS_DEMO_GRANTS = '1'
 $env:ZBZS_FIXTURE_SOURCE = '1'
+Remove-Item Env:ZBZS_DOUYINLIVE_HTTP_URL, Env:ZBZS_DOUYINLIVE_WS_URL, Env:ZBZS_DOUYINLIVE_API_KEY -ErrorAction SilentlyContinue
 $env:ZBZS_DATABASE_URL = 'sqlite+pysqlite:///./data/zbzs.sqlite3'
 $env:ZBZS_MEDIA_DIR = './data/media'
 $env:ZBZS_SIGNING_KEY = [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
@@ -35,33 +90,23 @@ Remove-Variable localAdminPassword
 
 连续讲解也在这两个页面编辑和发布。每行一句，设置每轮完成后的等待秒数。Android 在值守场次开启讲解后，互动回复会在句末插入。要让当前句播完再停，使用「关闭空闲讲解」。需要立即停声音时，使用「人工接管」或「暂停」。本地联调模式播放测试音。
 
-## PostgreSQL 数据库
+## 启用模型辅助回复
 
-设置 `ZBZS_DATABASE_URL` 为项目 PostgreSQL 连接串，设置签名密钥和首个管理员，再在 `backend` 运行迁移。部署方式和权限见设计文档。密钥应保留稳定，轮换时按会话失效计划处理。
+商户在 Web「直播配置」或 Android「回复」选择关闭、观察或辅助。房间批准外部模型用途后，用上述 `run provision room-grant` 命令加 `--allow-model` 录入权限。关闭模型用途时用 `--deny-model`。仅调整模型权限时沿用原有效期，并省略播放权限选项以保留当前播放范围。
+
+设置 `ZBZS_DEEPSEEK_API_KEY`，可用 `ZBZS_DEEPSEEK_MODEL` 选择模型。使用同一 `.env` 重启受控进程后优先在影子场次核对结果。FAQ 和关键词规则优先。模型选择已审候选条目，服务器按已发布原文和当前授权判断是否派发。观察结果显示在最近评论中。 [DeepSeek JSON 输出](https://api-docs.deepseek.com/guides/json_mode/)
+
+## 运行诊断与留存
+
+平台管理员登录后打开「运行诊断」。页面按刷新时刻提供 worker 心跳、评论源和设备状态、待播任务、最后回执与近 15 分钟故障。已连接的直播间可能暂时没有新评论。语音与模型的配置标记用于核对 worker 是否已取得对应配置。
+
+在受信任的运行主机使用正式试点的 `.env`。清理需要明确的 `ZBZS_DATABASE_URL`。清理音频还要求 `ZBZS_MEDIA_DIR` 指向 API 和 worker 共用的专用目录。按获准留存期替换下面示例数字，先预演并核对结果，再按需执行同一命令并加 `--apply`。
 
 ```powershell
-& $python -m alembic upgrade head
-& $python -m uvicorn app.main:app --host 127.0.0.1 --port 8010
+& $python -m app.launch --env-file .env run retention --media-hours 48 --comment-days 7
 ```
 
-## 接入授权房间
-
-API 和独立 worker 使用相同的数据库配置与 `ZBZS_MEDIA_DIR`。正式环境在私网运行 douyinLive v2.3.2，使用受控密钥设置 `ZBZS_DOUYINLIVE_API_KEY`，并通过 HTTPS/WSS 网关提供 Web 和 Android 访问。在 API 和 worker 的环境中配置同一组下游地址，关闭联调开关。
-
-```powershell
-$env:ZBZS_DOUYINLIVE_HTTP_URL = 'http://127.0.0.1:1088'
-$env:ZBZS_DOUYINLIVE_WS_URL = 'ws://127.0.0.1:1088'
-Remove-Item Env:ZBZS_FIXTURE_SOURCE, Env:ZBZS_DEMO_GRANTS -ErrorAction SilentlyContinue
-& $python -m app.worker
-```
-
-在 `backend` 使用 `app.provision room-grant` 将批准的网页房间标识、有效期和内部审批编号录入目标商户工作区。首次验收选 `--shadow-only`。用 `app.provision voice` 录入批准的 MiniMax 音色，商户在直播设置内选中它。两个命令的 `--help` 可查看参数。审批编号使用内部引用即可。
-
-用 Android 商户账号创建影子场次并启动。场次需要同时收到 HTTP 当前场次核验结果与 WebSocket 开播通知。发一条可辨认的新评论，检查文本、平台时间和 UTC 接收时间。商户也可通过 `GET /api/v1/live/app/sessions/{id}/comments?limit=10` 查看已接收的评论，使用 Android 登录凭据。实际房间和连接状态由固定版本的 douyinLive 提供。 [HTTP 接口](https://github.com/jwwsjlm/douyinLive/blob/v2.3.2/docs/http-api.md) · [WebSocket 接口](https://github.com/jwwsjlm/douyinLive/blob/v2.3.2/docs/websocket-client.md)
-
-核验实际场次 ID、稳定消息 ID 和评论时间后，可将 `ZBZS_DOUYINLIVE_TIMESTAMP_UNIT` 设置为核验得到的 `seconds` 或 `milliseconds`，`ZBZS_DOUYINLIVE_TIMESTAMP_FIELD` 支持 `common.createTime` 与 `eventTime`。对应的房间授权需要 `--allow-playback`。供应商密钥通过 `ZBZS_MINIMAX_API_KEY` 注入 worker，端点和模型可分别用 `ZBZS_MINIMAX_ENDPOINT`、`ZBZS_MINIMAX_MODEL` 调整。检查已发布 FAQ、USB 路由和独立观众端的收音，再核对停止、设备拔出和采集断线。 [MiniMax 同步语音合成接口](https://platform.minimax.cn/docs/api-reference/speech-t2a-http)
-
-`python -m app.preflight` 可在开场前检查迁移、房间授权、worker、来源及送音配置。默认读取本地配置和数据库，使用 `--probe-source` 或 `--observe-seconds` 时才访问该授权房间的下游评论服务。测试观众发送评论后可对照 Android「场次诊断」、Web「送音链路」及观众端收听结果。[现场联调与验收](docs/field-acceptance.zh-CN.md)
+可单独指定其中一个期限。清理保留场次、任务、回执、统计和评论的决策依据。已到期的终态语音按记录和文件时间核对后删除。需要处理陈旧且无任务的临时文件时，显式加 `--orphan-tmp`，并保留 `--media-hours`。
 
 ## 定向验证
 
@@ -69,22 +114,4 @@ Remove-Item Env:ZBZS_FIXTURE_SOURCE, Env:ZBZS_DEMO_GRANTS -ErrorAction SilentlyC
 & $python -m pytest -q
 ```
 
-Android 工程位于 [android](android/)。线下真机验收需准备目标机型、UAC 回送固件及独立观众设备。
-
-## 启用模型辅助回复
-
-商户在 Web「直播配置」或 Android「回复」选择关闭、仅记录或播报已审回复。房间的审批允许外部模型处理相关内容后，用 `app.provision room-grant --allow-model` 录入权限，参数见命令的 `--help`。关闭模型用途时使用 `--deny-model`。只修改模型用途时沿用原有效期，保持其他授权范围。
-
-将 `ZBZS_DEEPSEEK_API_KEY` 注入 worker，可用 `ZBZS_DEEPSEEK_MODEL` 设置模型。优先在影子场次核对结果。已有 FAQ 和关键词规则优先执行。模型按候选编号选择主题，服务器按已发布的原文和当前授权决定是否派发。选择仅记录或运行影子场次时，结果显示在最近评论中。[DeepSeek JSON 输出](https://api-docs.deepseek.com/guides/json_mode/)
-
-## 运行诊断与留存
-
-平台管理员登录后打开「运行诊断」。页面按刷新时刻提供 worker 心跳、评论源和设备状态、待播任务、最后回执与近 15 分钟故障。已连接的直播间可能暂时没有新评论。语音与模型的配置标记用于核对 worker 是否已取得对应配置。
-
-在受信任的运行主机上显式设置目标 `ZBZS_DATABASE_URL`。清理音频也需设置 `ZBZS_MEDIA_DIR` 为 API 和 worker 使用的同一个专用目录。在 `backend` 预演，确认结果符合房间授权的留存时间后，再执行同一命令并加 `--apply`。
-
-```powershell
-& $python -m app.retention --media-hours 48 --comment-days 7
-```
-
-可单独指定其中一个期限。清理保留场次、任务、回执、统计和评论的决策依据。已到期的终态语音按记录和文件时间核对后删除。需要处理陈旧且无任务的临时文件时，显式加 `--orphan-tmp`，并保留 `--media-hours`。
+Android 工程位于 [android](android/)。真机验收需准备目标机型、UAC 回送固件及独立观众设备。

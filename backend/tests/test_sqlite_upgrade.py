@@ -6,7 +6,8 @@ from sqlalchemy import inspect
 
 from app.config import Settings
 from app.db import create_engine_for
-from app.main import MIGRATIONS, create_app
+from app.main import create_app
+from app.schema import MIGRATIONS
 
 
 def test_dev_startup_upgrades_existing_unversioned_runtime_database(tmp_path, monkeypatch):
