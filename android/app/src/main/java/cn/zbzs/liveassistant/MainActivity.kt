@@ -355,7 +355,7 @@ class MainActivity : Activity() {
             }
             action("本机急停", false, alwaysEnabled = true) {
                 trialAllowed = false
-                PlaybackService.disarm(this@MainActivity)
+                PlaybackService.stop(this@MainActivity)
                 usb.stop()
                 notice = "已停止本机送音"
                 render()
