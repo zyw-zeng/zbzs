@@ -41,6 +41,17 @@ internal fun playbackCancellation(
     return PlaybackCancellation(idle || targetsLease, acknowledgeStop)
 }
 
+internal class PlaybackDeliverySlot<T : Any> {
+    var current: T? = null
+
+    fun finish(delivery: T, acknowledge: () -> Unit) {
+        if (current !== delivery) return
+        // A terminal ACK permits the server to dispatch the next task immediately.
+        current = null
+        acknowledge()
+    }
+}
+
 internal object PlaybackStatus {
     @Volatile var description = "设备通道未启动"
     @Volatile var connected = false
@@ -63,13 +74,13 @@ internal class PlaybackService : Service() {
     private var renewalFetching = false
     @Volatile private var socket: WebSocket? = null
     @Volatile private var lease: Lease? = null
-    @Volatile private var delivery: Delivery? = null
+    private val deliveries = PlaybackDeliverySlot<Delivery>()
     @Volatile private var mediaCall: Call? = null
     @Volatile private var lastServerSignal = 0L
     private var connecting = false
     private var connectionAttempt = 0
     private var lastSequence: Long? = null
-    @Volatile private var lastFinished = "尚无送音记录"
+    private var lastFinished = "尚无送音记录"
     private val websocketClient by lazy { AppState.api.client.newBuilder().pingInterval(5, TimeUnit.SECONDS).build() }
 
     private val heartbeat = object : Runnable {
@@ -252,7 +263,7 @@ internal class PlaybackService : Service() {
                 val generation = event.optLong("generation", -1)
                 val remaining = payload.optLong("remaining_ms", 0L)
                 if (leaseId.isEmpty() || sessionId.isEmpty() || generation < 0 || remaining <= 350) {
-                    if (lease != null || delivery != null) stopAudio("播放权限已撤销")
+                    if (lease != null || deliveries.current != null) stopAudio("播放权限已撤销")
                     lease = null
                 } else {
                     val previous = lease
@@ -291,6 +302,7 @@ internal class PlaybackService : Service() {
     }
 
     private fun startDelivery(event: JSONObject) {
+        val channel = socket ?: return
         val currentLease = lease ?: return
         val task = event.text("task_id")
         val session = event.text("session_id")
@@ -308,7 +320,7 @@ internal class PlaybackService : Service() {
             return
         }
         lastSequence = sequence
-        val job = Delivery(task, currentLease, currentLease.elapsedAt + (expiry - currentLease.serverAt) - 350)
+        val job = Delivery(task, currentLease, currentLease.elapsedAt + (expiry - currentLease.serverAt) - 350, channel)
         if (job.deadline <= SystemClock.elapsedRealtime()) {
             acknowledge(job, "expired", "expired")
             return
@@ -317,7 +329,7 @@ internal class PlaybackService : Service() {
             acknowledge(job, "stopped", "locally_disarmed")
             return
         }
-        if (delivery != null) {
+        if (deliveries.current != null) {
             acknowledge(job, "failed", "device_busy")
             return
         }
@@ -325,7 +337,7 @@ internal class PlaybackService : Service() {
             acknowledge(job, "stopped", "already_started")
             return
         }
-        delivery = job
+        deliveries.current = job
         acknowledge(job, "accepted")
         work.execute {
             try {
@@ -336,8 +348,7 @@ internal class PlaybackService : Service() {
                 }) {
                     acknowledge(job, "playing")
                 }
-                acknowledge(job, "completed")
-                lastFinished = "上条播放已送达本机 USB"
+                finishDelivery(job, "completed", "上条播放已送达本机 USB")
             } catch (error: Exception) {
                 val expired = SystemClock.elapsedRealtime() >= job.deadline
                 val reason = when {
@@ -345,18 +356,24 @@ internal class PlaybackService : Service() {
                     expired -> "expired"
                     else -> "failed"
                 }
-                acknowledge(job, reason, if (reason == "failed") "media_or_usb_error" else reason)
-                lastFinished = when (reason) {
+                val description = when (reason) {
                     "stopped" -> "上条播放已停止"
                     "expired" -> "上条播放已过期"
                     else -> error.message ?: "上条播放失败"
                 }
-            } finally {
-                main.post {
-                    if (delivery === job) delivery = null
-                    if (PlaybackStatus.connected && PlaybackStatus.armed) {
-                        PlaybackStatus.description = "设备通道已连接 · $lastFinished"
-                    }
+                finishDelivery(job, reason, description, if (reason == "failed") "media_or_usb_error" else reason)
+            }
+        }
+    }
+
+    private fun finishDelivery(job: Delivery, status: String, description: String, code: String? = null) {
+        main.post {
+            deliveries.finish(job) {
+                if (socket !== job.socket) return@finish
+                lastFinished = description
+                acknowledge(job, status, code)
+                if (PlaybackStatus.connected && PlaybackStatus.armed) {
+                    PlaybackStatus.description = "设备通道已连接 · $lastFinished"
                 }
             }
         }
@@ -398,6 +415,7 @@ internal class PlaybackService : Service() {
     }
 
     private fun valid(job: Delivery): Boolean {
+        if (socket !== job.socket) return false
         val current = lease ?: return false
         val now = SystemClock.elapsedRealtime()
         return PlaybackStatus.armed && PlaybackStatus.connected && !job.stopped && current.id == job.lease.id &&
@@ -408,7 +426,8 @@ internal class PlaybackService : Service() {
     private fun credentialIsCurrent() = credential?.let { AppState.api.isCurrent(it.scope) } == true
 
     private fun acknowledge(job: Delivery, state: String, code: String? = null) {
-        socket?.send(json("v" to 1, "type" to "playback_ack",
+        if (socket !== job.socket) return
+        job.socket.send(json("v" to 1, "type" to "playback_ack",
             "event_id" to UUID.randomUUID().toString(), "ack_seq" to job.ack.incrementAndGet(),
             "session_id" to job.lease.session, "task_id" to job.taskId,
             "generation" to job.lease.generation, "lease_id" to job.lease.id,
@@ -431,7 +450,7 @@ internal class PlaybackService : Service() {
     private fun stopAudio(reason: String) {
         PlaybackStatus.armed = false
         PlaybackStatus.description = reason
-        delivery?.stopped = true
+        deliveries.current?.stopped = true
         mediaCall?.cancel()
         audio.stop()
     }
@@ -472,7 +491,7 @@ internal class PlaybackService : Service() {
 
     private data class Lease(val id: String, val session: String, val generation: Long,
                              val deadline: Long, val serverAt: Long, val elapsedAt: Long)
-    private class Delivery(val taskId: String, val lease: Lease, val deadline: Long) {
+    private class Delivery(val taskId: String, val lease: Lease, val deadline: Long, val socket: WebSocket) {
         val ack = AtomicInteger()
         @Volatile var stopped = false
     }
