@@ -5,6 +5,7 @@ import json
 import os
 import sys
 from collections import Counter
+from datetime import time
 from pathlib import Path
 from time import sleep
 
@@ -15,8 +16,8 @@ from sqlalchemy.orm import Session
 
 from .config import Settings
 from .db import create_engine_for, utc_now
-from .ops_alert_config import AlertWebhook, load_alert_webhook
-from .ops_alert_state import AlertDelivery, claim_alert, collect_active_alerts, scan_alerts, settle_alert
+from .ops_alert_config import AlertWebhook, load_alert_webhook, load_renewal_time
+from .ops_alert_state import AlertDelivery, claim_alert, collect_active_alerts, count_due_renewals, scan_alerts, settle_alert
 from .runtime_source_config import SourceConfig
 from .schema import current_revision
 
@@ -47,19 +48,25 @@ def deliver_alert(client: httpx.Client, webhook: AlertWebhook, alert: AlertDeliv
         return False
 
 
-def observe_alerts(engine: Engine) -> dict:
+def observe_alerts(engine: Engine, *, include_operations: bool = True, renewal_time: time | None = None) -> dict:
+    now = utc_now()
     with Session(engine) as db:
-        alerts = collect_active_alerts(db, utc_now())
-    return {"mode": "preview", "alerts": dict(Counter(item["code"] for item in alerts))}
+        alerts = collect_active_alerts(db, now) if include_operations else []
+        result = {"mode": "preview", "alerts": dict(Counter(item["code"] for item in alerts))}
+        if renewal_time is not None:
+            result["renewal_due_soon"] = count_due_renewals(db, now)
+    return result
 
 
-def delivery_cycle(engine: Engine, client: httpx.Client, webhook: AlertWebhook) -> dict:
+def delivery_cycle(engine: Engine, client: httpx.Client, webhook: AlertWebhook, *,
+                   include_operations: bool = True, renewal_time: time | None = None) -> dict:
     with Session(engine) as db, db.begin():
-        scan_alerts(db, utc_now())
+        scan_alerts(db, utc_now(), include_operations=include_operations, renewal_time=renewal_time)
     result = {"mode": "deliver", "attempted": 0, "accepted": 0, "retrying": 0}
     for _ in range(DELIVERIES_PER_CYCLE):
         with Session(engine) as db, db.begin():
-            alert = claim_alert(db, utc_now())
+            alert = claim_alert(db, utc_now(), include_operations=include_operations,
+                                include_renewals=renewal_time is not None)
         if alert is None:
             break
         result["attempted"] += 1
@@ -76,9 +83,22 @@ def main(argv=None) -> int:
         print("运维告警需要显式配置目标数据库。", file=sys.stderr)
         return 2
     try:
+        renewal_time = load_renewal_time()
+    except ValueError as error:
+        print(str(error), file=sys.stderr)
+        renewal_time = None
+
+    try:
         settings = Settings.from_env()
-        if settings.fixture_source or SourceConfig.from_env() is None:
-            print("运维告警需要配置实际评论来源。", file=sys.stderr)
+        try:
+            include_operations = not settings.fixture_source and SourceConfig.from_env() is not None
+        except RuntimeError:
+            if renewal_time is None:
+                raise
+            include_operations = False
+            print("评论来源配置无效，本次仅处理续期提醒。", file=sys.stderr)
+        if not include_operations and renewal_time is None:
+            print("运维告警需要配置实际评论来源或有效的续期提醒时点。", file=sys.stderr)
             return 2
         webhook = load_alert_webhook(dev_mode=settings.dev_mode) if args.deliver else None
         if args.deliver and webhook is None:
@@ -88,6 +108,7 @@ def main(argv=None) -> int:
         print("告警运行配置无效，请核对来源和接收地址。", file=sys.stderr)
         return 2
 
+    scope = {"include_operations": include_operations, "renewal_time": renewal_time}
     try:
         engine = create_engine_for(settings)
         try:
@@ -101,7 +122,7 @@ def main(argv=None) -> int:
             with httpx.Client(timeout=5, follow_redirects=False, trust_env=False) as client:
                 while True:
                     try:
-                        result = delivery_cycle(engine, client, webhook) if webhook else observe_alerts(engine)
+                        result = delivery_cycle(engine, client, webhook, **scope) if webhook else observe_alerts(engine, **scope)
                     except SQLAlchemyError:
                         if not args.watch:
                             raise

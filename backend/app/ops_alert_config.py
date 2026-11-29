@@ -1,7 +1,9 @@
 """Validate the optional operator-owned alert receiver."""
 
 import os
+import re
 from dataclasses import dataclass, field
+from datetime import time
 from urllib.parse import urlsplit
 
 
@@ -33,8 +35,18 @@ def load_alert_webhook(*, dev_mode: bool, environment=None) -> AlertWebhook | No
     return AlertWebhook(raw_url, token)
 
 
-def delivery_status(*, dev_mode: bool, source_configured: bool) -> str:
-    if not source_configured:
+def load_renewal_time(environment=None) -> time | None:
+    env = os.environ if environment is None else environment
+    value = env.get("ZBZS_OPS_RENEWAL_REMINDER_TIME", "").strip()
+    if not value:
+        return None
+    if not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value):
+        raise ValueError("ZBZS_OPS_RENEWAL_REMINDER_TIME 须填写北京时间 HH:MM，留空关闭续期提醒。")
+    return time.fromisoformat(value)
+
+
+def delivery_status(*, dev_mode: bool, source_configured: bool, renewals_configured: bool = False) -> str:
+    if not source_configured and not renewals_configured:
         return "unconfigured"
     try:
         config = load_alert_webhook(dev_mode=dev_mode)

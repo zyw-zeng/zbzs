@@ -1,11 +1,12 @@
 """Persistent notification episodes and fenced delivery claims."""
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 
-from sqlalchemy import DateTime, Index, JSON, String, and_, delete, func, or_, select, text
+from sqlalchemy import DateTime, Index, JSON, String, and_, delete, false, func, or_, select, text, true
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
+from .accounts import SHANGHAI
 from .db import Base, as_utc, new_id, reserve_sqlite_writer
 from .worker_health import fresh_worker_capabilities
 
@@ -15,6 +16,7 @@ RESOLVED_RETENTION = timedelta(days=7)
 SCAN_LOCK_KEY = 0x5A425A53414C5254
 OPEN_EPISODE = "resolved_at IS NULL"
 READY_INDEX = "resolved_at IS NULL AND delivered_at IS NULL"
+RENEWAL_REMINDER_CODE = "merchant_renewals_due"
 
 
 class OpsAlertEvent(Base):
@@ -62,37 +64,103 @@ def collect_active_alerts(db: Session, now: datetime) -> list[dict]:
     return sorted(findings, key=lambda finding: (finding["code"], finding["session_id"] or ""))
 
 
-def scan_alerts(db: Session, now: datetime) -> None:
-    """Reconcile open episodes in the caller's transaction, before any delivery."""
+def count_due_renewals(db: Session, now: datetime) -> int:
+    from .runtime_reports import account_status_counts
+
+    return account_status_counts(db, as_utc(now), None)["due_soon"]
+
+
+def _alert_families(include_operations: bool, include_renewals: bool):
+    if include_operations:
+        return true() if include_renewals else OpsAlertEvent.code != RENEWAL_REMINDER_CODE
+    return OpsAlertEvent.code == RENEWAL_REMINDER_CODE if include_renewals else false()
+
+
+def _current_renewal_day(now: datetime):
+    today = as_utc(now).astimezone(SHANGHAI).date().isoformat()
+    return or_(OpsAlertEvent.code != RENEWAL_REMINDER_CODE, OpsAlertEvent.scope_id == today)
+
+
+def _resolve_alert(event: OpsAlertEvent, now: datetime) -> None:
+    event.resolved_at = now
+    event.claim_id = None
+    event.claim_expires_at = None
+
+
+def _open_alert(db: Session, code: str, scope_id: str, now: datetime, finding: dict) -> None:
+    event_id = new_id()
+    db.add(OpsAlertEvent(id=event_id, code=code, scope_id=scope_id, opened_at=now, next_attempt_at=now,
+                         payload={"event_id": event_id, **finding}))
+
+
+def _scan_operations(db: Session, now: datetime) -> None:
+    findings = {(finding["code"], finding["session_id"] or ""): finding
+                for finding in collect_active_alerts(db, now)}
+    opened = db.scalars(select(OpsAlertEvent).where(
+        OpsAlertEvent.code != RENEWAL_REMINDER_CODE, OpsAlertEvent.resolved_at.is_(None),
+    ))
+    for event in opened:
+        if findings.pop((event.code, event.scope_id), None) is None:
+            _resolve_alert(event, now)
+    for (code, scope_id), finding in findings.items():
+        _open_alert(db, code, scope_id, now, finding)
+
+
+def _scan_renewals(db: Session, now: datetime, renewal_time: time) -> None:
+    local = as_utc(now).astimezone(SHANGHAI)
+    today = local.date().isoformat()
+    reminders = select(OpsAlertEvent).where(OpsAlertEvent.code == RENEWAL_REMINDER_CODE).with_for_update()
+    for event in db.scalars(reminders.where(OpsAlertEvent.scope_id < today, OpsAlertEvent.resolved_at.is_(None))):
+        _resolve_alert(event, now)
+
+    # Keep a resolved record for the date so dropping to zero cannot reopen the day's notification.
+    existing = db.scalar(reminders.where(OpsAlertEvent.scope_id == today).limit(1))
+    if existing is not None:
+        if existing.resolved_at is None and existing.delivered_at is None and not count_due_renewals(db, now):
+            _resolve_alert(existing, now)
+        return
+    if local.time() >= renewal_time and (count := count_due_renewals(db, now)):
+        _open_alert(db, RENEWAL_REMINDER_CODE, today, now, {
+            "code": RENEWAL_REMINDER_CODE, "severity": "warning", "session_id": None,
+            "count": count, "observed_at": as_utc(now).isoformat(),
+        })
+
+
+def scan_alerts(db: Session, now: datetime, *, include_operations: bool = True,
+                renewal_time: time | None = None) -> None:
+    """Reconcile enabled alert families in the caller's transaction, before delivery."""
+    if not include_operations and renewal_time is None:
+        return
     if db.get_bind().dialect.name == "postgresql":
         db.execute(select(func.pg_advisory_xact_lock(SCAN_LOCK_KEY)))
     else:
         reserve_sqlite_writer(db)
-
-    findings = {(finding["code"], finding["session_id"] or ""): finding
-                for finding in collect_active_alerts(db, now)}
-    opened = db.scalars(select(OpsAlertEvent).where(OpsAlertEvent.resolved_at.is_(None)))
-    for event in opened:
-        if findings.pop((event.code, event.scope_id), None) is None:
-            event.resolved_at = now
-            event.claim_id = None
-            event.claim_expires_at = None
-    for (code, scope_id), finding in findings.items():
-        event_id = new_id()
-        db.add(OpsAlertEvent(id=event_id, code=code, scope_id=scope_id, opened_at=now, next_attempt_at=now,
-                             payload={"event_id": event_id, **finding}))
-    db.execute(delete(OpsAlertEvent).where(OpsAlertEvent.resolved_at < now - RESOLVED_RETENTION))
+    if include_operations:
+        _scan_operations(db, now)
+    if renewal_time is not None:
+        _scan_renewals(db, now, renewal_time)
+    db.execute(delete(OpsAlertEvent).where(
+        OpsAlertEvent.resolved_at < now - RESOLVED_RETENTION,
+        _alert_families(include_operations, renewal_time is not None),
+    ))
 
 
-def claim_alert(db: Session, now: datetime) -> AlertDelivery | None:
+def claim_alert(db: Session, now: datetime, *, include_operations: bool = True,
+                include_renewals: bool = False) -> AlertDelivery | None:
     """Claim one attempt and commit before using its payload for delivery."""
     reserve_sqlite_writer(db)
-    event = db.scalar(select(OpsAlertEvent).where(
+    select_due = select(OpsAlertEvent).where(
         OpsAlertEvent.resolved_at.is_(None), OpsAlertEvent.delivered_at.is_(None),
+        _alert_families(include_operations, include_renewals), _current_renewal_day(now),
         OpsAlertEvent.next_attempt_at <= now,
         or_(OpsAlertEvent.claim_expires_at.is_(None), OpsAlertEvent.claim_expires_at <= now),
     ).order_by(OpsAlertEvent.next_attempt_at, OpsAlertEvent.opened_at, OpsAlertEvent.id).limit(1)
-        .with_for_update(skip_locked=True))
+    select_due = select_due.with_for_update(skip_locked=True)
+    event = db.scalar(select_due)
+    if event is not None and event.code == RENEWAL_REMINDER_CODE and not count_due_renewals(db, now):
+        _resolve_alert(event, now)
+        db.flush()
+        event = db.scalar(select_due)
     if event is None:
         return None
     claim_id = new_id()
@@ -108,7 +176,7 @@ def settle_alert(db: Session, delivery: AlertDelivery, now: datetime, *, deliver
     event = db.scalar(select(OpsAlertEvent).where(
         OpsAlertEvent.id == delivery.event_id, OpsAlertEvent.claim_id == delivery.claim_id,
         OpsAlertEvent.resolved_at.is_(None), OpsAlertEvent.delivered_at.is_(None),
-        OpsAlertEvent.claim_expires_at > now,
+        OpsAlertEvent.claim_expires_at > now, _current_renewal_day(now),
     ).with_for_update())
     if event is None:
         return False
@@ -122,8 +190,9 @@ def settle_alert(db: Session, delivery: AlertDelivery, now: datetime, *, deliver
     return True
 
 
-def delivery_snapshot(db: Session, now: datetime, *, status: str) -> dict:
-    opened = OpsAlertEvent.resolved_at.is_(None)
+def delivery_snapshot(db: Session, now: datetime, *, status: str, include_operations: bool = True,
+                      include_renewals: bool = False) -> dict:
+    opened = and_(OpsAlertEvent.resolved_at.is_(None), _current_renewal_day(now))
     undelivered = OpsAlertEvent.delivered_at.is_(None)
     retrying = or_(OpsAlertEvent.attempts > 1, and_(OpsAlertEvent.attempts == 1, or_(
         OpsAlertEvent.claim_expires_at.is_(None), OpsAlertEvent.claim_expires_at <= now,
@@ -133,7 +202,7 @@ def delivery_snapshot(db: Session, now: datetime, *, status: str) -> dict:
         func.count().filter(opened, undelivered, retrying),
         func.count().filter(opened, ~undelivered),
         func.max(OpsAlertEvent.last_attempt_at), func.max(OpsAlertEvent.delivered_at),
-    )).one()
+    ).where(_alert_families(include_operations, include_renewals))).one()
     return {"status": status, "pending": pending, "retrying": retries, "delivered": delivered,
             "last_attempt_at": as_utc(last_attempt).isoformat() if last_attempt else None,
             "last_delivered_at": as_utc(last_delivery).isoformat() if last_delivery else None}

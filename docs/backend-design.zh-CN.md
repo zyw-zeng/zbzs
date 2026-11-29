@@ -599,13 +599,15 @@ worker 每两秒续写一次进程心跳，正常退出时标记停止，八秒�
 
 ### 运维告警投递
 
-独立运维进程复用管理页的三种场次告警规则。实际评论来源已配置时，没有新鲜 worker 心跳也产生全局告警 `worker_not_online`。`app.launch … run notify_operations` 默认只读统计。加 `--deliver` 后写入投递记录并使用配置的 HTTPS 地址，演示评论源不进入投递。
+独立运维进程复用管理页的三种场次告警规则。实际评论来源已配置时，没有新鲜 worker 心跳也产生全局告警 `worker_not_online`。`app.launch … run notify_operations` 默认只读统计。加 `--deliver` 后写入投递记录并使用配置的 HTTPS 地址。场次和 worker 告警仅在实际来源已配置时投递，商户续期提醒可独立启用。
 
 迁移 `0022_ops_alerts` 新建 `ops_alert_events`。一次持续异常按告警代码和场次保留一个有效事件，全局告警的场次为空。异常恢复后的下一次扫描关闭当前事件并停止重试，随后再次出现会生成新事件。已恢复事件及其投递时间保留 7 天。每次投递先提交 30 秒领取记录，再在事务外发 HTTP 请求。领取失效后可以重新领取，迟到回执只在原领取仍有效时入库。未被接收服务接受的请求从 5 秒起退避，最长 300 秒，实际发送还受扫描周期影响。
 
-接收服务收到 JSON `event_id`、`code`、`severity`、`session_id`、`count` 和 UTC `observed_at`。这六个字段在事件创建时保存，重试沿用原载荷和 `Idempotency-Key`。`count` 是该场形成告警时的任务或异常数，全局 worker 告警为 1。正文、主播名称和接入凭据不随事件发送。HTTP 只认 2xx 为接受，不跟随跳转。通过 `event_id` 去重的接收服务可处理已接受但应答丢失的情况。
+接收服务收到 JSON `event_id`、`code`、`severity`、`session_id`、`count` 和 UTC `observed_at`。这六个字段在事件创建时保存，重试沿用原载荷和 `Idempotency-Key`。`count` 是该场形成告警时的任务或异常数，全局 worker 告警为 1，续期提醒为待续期人数。正文、主播名称和接入凭据不随事件发送。HTTP 只认 2xx 为接受，不跟随跳转。通过 `event_id` 去重的接收服务可处理已接受但应答丢失的情况。
 
-管理员接口的 `notification_delivery` 返回接收地址的配置状态 `configured`、`unconfigured` 或 `invalid`。配置状态不代表投递进程健康。当前事件分为 `pending`、`retrying`、`delivered`，`last_attempt_at` 和 `last_delivered_at` 也可来自留存期内已恢复的事件。Web 将时间显示为北京时间，值班人员实际收到通知由接收服务的记录和现场演练验证。[运行手册](../README.md#运维告警投递)
+续期事件码为 `merchant_renewals_due`，`session_id` 为空。按默认工作区计算仍有效、未停用且截至北京时间第 14 天末到期的商户，口径与总览和用户名单一致。`ZBZS_OPS_RENEWAL_REMINDER_TIME` 按北京时间 `HH:MM` 配置。时点已到且人数大于零时复用同一投递表，按北京时间日期最多创建一个事件。已接受后当日保留原汇总，页面另行读取实时名单人数。换日停止领取前日提醒，待续期归零时取消未被接受的后续重试。业务日期或事件状态变更复用原有数据库并发保护。
+
+管理员接口的 `notification_delivery` 返回接收地址的配置状态 `configured`、`unconfigured` 或 `invalid`。通过独立进程日志核对投递进程运行情况。启用类别的当前事件分为 `pending`、`retrying`、`delivered`，`last_attempt_at` 和 `last_delivered_at` 也可来自留存期内已关闭的事件。`renewal_reminders` 返回 `status`（`scheduled`、`disabled` 或 `invalid`）、可空的 `time` 和实时待续期人数 `due_soon`。Web 将时间显示为北京时间，值班人员实际收到通知由接收服务的记录和现场演练验证。[运行手册](../README.md#运维告警投递)
 
 ### 故障处理
 

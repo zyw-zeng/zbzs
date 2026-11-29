@@ -135,7 +135,7 @@ function alertThresholds(limits) {
       el('li', {}, `同场近 ${window} 分钟内评论源租约、播报租约或设备心跳过期累计达到 ${count(limits.lease_incidents)} 次。`)));
 }
 
-function notificationDelivery(delivery) {
+function notificationDelivery(delivery, renewalsScheduled) {
   if (!delivery || !Object.hasOwn(deliveryStates, delivery.status)) return null;
   const record = [
     delivery.last_attempt_at && `最近尝试 ${datetime(delivery.last_attempt_at)}`,
@@ -144,8 +144,23 @@ function notificationDelivery(delivery) {
   return el('section', { class: 'surface-body stack small', 'aria-labelledby': 'operations-delivery-title' },
     el('div', { class: 'actions' }, el('strong', { id: 'operations-delivery-title' }, '通知投递'),
       badge(deliveryStates, delivery.status)),
-    el('div', {}, `当前告警 · 待投递 ${count(delivery.pending)} · 重试中 ${count(delivery.retrying)} · 接收服务已接受 ${count(delivery.delivered)}`),
+    el('div', {}, `当前${renewalsScheduled ? '通知' : '告警'} · 待投递 ${count(delivery.pending)} · 重试中 ${count(delivery.retrying)} · 接收服务已接受 ${count(delivery.delivered)}`),
     el('div', { class: 'muted' }, record.length ? `${record.join(' · ')}（北京时间）` : '暂无投递记录。'));
+}
+
+function renewalReminders(reminders) {
+  if (!reminders || !['scheduled', 'disabled', 'invalid'].includes(reminders.status)) return null;
+  const { status, time: scheduledTime, due_soon: dueSoon } = reminders;
+  const validTime = typeof scheduledTime === 'string' && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(scheduledTime);
+  const schedule = status === 'disabled' ? '未启用自动提醒' : status === 'scheduled' && validTime
+    ? ['配置时点 · 每日 ', el('time', { datetime: scheduledTime }, scheduledTime), '（北京时间）']
+    : '提醒配置无效';
+  return el('section', { class: 'surface-body stack small', 'aria-labelledby': 'operations-renewal-title' },
+    el('strong', { id: 'operations-renewal-title' }, '待续期提醒'),
+    el('div', { class: 'muted' }, schedule),
+    el('div', { class: 'actions' },
+      el('span', {}, Number.isSafeInteger(dueSoon) && dueSoon >= 0 ? `14 天内待续期 ${count(dueSoon)} 位` : '待续期人数未返回'),
+      el('a', { id: 'operations-renewal-users', href: '#/admin/users?status=due_soon' }, '查看待续期名单')));
 }
 
 function snapshotPanels(data, openScene, expanded) {
@@ -170,7 +185,9 @@ function snapshotPanels(data, openScene, expanded) {
       return el('li', {}, badge(alertSeverities, alert.severity),
         el('span', {}, faultName(alert.code)), el('strong', {}, `${count(alert.count)}${unit}`),
         affectedScenes(alert, kind, openScene, expanded));
-    })) : empty('当前暂无告警。'), alertThresholds(data.alert_limits), notificationDelivery(data.notification_delivery)));
+    })) : empty('当前暂无告警。'), alertThresholds(data.alert_limits),
+    notificationDelivery(data.notification_delivery, data.renewal_reminders?.status === 'scheduled'),
+    renewalReminders(data.renewal_reminders)));
   const sessionPanel = panel('场次状态', '显示准备中、进行中、暂停和结束中的场次，最多 30 场。', sessions.length
     ? el('ul', { class: 'operations-sessions' }, sessions.map((session) => sessionRow(session, openScene))) : empty('当前暂无场次记录。'));
   return [metrics, el('div', { class: 'report-grid' }, workerPanel, alertPanel), sessionPanel];

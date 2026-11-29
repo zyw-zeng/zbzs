@@ -10,8 +10,8 @@ from sqlalchemy import and_, case, func, select
 from .contracts import success
 from .db import as_utc, utc_now
 from .models import Workspace
-from .ops_alert_config import delivery_status
-from .ops_alert_state import delivery_snapshot
+from .ops_alert_config import delivery_status, load_renewal_time
+from .ops_alert_state import count_due_renewals, delivery_snapshot
 from .playback_latency import recent_slow_replies
 from .runtime import Db, OCCUPIED, OPEN_TASKS, SIGNAL_TIMEOUT, stamp
 from .runtime_contracts import WAITING_TASKS, safe_status_reason_code
@@ -258,9 +258,23 @@ def admin_operations(request: Request, db: Db, _actor: Admin, limit: int = Query
                   for code in FAULT_GROUPS if summary[code])
     queues, findings = operational_alerts(db, now)
     alerts.extend(alert_details(db, now, findings))
-    notification_status = delivery_status(dev_mode=state.settings.dev_mode, source_configured=source_mode == "configured")
+    include_operations = source_mode == "configured"
+    try:
+        renewal_time = load_renewal_time()
+        renewal_status = "scheduled" if renewal_time is not None else "disabled"
+    except ValueError:
+        renewal_time = None
+        renewal_status = "invalid"
+    include_renewals = renewal_time is not None
+    notification_status = delivery_status(dev_mode=state.settings.dev_mode, source_configured=include_operations,
+                                          renewals_configured=include_renewals)
     return success(request, {
         "as_of": stamp(now), "source_mode": source_mode, "workers": workers, "summary": summary,
         "sessions": session_snapshot(db, now, limit, queues, findings), "alerts": alerts, "alert_limits": ALERT_LIMITS,
-        "notification_delivery": delivery_snapshot(db, now, status=notification_status),
+        "notification_delivery": delivery_snapshot(db, now, status=notification_status,
+                                                  include_operations=include_operations, include_renewals=include_renewals),
+        "renewal_reminders": {
+            "status": renewal_status, "time": renewal_time.isoformat(timespec="minutes") if include_renewals else None,
+            "due_soon": count_due_renewals(db, now),
+        },
     }, headers={"Cache-Control": "private, no-store"})
