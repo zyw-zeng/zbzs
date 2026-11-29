@@ -16,6 +16,8 @@ fun main() {
     check(restore(active, ended) == active && fallbackReads == 0)
     check(restore(vacant, ended) == ended && fallbackReads == 1)
     check(restore(active.copy(deviceId = "other"), ended) == ended)
+    check(active.occupiesDevice("local") && !active.occupiesDevice("other"))
+    check(!ready.occupiesDevice("local") && !ended.occupiesDevice("local"))
     check(restore(vacant, ready) == ready)
     check(restore(vacant, ended.copy(deviceId = "other")) == null)
     check(restore(vacant, ended.copy(source = "unknown")) == null)

@@ -80,6 +80,8 @@ class MainActivity : Activity() {
     private var settingsReadFailed = false
     private var reloadOnForeground = false
     private var restoreOnForeground = false
+    private var checkedLocalInstallation: Pair<LoginScope, String>? = null
+    private var restoringLocalScene = false
     private var reloadSharedContentOnForeground = false
     private var voices = listOf<JSONObject>()
     private var faqs = listOf<JSONObject>()
@@ -161,7 +163,7 @@ class MainActivity : Activity() {
             }
             if (loggedIn && !busy) {
                 if (reloadOnForeground) reload()
-                else if (restoreOnForeground) restoreLocalScene()
+                else if (restoreOnForeground && currentPage == "直播") restoreLocalScene()
             }
             val available = session
             val scope = api.loginScope
@@ -280,6 +282,7 @@ class MainActivity : Activity() {
     override fun onStart() {
         super.onStart()
         foregroundAuth.enterForeground()
+        if (loggedIn && currentPage == "直播" && needsLocalSceneRestore()) restoreOnForeground = true
         if (loggedIn && reloadSharedContentOnForeground) {
             reloadSharedContentOnForeground = false
             reloadVoiceList()
@@ -405,13 +408,16 @@ class MainActivity : Activity() {
                         }
                         currentPage = tab
                         render()
-                        if (tab == "直播") refreshComments()
+                        if (tab == "直播") {
+                            if (!needsLocalSceneRestore()) refreshComments()
+                            else if (!restoringLocalScene) restoreLocalScene()
+                        }
                         if (tab == "回复") {
                             api.loginScope?.let { scope ->
                                 factRooms.selection(scope)?.takeIf { it.items == null }?.let { loadKnowledge(scope, it) }
                             }
                         }
-                    }
+                    }.apply { if (restoringLocalScene) isEnabled = true }
                     addView(item, LinearLayout.LayoutParams(0, dp(45), 1f).apply { setMargins(dp(3), 0, dp(3), 0) })
                 }
             })
@@ -490,6 +496,14 @@ class MainActivity : Activity() {
         val active = live != null && !history
         val card = page.card()
         card.heading("直播间", 18)
+        if (needsLocalSceneRestore()) {
+            card.description(when {
+                restoringLocalScene -> "正在核对本机场次。"
+                active -> "本机场次状态待核对，可重新读取。"
+                else -> "请先核对本机场次，再准备新场次。"
+            })
+            card.action("重新核对本机场次", false) { restoreLocalScene() }
+        }
         if (active) {
             val roomId = live.text("room_id")
             val roomLabel = live.text("room_label").ifEmpty { roomId }
@@ -587,7 +601,7 @@ class MainActivity : Activity() {
                 } else null
                 showStartReadiness(target, label, ::currentTarget, start)
             }
-            card.action("准备并启动助播") { checkSelection(confirmStart = true) }
+            card.action("准备并启动助播") { checkSelection(confirmStart = true) }.isEnabled = !busy && hasCheckedLocalScene()
             card.action("开播检查", false) { checkSelection(confirmStart = false) }
             card.action("设为下次默认房间", false) {
                 val chosen = currentRoom() ?: return@action
@@ -638,6 +652,7 @@ class MainActivity : Activity() {
                 }
                 when (live.text("status")) {
                     "ready" -> action("启动本场助播") { checkSceneStart(live, SceneCheckControl.START) }
+                        .isEnabled = !busy && hasCheckedLocalScene()
                     "paused" -> action("恢复助播") {
                         checkSceneStart(live, SceneCheckControl.RESUME)
                     }.isEnabled = !busy && !awaitingDeviceTransfer(live)
@@ -1956,8 +1971,11 @@ class MainActivity : Activity() {
         if (status.text != label) status.text = label
     }
 
-    private fun needsLocalSceneRestore(): Boolean = !api.installationRevoked &&
-        (deviceId.isEmpty() || session == null && api.lastSessionId.isNotEmpty())
+    private fun hasCheckedLocalScene(): Boolean = !api.installationRevoked && checkedLocalInstallation?.let { (scope, id) ->
+        id == deviceId && api.isCurrent(scope) && foregroundAuth.ownsLogin(scope)
+    } == true
+
+    private fun needsLocalSceneRestore(): Boolean = !api.installationRevoked && !hasCheckedLocalScene()
 
     private fun restoreLocalScene() {
         val scope = api.loginScope?.takeIf(foregroundAuth::ownsLogin) ?: return
@@ -1976,12 +1994,19 @@ class MainActivity : Activity() {
         val remembered = api.lastSessionId
         val knownDevice = deviceId
         val knownScene = session
-        fun canSend() = foregroundAuth.foregroundVisit == visit && api.isCurrent(scope)
+        checkedLocalInstallation = null
+        restoringLocalScene = true
+        currentSceneStatus = currentSceneStatus.awaitingRead()
+        playbackRequestedAt = null
+        fun canSend() = foregroundAuth.foregroundVisit == visit && api.isCurrent(scope) && liveViewEpoch == epoch
         submit({ runCatching {
             if (!canSend()) throw IOException("页面已离开")
             val id = knownDevice.ifEmpty { api.registerInstallation(scope) }
             val current = api.call("GET", "app/sessions/current?device_id=${URLEncoder.encode(id, "UTF-8")}",
                 expectedScope = scope, canSend = ::canSend).data
+            if (current.length() != 0 && !sceneIdentity(current).occupiesDevice(id)) {
+                throw IOException("本机场次响应无法核对")
+            }
             val local = chooseRestoredScene(id, current, remembered, ::sceneIdentity) { previousId ->
                 try {
                     api.call("GET", "app/sessions/${URLEncoder.encode(previousId, "UTF-8")}",
@@ -1992,6 +2017,7 @@ class MainActivity : Activity() {
             }
             id to local
         } }) { result ->
+            restoringLocalScene = false
             if (handleSharedReadRevocation(scope, result.exceptionOrNull()) || applyForegroundRevocation()) return@submit
             if (!api.isCurrent(scope) || !foregroundAuth.ownsLogin(scope)) {
                 render()
@@ -2008,17 +2034,25 @@ class MainActivity : Activity() {
             }
             if (foregroundAuth.foregroundVisit != visit || liveViewEpoch != epoch) {
                 restoreOnForeground = true
+                render()
                 return@submit
             }
             val (id, local) = result.getOrElse {
+                markSceneReadFailed()
                 handleError(it)
                 render()
                 return@submit
             }
             deviceId = id
-            if (local != null) acceptSession(local)
-            else if (session != null) releaseLocalScene("未找到此设备的场次，已清除本机记录。")
+            if (local != null) {
+                if (!acceptSession(local)) {
+                    markSceneReadFailed()
+                    render()
+                    return@submit
+                }
+            } else if (session != null) releaseLocalScene("未找到此设备的场次，已清除本机记录。")
             else api.lastSessionId = ""
+            checkedLocalInstallation = scope to id
             render()
         }
     }
@@ -2764,6 +2798,7 @@ class MainActivity : Activity() {
         if (showRevokedInstallation()) return
         val deviceProblem = startDeviceProblem(live.text("mode") == "attended")
         failure = when {
+            action == "start" && !hasCheckedLocalScene() -> "请先重新核对本机场次，再启动助播。"
             pendingTransfer != null -> "请先核对上次换机结果。"
             action == "resume" && awaitingDeviceTransfer(live) -> TRANSFER_WAIT_MESSAGE
             deviceProblem != null -> deviceProblem
@@ -2777,6 +2812,11 @@ class MainActivity : Activity() {
 
     private fun createAndStart(room: String, mode: String, narrationEnabled: Boolean) {
         if (showRevokedInstallation()) return
+        if (!hasCheckedLocalScene()) {
+            failure = "请先重新核对本机场次，再准备新场次。"
+            render()
+            return
+        }
         val scope = api.loginScope?.takeIf(foregroundAuth::ownsLogin) ?: return
         if (pendingTransfer != null) {
             failure = "请先核对上次换机结果。"
@@ -2970,6 +3010,7 @@ class MainActivity : Activity() {
 
     private fun releaseLocalScene(message: String = "场次已由其他设备或登录会话接管，本机已退出场控。") {
         PlaybackService.disarm()
+        checkedLocalInstallation = null
         if (failure == ACTIVATION_OUTCOME_UNKNOWN) failure = ""
         session = null
         api.lastSessionId = ""
@@ -3065,6 +3106,7 @@ class MainActivity : Activity() {
     }
 
     private fun checkSceneStart(live: JSONObject, control: SceneCheckControl? = null) {
+        if (control == SceneCheckControl.START && !hasCheckedLocalScene()) return
         fun targetFor(value: JSONObject) = LiveStartTarget(value.text("room_id"), value.text("mode"),
             value.text("mode") == "attended" && value.optBoolean("narration_enabled"), value.text("id"))
         val target = targetFor(live)
@@ -3966,7 +4008,7 @@ class MainActivity : Activity() {
         val localDevice = deviceId
         val sceneId = session?.let(::sceneIdentity)?.rememberedId(localDevice)
         when {
-            session == null -> panel.description("场次创建后显示弹幕")
+            session == null -> panel.description(if (needsLocalSceneRestore()) "核对本机场次后可查看弹幕" else "场次创建后显示弹幕")
             showCommentLoading -> panel.description("正在读取弹幕…")
             commentsFailed -> panel.description(if (comments.isEmpty()) "暂时无法读取弹幕，请重试"
                 else "刷新失败，显示上次读取的弹幕").setTextColor(ERROR)
@@ -4108,7 +4150,8 @@ class MainActivity : Activity() {
         } == true
         val now = SystemClock.elapsedRealtime()
         val currentScene = active != null && phase !in terminalStates
-        val sceneStatusCurrent = !currentScene || currentSceneStatus.isRecent(now)
+        val localSceneUnconfirmed = active == null && needsLocalSceneRestore()
+        val sceneStatusCurrent = !localSceneUnconfirmed && (!currentScene || currentSceneStatus.isRecent(now))
         currentPlaybackStatus?.let { status ->
             val snapshot = livePlayback
             val age = playbackRequestedAt?.let { now - it }
@@ -4124,6 +4167,7 @@ class MainActivity : Activity() {
             val time = snapshot?.receiptAt?.let(::diagnosticTime)
             val receiptLabel = if (presentation.waiting == null && time != null) "最近已知设备回执" else "最近设备回执"
             playbackReceipt?.text = if (receipt != null && time != null) "$receiptLabel  $receipt · $time"
+                else if (localSceneUnconfirmed) "最近设备回执  暂无法核对"
                 else "最近设备回执  暂无记录"
         }
         val phaseLabel = when (phase) {
@@ -4144,7 +4188,7 @@ class MainActivity : Activity() {
             "failed" -> "场次启动失败"
             "interrupted" -> "场次中断"
             else -> when {
-                needsLocalSceneRestore() && busy -> "正在核对场次状态"
+                restoringLocalScene -> "正在核对场次状态"
                 needsLocalSceneRestore() -> "场次状态暂无法核对"
                 else -> "尚未创建场次"
             }
@@ -4356,6 +4400,8 @@ class MainActivity : Activity() {
         settingsReadFailed = false
         reloadOnForeground = false
         restoreOnForeground = false
+        checkedLocalInstallation = null
+        restoringLocalScene = false
         reloadSharedContentOnForeground = false
         faqRead.reset()
         voiceRead.reset()
