@@ -3,6 +3,7 @@ import { audioReadinessPanel } from './audio-readiness.js';
 import { deviceStatusPanel } from './device-status.js';
 import { knowledgePanel } from './knowledge.js';
 import { narrationPanel } from './narration.js';
+import { showSourceCheck } from './source-check.js';
 import { voicePreview } from './voice-preview.js';
 import { el, button, field, options, heading, panel, table, facts, empty, notice, errorArea, run, datetime, validityDay, pill, showDialog, closeDialog, message, query } from './ui.js';
 
@@ -168,8 +169,10 @@ export async function renderSettings(container, api, user, signal) {
     settingRoom.replaceChildren(...options([['', '未设置'], ...roomOptions()], selectedRoom ?? ''));
     chooseRoom.replaceChildren(...options([['', '全部房间'], ...roomOptions()], filtered));
     if (rooms.length) {
-      roomList.replaceChildren(table(['直播间', '授权'], rooms.map((room) => [room.label || room.room_key,
-        room.authorized ? pill('active', '已授权') : pill('expired', '授权不可用')])));
+      roomList.replaceChildren(table(['直播间', '授权', '操作'], rooms.map((room) => [room.label || room.room_key,
+        room.authorized ? pill('active', '已授权') : pill('expired', '授权不可用'),
+        room.authorized ? el('button', { type: 'button', class: 'btn btn-small',
+          'aria-label': `检查弹幕接入 ${room.label || room.room_key}`, onclick: () => showSourceCheck(api, room, signal) }, '检查弹幕接入') : null])));
     } else roomList.replaceChildren(empty('暂无直播间。'));
   }
 

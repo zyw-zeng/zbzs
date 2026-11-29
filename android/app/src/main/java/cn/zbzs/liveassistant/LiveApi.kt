@@ -13,6 +13,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.IOException
 import java.net.URI
+import java.net.URLEncoder
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.util.UUID
@@ -114,6 +115,7 @@ internal class LiveApi(context: Context) {
         .followRedirects(false)
         .followSslRedirects(false)
         .build()
+    private val sourceCheckClient by lazy { client.newBuilder().readTimeout(18, TimeUnit.SECONDS).build() }
 
     private val storedOrigin: String get() = runCatching { prefs.getString("origin", "") }.getOrNull().orEmpty()
     val origin: String get() = if (BuildConfig.DEBUG) storedOrigin else originPolicy.configuredOrigin
@@ -188,14 +190,20 @@ internal class LiveApi(context: Context) {
              idempotencyKey: String? = null, expectedScope: LoginScope? = null): ApiReply =
         authenticatedCall(method, path, body, etag, idempotencyKey, expectedScope).first
 
+    fun checkRoomSource(roomId: String, scope: LoginScope): ApiReply = authenticatedCall(
+        "POST", "rooms/${URLEncoder.encode(roomId, "UTF-8")}/source-check", json(),
+        expectedScope = scope, transport = sourceCheckClient,
+    ).first
+
     private fun authenticatedCall(method: String, path: String, body: JSONObject? = null, etag: String? = null,
-                                  idempotencyKey: String? = null, expectedScope: LoginScope? = null): Pair<ApiReply, LoginScope> {
+                                  idempotencyKey: String? = null, expectedScope: LoginScope? = null,
+                                  transport: OkHttpClient = client): Pair<ApiReply, LoginScope> {
         val original = session ?: synchronized(this) {
             session ?: if (expectedScope == null) refresh(null) else throw loginChanged()
         }
         if (expectedScope != null && original.scope !== expectedScope) throw loginChanged()
         fun send(active: LoginSession): ApiReply = try {
-            execute(active.scope.origin, method, path, body, active.accessToken, etag, idempotencyKey)
+            execute(active.scope.origin, method, path, body, active.accessToken, etag, idempotencyKey, transport)
         } catch (error: IOException) {
             if (!isCurrent(active.scope)) throw loginChanged()
             if (error is ApiError && error.installationRevoked) synchronized(this) {
@@ -298,13 +306,14 @@ internal class LiveApi(context: Context) {
     private fun loginChanged() = IOException("登录已更新，请重新操作")
 
     private fun execute(server: String, method: String, path: String, body: JSONObject?,
-                        bearer: String = "", etag: String? = null, key: String? = null): ApiReply {
+                        bearer: String = "", etag: String? = null, key: String? = null,
+                        transport: OkHttpClient = client): ApiReply {
         val builder = Request.Builder().url(url(server, path)).header("Accept", "application/json")
         if (bearer.isNotEmpty()) builder.header("Authorization", "Bearer $bearer")
         if (etag != null) builder.header("If-Match", etag)
         if (key != null) builder.header("Idempotency-Key", key)
         val request = builder.method(method, body?.toString()?.toRequestBody("application/json".toMediaType())).build()
-        client.newCall(request).execute().use { response ->
+        transport.newCall(request).execute().use { response ->
             val raw = response.body?.string().orEmpty()
             val payload = runCatching { JSONObject(raw) }.getOrNull()
             if (!response.isSuccessful) {

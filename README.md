@@ -51,6 +51,8 @@ $validUntil = '替换为有效期，格式 YYYY-MM-DD'
 & $python -m app.launch --env-file .env run preflight --workspace $workspace --room-key $roomKey --observe-seconds 20
 ```
 
+商户也可在 Web「直播配置 → 授权直播间」或 Android「开播检查」点「检查弹幕接入」。页面展示房间状态、10 秒观察结果和收到评论的时间，确认开播或开始影子观察仍需单独操作。
+
 拿到目标平台场次、稳定消息标识和实际评论时间后，再按核验所得值设置 `ZBZS_DOUYINLIVE_TIMESTAMP_UNIT` 与 `ZBZS_DOUYINLIVE_TIMESTAMP_FIELD`。获准播报后，在商户详情更新房间授权并启用播报。使用命令行时，将 `--shadow-only` 替换为 `--allow-playback`。填写 `ZBZS_MINIMAX_API_KEY`，录入获准音色，再由商户选为工作区默认音色。外部模型许可单独录入。 [douyinLive HTTP 接口](https://github.com/jwwsjlm/douyinLive/blob/v2.3.2/docs/http-api.md) · [douyinLive WebSocket 接口](https://github.com/jwwsjlm/douyinLive/blob/v2.3.2/docs/websocket-client.md) · [MiniMax 语音接口](https://platform.minimax.cn/docs/api-reference/speech-t2a-http)
 
 ```powershell

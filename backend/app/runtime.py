@@ -559,12 +559,14 @@ def device_media(media_id: str, task_id: str, request: Request, db: Db, device: 
 def configure_runtime(app: FastAPI) -> None:
     from .operations import operations_router
     from .pipeline import pipeline_router
+    from .room_source_check import RoomSourceCheckLimiter, router as room_source_check_router
     from .runtime_reports import reports_router
     from .runtime_stream import stream_router
     from .start_readiness import start_readiness_router
 
     app.state.runtime_fixture = bool(app.state.settings.dev_mode and app.state.settings.fixture_source)
     app.state.runtime_source = SourceConfig.from_env()
+    app.state.room_source_check_limiter = RoomSourceCheckLimiter()
     app.state.runtime_media = media_directory()
     app.state.invalidate_live_access = invalidate_live_access
     app.include_router(router, prefix="/api/v1/live")
@@ -573,6 +575,7 @@ def configure_runtime(app: FastAPI) -> None:
     app.include_router(operations_router, prefix="/api/v1/live")
     app.include_router(pipeline_router, prefix="/api/v1/live")
     app.include_router(start_readiness_router, prefix="/api/v1/live")
+    app.include_router(room_source_check_router, prefix="/api/v1/live")
     web = Path(__file__).resolve().parents[2] / "web"
     if (web / "index.html").is_file():
         app.mount("/", StaticFiles(directory=web, html=True), name="web")

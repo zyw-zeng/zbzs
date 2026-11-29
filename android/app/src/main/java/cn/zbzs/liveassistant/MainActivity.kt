@@ -42,11 +42,13 @@ import java.time.format.DateTimeFormatter
 import java.time.format.ResolverStyle
 import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 
 class MainActivity : Activity() {
     private val main = Handler(Looper.getMainLooper())
     private val jobs = Executors.newSingleThreadExecutor()
     private val commentJobs = Executors.newSingleThreadExecutor()
+    private val sourceCheckJobs = Executors.newSingleThreadExecutor()
     private lateinit var usb: UsbAudio
     private val api get() = AppState.api
     private var currentPage = "直播"
@@ -198,6 +200,7 @@ class MainActivity : Activity() {
         cancelVoicePreview()
         jobs.shutdown()
         commentJobs.shutdownNow()
+        sourceCheckJobs.shutdownNow()
         super.onDestroy()
     }
 
@@ -1788,12 +1791,9 @@ class MainActivity : Activity() {
     private fun showStartReadiness(target: LiveStartTarget, roomLabel: String, currentTarget: () -> LiveStartTarget?,
                                    onConfirm: (() -> Unit)? = null, confirmation: SceneCheckControl = SceneCheckControl.START,
                                    transferWaiting: () -> Boolean = { false }) {
-        val user = api.user ?: return
+        val scope = api.loginScope ?: return
         if (target.roomId.isEmpty() || target.mode !in listOf("shadow", "attended") || currentTarget() != target) return
         startReadinessDialog?.dismiss()
-        val userId = user.text("id")
-        val workspaceId = user.text("workspace_id")
-        val origin = api.origin
         val localId = deviceId
         val epoch = liveViewEpoch
         val stopVersion = PlaybackStatus.stopVersion.get()
@@ -1802,6 +1802,11 @@ class MainActivity : Activity() {
         content.heading(roomLabel.ifEmpty { target.roomId }, 16)
         content.description(if (target.attended) "值守播报" else "影子观察")
         val local = linear().also { content.addView(it) }
+        content.heading("弹幕接入", 16)
+        content.description("检查期间可等待普通弹幕，也可请观众发一条。观察窗口为 $ROOM_SOURCE_CHECK_SECONDS 秒。")
+        val sourceButton = content.action("检查弹幕接入", false) { }
+        val sourceResult = linear().apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+        content.addView(sourceResult)
         val remote = linear().apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
         content.addView(remote)
         val feedback = content.description("").apply {
@@ -1819,12 +1824,49 @@ class MainActivity : Activity() {
         fun showingCurrentTarget() = startReadinessDialog === dialog && dialog.isShowing && !isDestroyed && loggedIn &&
             currentPage == "直播" && epoch == liveViewEpoch && deviceId == localId && currentTarget() == target
 
-        fun sameAccount(): Boolean = api.origin == origin && api.user?.let {
-            it.text("id") == userId && it.text("workspace_id") == workspaceId
-        } == true
+        fun sameAccount(): Boolean = api.isCurrent(scope)
 
         fun isCurrent() = showingCurrentTarget() && sameAccount() &&
             (onConfirm == null || stopVersion == PlaybackStatus.stopVersion.get())
+
+        fun sourceCheckIsCurrent() = isCurrent() && stopVersion == PlaybackStatus.stopVersion.get()
+
+        var sourceRequest: Future<*>? = null
+        sourceButton.setOnClickListener {
+            if (!sourceCheckIsCurrent()) {
+                dialog.dismiss()
+                return@setOnClickListener
+            }
+            if (sourceRequest != null) return@setOnClickListener
+            sourceButton.isEnabled = false
+            sourceResult.removeAllViews()
+            sourceResult.description("正在探测直播间，连接后观察最多 $ROOM_SOURCE_CHECK_SECONDS 秒…")
+            sourceRequest = sourceCheckJobs.submit {
+                val result = runCatching { api.checkRoomSource(target.roomId, scope).data }
+                main.post {
+                    val error = result.exceptionOrNull() as? ApiError
+                    if (showingCurrentTarget() && stopVersion == PlaybackStatus.stopVersion.get() &&
+                        (sameAccount() || api.user == null) && error != null &&
+                        (error.status == 401 || error.status == 403 && !api.hasCredentials)) {
+                        dialog.dismiss()
+                        handleError(ApiError(error.status, sourceCheckFailureMessage(401)))
+                        render()
+                        return@post
+                    }
+                    if (!sourceCheckIsCurrent()) {
+                        if (dialog.isShowing) dialog.dismiss()
+                        return@post
+                    }
+                    sourceRequest = null
+                    sourceButton.isEnabled = true
+                    sourceResult.removeAllViews()
+                    val lines = result.getOrNull()?.let(::roomSourceCheckSnapshot)
+                        ?.let { sourceCheckLines(target.roomId, it, ::diagnosticTime) }
+                    if (lines == null) sourceResult.description(sourceCheckFailureMessage(error?.status)).setTextColor(ERROR)
+                    else lines.forEach { sourceResult.description(it) }
+                }
+            }
+        }
 
         fun paintLocal() {
             local.removeAllViews()
@@ -1837,7 +1879,10 @@ class MainActivity : Activity() {
             } else local.description("影子观察无需 USB 回送或设备通道。")
         }
 
-        dialog.setOnDismissListener { if (startReadinessDialog === dialog) startReadinessDialog = null }
+        dialog.setOnDismissListener {
+            sourceRequest?.cancel(true)
+            if (startReadinessDialog === dialog) startReadinessDialog = null
+        }
         dialog.setOnShowListener {
             val refresh = dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
             val start = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
@@ -1853,7 +1898,7 @@ class MainActivity : Activity() {
                 remote.removeAllViews()
                 remote.description("正在读取服务端检查…")
                 commentJobs.execute {
-                    val result = runCatching { api.call("GET", path).data }
+                    val result = runCatching { api.call("GET", path, expectedScope = scope).data }
                     main.post {
                         val error = result.exceptionOrNull()
                         if (showingCurrentTarget() && (sameAccount() || api.user == null) && error is ApiError &&
@@ -1925,6 +1970,17 @@ class MainActivity : Activity() {
         }
         startReadinessDialog = dialog
         dialog.show()
+    }
+
+    private fun roomSourceCheckSnapshot(data: JSONObject): RoomSourceCheckSnapshot? {
+        val observation = when (val item = data.opt("observation")) {
+            null, JSONObject.NULL -> null
+            is JSONObject -> SourceCheckObservation(item.text("received_at"), item.text("source_at").ifEmpty { null },
+                item.opt("fresh_comment") as? Boolean ?: return null)
+            else -> return null
+        }
+        return RoomSourceCheckSnapshot(data.text("room_id"), data.text("as_of"), data.optInt("observation_seconds", -1),
+            data.text("source_probe"), data.text("source_observation"), observation)
     }
 
     private fun showAudioReadiness(roomId: String, roomLabel: String, roomIsCurrent: () -> Boolean) {

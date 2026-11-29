@@ -90,11 +90,12 @@ def database_checks(args, checks, now):
         checks["database"] = "unavailable"
 
 
-async def inspect_source(adapter, args, checks):
+async def inspect_source(adapter, args, checks, *, probe_timeout: float | None = None):
     observation = None
     online = False
     try:
-        probe = await adapter.probe(args.room_key)
+        async with asyncio.timeout(probe_timeout):
+            probe = await adapter.probe(args.room_key)
         checks["source_probe"] = probe.status
         if not probe.online or not probe.platform_session_id or args.observe_seconds is None:
             return observation

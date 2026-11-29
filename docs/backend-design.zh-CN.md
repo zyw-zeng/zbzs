@@ -87,6 +87,8 @@ backend/
 
 连接成功表示传输就绪。实际开始消费须核对活跃直播间、平台场次与授权。状态不明或连接中断时暂停派发，由现场 Android 主动恢复，worker 再次核对同一平台场次。检测到换场先作废旧租约和等待任务。API 与 worker 使用 `ZBZS_DOUYINLIVE_WS_URL`、`ZBZS_DOUYINLIVE_HTTP_URL`、`ZBZS_DOUYINLIVE_API_KEY` 配置固定的下游连接。应用只接受房间标识。运行方式见[项目启动手册](../README.md)。
 
+商户可以在 Web 或 Android 手动检查已授权房间的弹幕接入。后端先通过 HTTP 核对房间状态与平台场次，在线时打开短时 WebSocket，收到 `ROOM_ONLINE` 后才观察同场评论。最多观察 10 秒，优先返回能证明发生在本次检查期间的评论。只有旧帧或时间待核验的评论时，单独显示该结果。探测只返回状态、接收时间和来源时间。启动和结束检查分别核对登录和房间授权，临时连接结束时释放。检查不创建助播场次、播报任务或评论历史。固定版本在同一房间及凭据下复用上游连接，回收逻辑会保留仍有订阅者的房间。[douyinLive v2.3.2 房间复用](https://github.com/jwwsjlm/douyinLive/blob/v2.3.2/internal/server/room_manager.go#L430-L481) · [连接回收](https://github.com/jwwsjlm/douyinLive/blob/v2.3.2/internal/server/room.go#L288-L350)
+
 标准评论先记录后决策。`source_message_id` 与 `source_at` 在固定版本、确切字段和单位已核对时填写。`received_at` 在后端读帧时记录 UTC，用于内部处理预算。可靠来源 ID 作为场次内幂等键。来源缺少稳定消息 ID 时，保留观察记录和独立事件 ID。昵称、头像和原始帧排除在默认留存外。Android 通过 `GET /api/v1/live/app/sessions/{id}/comments` 查看本工作区的最近评论、接收时间和处理结果。
 
 首次连接或重连时，来源时间须能证明评论发生在当前接受窗口内，或由适配器根据提供方契约识别本次订阅中新产生的评论。核对本场和来源新鲜性后再进入自动播报。已确认是补发的评论仅用于记录。缺少可靠时间和新消息边界时，保留影子模式，直到可验证的新消息进入。G0 在测试房间主动发可区分的评论并演练断线，记录该版本可用的新鲜性依据。
@@ -279,6 +281,8 @@ Android 正式版由发布方在构建时配置 HTTPS 根地址，商户只输�
 
 Android「开播检查」针对当前所选房间和模式，显示本机 USB 回送测试、设备通道以及服务端的授权、评论源配置、worker、语音及讲解状态。首次启动把同一份检查放进开播确认。读取失败时明确提示快照不可用，确认开播仍由现有接口核验授权、设备及模式。真实抖音场次由 worker 在开场时核对，独立观众端按现场步骤确认收音。
 
+「检查弹幕接入」由现场人员单独触发，展示当前选定房间的状态、评论是否到达及接收时间。结果随当前对话框和登录范围更新。确认开播或恢复助播仍是单独操作。
+
 暂停后，Android 在「场次与送音」显示原因和核对步骤。点击「恢复助播」复用开播检查，核对的是该场次绑定的房间和模式。现场人员确认后才提交 `resume`。提交前再次检查当前场次代次和设备接手保护期，值守模式还须具备本机 USB 回送和设备通道。worker 恢复后重新核对原平台场次，换场时原场次结束。
 
 重启 Android 后，先查询当前安装占用中的场次。没有当前场次时，同一次登录可重新查询本机最近一场。仅在当前账号、工作区、服务地址及安装仍一致时展示。终态场次用于回看诊断，继续助播时创建新场次。
@@ -417,6 +421,7 @@ P50、P95 采用最近秩法。把有效时延从小到大排序，分别读取�
 | `GET /rooms/eligible` | Web 与 Android 商户读取当前工作区获准但尚未添加的抖音房间。每项包含 `room_key`、`allow_playback` 和 `valid_until`，有效期为 UTC 截止时刻或空值。用 `limit` 和 `cursor` 分页，响应含 `next_cursor`，审批编号保存在管理员审计中 |
 | `GET /rooms/{room_id}/audio-readiness` | Web 与 Android 商户读取本工作区房间的准备快照。返回 `room_id`、UTC `as_of`、`voice_label` 和 `faq` 与 `narration` 的 `published`／`prepared` 计数。状态为 `available`、`playback_not_authorized` 或 `voice_unavailable`，状态不可用时计数为零占位。响应不可缓存 |
 | `GET/POST /rooms` | 查看当前工作区已添加的房间及授权状态，或按 `room_key` 和 `label` 加入房间。添加时再次查询有效授权。旧客户端可传已有授权记录的内部 ID `authorization_ref`。采集地址和上游凭据由部署方配置 |
+| `POST /rooms/{room_id}/source-check` | Web 和 Android 商户显式检查本工作区已授权房间。请求体为空或 `{}`。授权仅允许观察时也可调用。响应包含 `room_id`、检查结束时间 `as_of`、`observation_seconds`、`source_probe`、`source_observation`，以及可空的 `observation`。响应不可缓存 |
 | `GET/POST /faq`、`GET/PATCH /faq/{id}`、`POST /faq/{id}/publish`、`POST /faq/{id}/withdraw` | 两端读取／创建草稿、编辑、发布和撤回。详情返回独立 `ETag`。编辑及发布状态变更使用 `If-Match`，发布和撤回用幂等键重试 |
 | `GET/POST /knowledge`、`GET/PATCH /knowledge/{id}`、`POST /knowledge/{id}/publish`、`POST /knowledge/{id}/withdraw` | 两端按房间维护商品资料。草稿和生效快照分别返回版本及到期时间。写入以 `If-Match` 防并发覆盖，创建和发布状态操作按幂等键重试 |
 | `GET/POST /narration`、`GET/PATCH /narration/{id}`、`POST /narration/{id}/publish`、`POST /narration/{id}/withdraw` | 两端按房间维护有序讲解稿、轮间等待和每日时段。`playback_window` 和 `published_playback_window` 为 `null` 或含 `start`、`end` 的对象，时间为 `HH:mm` 且起止不同。`PATCH` 传 `null` 清除草稿时段。编辑及发布状态操作使用 `If-Match`，创建与发布状态操作按幂等键重试 |
@@ -445,6 +450,8 @@ Android 场次读取和控制响应、商户与管理员的单场详情、管理
 看板快照响应包含 `as_of`、`window_start`、`window_end` 和 `sessions`，不可缓存。首次请求还返回 `summary`、`trends`、`exceptions` 及 `playback_latency`，平台总览省略后三项。分页请求只返回同一截止时间下的 `sessions`。无效游标或筛选不一致返回 `422`。
 
 开播检查中的 `room_authorization` 表示房间当前许可，`source` 表示配置类型，`timestamp` 表示值守所需来源时间配置。`worker`、`tts` 使用新鲜的进程心跳，`voice` 核对本工作区启用的默认音色，`device` 核对安装与最新 USB 上报，`narration` 核对选中的开场讲解是否已发布。影子模式或本地联调不适用的项目返回 `not_required` 或 `not_requested`。本地联调开启讲解时仍检查默认音色。请求只读取本机配置和数据库，现场评论与观众听音另行验证。
+
+弹幕接入检查中的 `source_probe` 区分在线、未开播、账号暂无房间、找不到房间、待确认、不可达、未配置和本地联调。`source_observation=received` 表示同场且时间已核实的新评论。`unverified_comment` 表示观察到评论帧且时间仍待核验。`no_comment` 表示连接已确认，但在本次窗口内没有观察到评论。连接提前关闭、房间结束或无法确认分别返回对应状态。`observation` 只含 UTC `received_at`、可空的 `source_at` 和 `fresh_comment`。单进程最多同时检查两个房间，同房两次检查开始至少间隔 15 秒，限频返回 `429 room_source_check_limited` 及建议等待秒数。
 
 修改共享设置、编辑或发布／撤回 FAQ、商品资料与讲解稿时，缺少版本条件返回 `428`。过期场次、占用冲突或陈旧代次返回 `409`。参数校验用 `422`，凭据无效用 `401`，限频用 `429`。控制请求超时后带原幂等键重试，再查询最终状态。终态场次只读，重新开场先创建新场次。
 

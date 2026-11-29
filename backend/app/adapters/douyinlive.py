@@ -87,7 +87,8 @@ def _numeric_id(value: object) -> str | None:
 class DouyinLiveAdapter:
     def __init__(self, http_base_url: str, ws_base_url: str, api_key: str, *,
                  timestamp_unit: str | None = None, timestamp_field: str = "common.createTime",
-                 http_transport: httpx.AsyncBaseTransport | None = None, timeout_seconds: float = 5.0):
+                 http_transport: httpx.AsyncBaseTransport | None = None, timeout_seconds: float = 5.0,
+                 close_timeout_seconds: float | None = None):
         self.http_base_url = _fixed_base(http_base_url, ("http", "https"))
         websocket_base = _fixed_base(ws_base_url, ("ws", "wss"))
         self.ws_base_url = websocket_base if websocket_base.endswith("/ws") else websocket_base + "/ws"
@@ -95,13 +96,14 @@ class DouyinLiveAdapter:
             raise ValueError("A downstream douyinLive API key is required")
         if timestamp_unit not in (None, "seconds", "milliseconds") or timestamp_field not in ("common.createTime", "eventTime"):
             raise ValueError("Unsupported douyinLive timestamp contract")
-        if timeout_seconds <= 0:
+        if timeout_seconds <= 0 or (close_timeout_seconds is not None and close_timeout_seconds <= 0):
             raise ValueError("douyinLive timeout must be positive")
         self._headers = {"Authorization": f"Bearer {api_key.strip()}"}
         self._timestamp_unit = timestamp_unit
         self._timestamp_field = timestamp_field
         self._transport = http_transport
         self._timeout = timeout_seconds
+        self._close_timeout = timeout_seconds if close_timeout_seconds is None else close_timeout_seconds
 
     async def probe(self, live_id: str) -> RoomProbe:
         live_id = _room_key(live_id)
@@ -194,7 +196,7 @@ class DouyinLiveAdapter:
         boundary_lost = False
         try:
             async with connect(f"{self.ws_base_url}/{live_id}", additional_headers=self._headers,
-                               open_timeout=self._timeout, close_timeout=self._timeout,
+                               open_timeout=self._timeout, close_timeout=self._close_timeout,
                                max_size=MAX_FRAME_BYTES, proxy=None) as stream:
                 async for raw in stream:
                     event = self.parse_frame(raw, live_id, confirmed_platform_session_id=confirmed_platform_session_id,
