@@ -11,6 +11,22 @@ internal fun sceneStartCheckAllowed(status: String, control: SceneCheckControl?,
     SceneCheckControl.RESUME -> status == "paused" && !transferWaiting
 }
 
+private val activatingSceneStates = setOf("starting", "active")
+
+internal fun sceneActivationOutcomeUnknown(action: String, httpStatus: Int?): Boolean =
+    (action == "start" || action == "resume") && (httpStatus == null || httpStatus == 408 || httpStatus in 500..599)
+
+internal fun localPlaybackRecovery(mode: String, phase: String, armed: Boolean): String? =
+    if (mode == "attended" && phase in activatingSceneStates && !armed) {
+        "先点「暂停助播」，核对设备后，再点「恢复助播」并确认。"
+    } else null
+
+internal fun sceneActivationResultMayArm(requested: LocalSceneIdentity, generation: Long,
+                                        result: LocalSceneIdentity, resultGeneration: Long, mode: String): Boolean =
+    requested.id.isNotEmpty() && requested.id == result.id && sceneUsesLocalDevice(requested.deviceId, result.deviceId) &&
+        generation in 0 until Long.MAX_VALUE && resultGeneration == generation + 1 &&
+        mode == "attended" && result.status in activatingSceneStates
+
 internal data class SceneRecoveryGuidance(val reason: String, val check: String)
 
 private const val CHECK_SOURCE = "在抖音核对所选房间的直播状态，请管理员检查评论源连接。"

@@ -11,6 +11,7 @@ from starlette.websockets import WebSocketDisconnect
 from app import accounts, runtime, runtime_stream, security
 from app.config import Settings
 from app.main import create_app
+from app.runtime_models import LiveSession, PlaybackTask
 
 PREFIX = "/api/v1/live"
 
@@ -238,3 +239,109 @@ def test_android_attended_scene_crosses_former_entitlement_cutoff(tmp_path, monk
         view = data(send(client, "GET", scene_path, renewed["access_token"]))
         assert (view["status"], view["status_reason_code"]) == ("paused", "device_disconnected")
         assert view["generation"] > original_identity["generation"]
+
+
+def test_committed_control_response_loss_requires_fresh_pause_and_resume(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZBZS_MEDIA_DIR", str(tmp_path / "media"))
+    app = create_app(Settings(
+        dev_mode=True, database_url="sqlite+pysqlite:///" + (tmp_path / "lost-control.sqlite3").as_posix(),
+        signing_key="test-signing-key-with-at-least-thirty-two-bytes",
+        bootstrap_admin_username="platform-admin", bootstrap_admin_password="test-only-admin-password",
+        demo_grants=True, fixture_source=True,
+    ))
+    discarded_statuses = []
+
+    async def transport(scope, receive, respond):
+        if scope["type"] == "http" and b"x-discard-control-response" in dict(scope["headers"]):
+            async def discard(message):
+                if message["type"] == "http.response.start":
+                    discarded_statuses.append(message["status"])
+
+            await app(scope, receive, discard)
+            raise ConnectionError("committed control response discarded")
+        await app(scope, receive, respond)
+
+    with TestClient(transport) as client:
+        admin = login(client, "platform-admin", "test-only-admin-password", "web")
+        account = data(send(client, "POST", "/admin/users", admin, {
+            "username": "loss-merchant", "workspace_name": "场控结果联调", "valid_until": "2099-12-31",
+        }), 201)
+        android = login(client, account["username"], account["initial_password"], "android")
+        room = data(send(client, "POST", "/rooms", android, {"room_key": "demo-room", "label": "联调房间"}), 201)
+        question = "可以折叠吗"
+        draft = send(client, "POST", "/faq", android, {"room_id": room["id"], "question": question, "answer": "可以折叠。"})
+        faq = data(draft, 201)
+        data(send(client, "POST", f"/faq/{faq['id']}/publish", android, etag=draft.headers["ETag"]))
+        device = data(send(client, "POST", "/app/installations", android, {
+            "installation_id": str(uuid4()), "label": "场控 Android",
+        }), 201)
+        token = data(send(client, "POST", f"/app/installations/{device['id']}/token", android))["device_token"]
+        scene = data(send(client, "POST", "/app/sessions", android, {
+            "room_id": room["id"], "device_id": device["id"], "mode": "attended",
+        }), 201)
+        path = f"/app/sessions/{scene['id']}"
+        readiness = f"/app/rooms/{room['id']}/start-readiness?mode=attended&device_id={device['id']}"
+        old_tasks = set()
+        old_leases = set()
+
+        def control(action, generation, *, key=None):
+            return send(client, "POST", path + "/controls", android,
+                        {"action": action, "expected_generation": generation}, key=key)
+
+        with client.websocket_connect(PREFIX + "/devices/stream", headers={"Authorization": f"Bearer {token}"}) as stream:
+            usb = {"usb_ready": True, "route": "USB"}
+            stream.send_json({"v": 1, "type": "hello", "payload": usb})
+            assert stream.receive_json()["payload"]["status"] == "idle"
+            for action, before, status_code in (("start", 0, 202), ("resume", 2, 200)):
+                lost_key = f"lost-{action}"
+                with pytest.raises(ConnectionError, match="committed control response discarded"):
+                    client.post(PREFIX + path + "/controls", headers={
+                        "Authorization": f"Bearer {android}", "Idempotency-Key": lost_key,
+                        "X-Discard-Control-Response": "1",
+                    }, json={"action": action, "expected_generation": before})
+                assert discarded_statuses[-1] == status_code
+                found = data(send(client, "GET", path, android))
+                assert (found["id"], found["device_id"], found["status"], found["generation"]) == (
+                    scene["id"], device["id"], "active", before + 1,
+                )
+                sync = stream.receive_json()
+                assert sync["type"] == "sync" and sync["lease_id"] and sync["lease_id"] not in old_leases
+                old_leases.add(sync["lease_id"])
+                fresh = data(send(client, "POST", path + "/fixture-comments", android, {"text": question}))
+                task = stream.receive_json()
+                assert (task["type"], task["task_id"], task["generation"], task["lease_id"]) == (
+                    "play", fresh["task_id"], found["generation"], sync["lease_id"],
+                )
+                old_tasks.add(task["task_id"])
+                media = f"/devices/media/{task['payload']['media_id']}?task_id={task['task_id']}"
+                assert send(client, "GET", media, token).status_code == 200
+
+                stale = control("pause", before)
+                assert stale.status_code == 409 and stale.json()["error"]["code"] == "generation_conflict"
+                assert stale.json()["error"]["details"]["current_generation"] == found["generation"]
+                paused = data(control("pause", found["generation"]))
+                assert (paused["status"], paused["generation"]) == ("paused", before + 2)
+                cancelled = stream.receive_json()
+                assert (cancelled["type"], cancelled["generation"], cancelled["lease_id"]) == ("cancel", before + 2, None)
+                assert send(client, "GET", media, token).status_code == 404
+                replayed = data(control(action, before, key=lost_key), status_code)
+                assert (replayed["status"], replayed["generation"]) == ("paused", before + 2)
+                with app.state.session_factory() as db:
+                    row = db.get(LiveSession, scene["id"])
+                    assert row.lease_id is None and row.lease_expires_at is None
+                    assert all(db.get(PlaybackTask, task_id).status == "stopped" for task_id in old_tasks)
+                stream.send_json({"v": 1, "type": "heartbeat", "payload": usb})
+                assert stream.receive_json()["type"] == "heartbeat_ack"
+                assert data(send(client, "GET", readiness, android))["checks"]["device"] == "usb_ready"
+
+            resumed = data(control("resume", paused["generation"]))
+            assert (resumed["status"], resumed["generation"]) == ("active", paused["generation"] + 1)
+            sync = stream.receive_json()
+            assert sync["type"] == "sync" and sync["lease_id"] and sync["lease_id"] not in old_leases
+            assert data(send(client, "GET", path, android))["playback"]["pending_tasks"] == 0
+            new = data(send(client, "POST", path + "/fixture-comments", android, {"text": question}))
+            delivery = stream.receive_json()
+            assert (delivery["type"], delivery["task_id"], delivery["generation"]) == (
+                "play", new["task_id"], resumed["generation"],
+            )
+            assert delivery["task_id"] not in old_tasks

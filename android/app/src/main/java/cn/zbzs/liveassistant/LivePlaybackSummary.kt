@@ -23,7 +23,7 @@ internal fun livePlaybackText(
     val inactive = when (phase) {
         "active" -> null
         "ready" -> "等待开场"
-        "starting" -> "开场确认中"
+        "starting" -> if (mode == "attended" && !armed) "开场确认中 · 本机未启用送音" else "开场确认中"
         "paused" -> "场次已暂停"
         "stopping" -> "场次正在结束"
         "ended" -> "场次已结束"
@@ -35,7 +35,7 @@ internal fun livePlaybackText(
     if (mode == "shadow") return LivePlaybackText("影子观察不送音")
     if (mode != "attended") return LivePlaybackText("场次播报模式未确认")
     if (!online) return LivePlaybackText("设备通道未连接")
-    if (!armed) return LivePlaybackText("等待本机开始或恢复")
+    if (!armed) return LivePlaybackText("本机未启用送音")
     if (snapshot == null || !snapshot.available || requestAgeMs == null || requestAgeMs !in 0L..SNAPSHOT_MAX_AGE_MS) {
         return LivePlaybackText("播报状态暂不可确认")
     }

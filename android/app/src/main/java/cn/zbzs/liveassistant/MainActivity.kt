@@ -155,10 +155,13 @@ class MainActivity : Activity() {
                         if (result.isSuccess) foregroundAuth.sceneAuthenticated(scope, visit, SystemClock.elapsedRealtime())
                         if (busy || session !== available || requestEpoch != liveViewEpoch) return@post
                         result.onSuccess { updated ->
-                            val changed = available.text("status") != updated.text("status") ||
+                            val sceneChanged = available.text("status") != updated.text("status") ||
+                                available.optLong("generation") != updated.optLong("generation")
+                            val changed = sceneChanged ||
                                 available.optBoolean("narration_enabled") != updated.optBoolean("narration_enabled") ||
                                 awaitingDeviceTransfer(available) != awaitingDeviceTransfer(updated)
                             val accepted = acceptSession(updated, requestedAt)
+                            if (accepted && sceneChanged && failure == ACTIVATION_OUTCOME_UNKNOWN) failure = ""
                             if (changed || !accepted) render() else updateStatus()
                             refreshComments()
                         }.onFailure { error ->
@@ -1683,22 +1686,28 @@ class MainActivity : Activity() {
 
     private fun createAndStart(room: String, mode: String, narrationEnabled: Boolean) {
         if (showRevokedInstallation()) return
+        val scope = api.loginScope ?: return
         if (pendingTransfer != null) {
             failure = "请先核对上次换机结果。"
             render()
             return
         }
+        val knownDevice = deviceId
         val startedAtEpoch = PlaybackStatus.stopVersion.get()
         val signature = "$room:$mode:$narrationEnabled"
         val key = createSessionKey?.takeIf { it.signature == signature }?.value
             ?: UUID.randomUUID().toString().also { createSessionKey = ActionKey(signature, it) }
         submit({
-            val id = deviceId.ifEmpty { api.registerInstallation() }
+            val id = knownDevice.ifEmpty { api.registerInstallation(scope) }
             val created = api.call("POST", "app/sessions",
                 json("room_id" to room, "mode" to mode, "device_id" to id, "narration_enabled" to narrationEnabled),
-                idempotencyKey = key).data
+                idempotencyKey = key, expectedScope = scope).data
             id to created
         }) { (id, created) ->
+            if (!api.isCurrent(scope) || deviceId != knownDevice) {
+                render()
+                return@submit
+            }
             deviceId = id
             createSessionKey = null
             selectedNarration = false
@@ -1712,44 +1721,60 @@ class MainActivity : Activity() {
     }
 
     private fun issue(action: String, localStop: Boolean = false, armAfter: Boolean = false) {
+        val scope = api.loginScope ?: return
         val current = session ?: return
-        if (!sceneIdentity(current).maySendControls()) return
+        val requested = sceneIdentity(current)
+        if (!requested.maySendControls()) return
         val localId = deviceId
-        if (!sceneUsesLocalDevice(localId, current.text("device_id"))) {
+        if (!sceneUsesLocalDevice(localId, requested.deviceId)) {
             releaseLocalScene()
             render()
             return
         }
-        val startedAtEpoch = PlaybackStatus.stopVersion.get()
-        if (localStop) {
+        val armAttended = armAfter && current.text("mode") == "attended"
+        if (localStop || armAttended) {
             PlaybackService.disarm(this)
             usb.stop()
         }
-        val signature = "${current.text("id")}:${current.optLong("generation")}:$action"
+        val startedAtEpoch = PlaybackStatus.stopVersion.get()
+        val scenePath = "app/sessions/${requested.id}"
+        val generation = current.optLong("generation", -1L)
+        val signature = "${requested.id}:$generation:$action"
         val key = currentActionKey?.takeIf { it.signature == signature }?.value
             ?: UUID.randomUUID().toString().also { currentActionKey = ActionKey(signature, it) }
         submit({
             try {
-                api.call("POST", "app/sessions/${current.text("id")}/controls",
-                    json("action" to action, "expected_generation" to current.optLong("generation")),
-                    idempotencyKey = key).data
-            } catch (error: ApiError) {
-                if (error.status != 409) throw error
-                if (error.code == "session_controller_changed") {
-                    throw SessionConflict(JSONObject(), error.message.orEmpty(), error.code)
+                api.call("POST", "$scenePath/controls", json("action" to action, "expected_generation" to generation),
+                    idempotencyKey = key, expectedScope = scope).data
+            } catch (error: IOException) {
+                val status = (error as? ApiError)?.status
+                if (error is ApiError && status == 409) {
+                    val latest = if (error.code == "session_controller_changed") JSONObject() else
+                        api.call("GET", scenePath, expectedScope = scope).data
+                    throw SessionConflict(latest, error.message.orEmpty(), error.code, scope, requested.id)
                 }
-                val latest = api.call("GET", "app/sessions/${current.text("id")}").data
-                throw SessionConflict(latest, error.message.orEmpty(), error.code)
+                if (sceneActivationOutcomeUnknown(action, status)) throw ActivationOutcomeUnknown(scope, requested.id)
+                throw error
             }
         }) { result ->
+            val currentScene = session
+            if (!api.isCurrent(scope) || deviceId != localId || currentScene == null ||
+                currentScene.text("id") != requested.id || currentScene.text("device_id") != localId ||
+                result.text("id") != requested.id) {
+                render()
+                return@submit
+            }
             currentActionKey = null
+            val requestedGenerationIsCurrent = currentScene.optLong("generation", -1L) == generation
             val accepted = acceptSession(result)
             if (accepted) when (action) {
                 "narration_on" -> notice = "已开启空闲讲解"
                 "narration_off" -> notice = "已关闭空闲讲解，正在播的这一句会播完。"
             }
-            if (accepted && armAfter && deviceId == localId && startedAtEpoch == PlaybackStatus.stopVersion.get() &&
-                result.text("mode") == "attended" && result.text("status") in listOf("active", "starting") &&
+            if (accepted && armAttended && requestedGenerationIsCurrent && api.isCurrent(scope) && deviceId == localId &&
+                startedAtEpoch == PlaybackStatus.stopVersion.get() &&
+                sceneActivationResultMayArm(requested, generation, sceneIdentity(result), result.optLong("generation", -1L),
+                    result.text("mode")) &&
                 PlaybackStatus.connected && verifiedUsb()) {
                 PlaybackService.start(this, localId, armVersion = startedAtEpoch)
             }
@@ -1797,6 +1822,7 @@ class MainActivity : Activity() {
 
     private fun releaseLocalScene(message: String = "场次已由其他设备或登录会话接管，本机已退出场控。") {
         PlaybackService.disarm(this)
+        if (failure == ACTIVATION_OUTCOME_UNKNOWN) failure = ""
         session = null
         api.lastSessionId = ""
         livePlayback = null
@@ -2622,11 +2648,15 @@ class MainActivity : Activity() {
             "interrupted" -> "场次中断"
             else -> "尚未创建场次"
         }
-        val recovery = active?.let { sceneRecoveryGuidance(it.text("status"), it.text("status_reason_code")) }
+        val recovery = active?.let {
+            localPlaybackRecovery(it.text("mode"), it.text("status"), PlaybackStatus.armed)
+                ?: sceneRecoveryGuidance(it.text("status"), it.text("status_reason_code"))?.let { guidance ->
+                    "原因  ${guidance.reason}\n核对  ${guidance.check}"
+                }
+        }.orEmpty()
         sessionRecovery?.apply {
-            visibility = if (recovery == null) View.GONE else View.VISIBLE
-            val message = recovery?.let { "原因  ${it.reason}\n核对  ${it.check}" }.orEmpty()
-            if (text.toString() != message) text = message
+            visibility = if (recovery.isEmpty()) View.GONE else View.VISIBLE
+            if (text.toString() != recovery) text = recovery
         }
         refreshDiagnosticControls?.invoke()
     }
@@ -2682,12 +2712,24 @@ class MainActivity : Activity() {
     }
 
     private fun handleError(error: Throwable) {
+        if (error is ActivationOutcomeUnknown) {
+            val current = session
+            if (current != null && api.isCurrent(error.scope) && current.text("id") == error.sceneId) {
+                if (current.text("mode") == "attended" && sceneUsesLocalDevice(deviceId, current.text("device_id"))) {
+                    PlaybackService.disarm(this)
+                    usb.stop()
+                }
+                failure = ACTIVATION_OUTCOME_UNKNOWN
+            }
+            return
+        }
         if (error is ApiError && error.installationRevoked) {
             PlaybackService.stop(this)
             clearRevokedLocalScene()
             return
         }
         if (error is SessionConflict) {
+            if (!api.isCurrent(error.scope) || session?.text("id") != error.sceneId) return
             if (error.code == "session_controller_changed") {
                 releaseLocalScene()
                 return
@@ -2891,12 +2933,15 @@ class MainActivity : Activity() {
     }
     private data class DeviceTransferRequest(val sceneId: String, val roomLabel: String, val deviceId: String,
                                              val generation: Long, val key: String)
-    private class SessionConflict(val latest: JSONObject, message: String, val code: String) : IOException(message)
+    private class SessionConflict(val latest: JSONObject, message: String, val code: String, val scope: LoginScope,
+                                  val sceneId: String) : IOException(message)
+    private class ActivationOutcomeUnknown(val scope: LoginScope, val sceneId: String) : IOException(ACTIVATION_OUTCOME_UNKNOWN)
     private class FactConflict : IOException()
     private class NarrationConflict : IOException()
     private class ModelModeConflict : IOException()
 
     companion object {
+        private const val ACTIVATION_OUTCOME_UNKNOWN = "启动或恢复结果待核对。请查看场次状态后再操作。"
         private const val TRANSFER_WAIT_MESSAGE = "旧设备停声保护期尚未结束，请等待场次状态更新。"
         private const val NOTIFICATION_PERMISSION = 41
         private const val RECORD_PERMISSION = 42

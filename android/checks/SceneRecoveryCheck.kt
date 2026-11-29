@@ -25,5 +25,27 @@ fun main() {
     check(sceneStartCheckAllowed("paused", null, transferWaiting = true))
     check(!sceneStartCheckAllowed("ended", SceneCheckControl.RESUME, transferWaiting = false))
     check(!sceneStartCheckAllowed("starting", null, transferWaiting = false))
+    for (status in listOf(null, 408, 500, 502, 599)) check(sceneActivationOutcomeUnknown("start", status))
+    check(sceneActivationOutcomeUnknown("resume", 408))
+    for (status in listOf(400, 401, 403, 409, 422, 429)) check(!sceneActivationOutcomeUnknown("resume", status))
+    check(!sceneActivationOutcomeUnknown("pause", null))
+    check(localPlaybackRecovery("attended", "starting", armed = false)?.contains("暂停助播") == true)
+    check(localPlaybackRecovery("attended", "active", armed = false)?.contains("「恢复助播」并确认") == true)
+    check(localPlaybackRecovery("attended", "active", armed = true) == null)
+    for (status in listOf("ready", "paused", "stopping", "ended")) {
+        check(localPlaybackRecovery("attended", status, armed = false) == null)
+    }
+    check(localPlaybackRecovery("shadow", "active", armed = false) == null)
+
+    val selected = LocalSceneIdentity("scene", "device", "douyinlive", "paused")
+    val returned = selected.copy(status = "starting")
+    check(sceneActivationResultMayArm(selected, 3, returned, 4, "attended"))
+    check(sceneActivationResultMayArm(selected, 3, returned.copy(status = "active"), 4, "attended"))
+    check(!sceneActivationResultMayArm(selected, 3, returned, 3, "attended"))
+    check(!sceneActivationResultMayArm(selected, 3, returned, 5, "attended"))
+    check(!sceneActivationResultMayArm(selected, 3, returned.copy(id = "other"), 4, "attended"))
+    check(!sceneActivationResultMayArm(selected, 3, returned.copy(deviceId = "other"), 4, "attended"))
+    check(!sceneActivationResultMayArm(selected, 3, returned.copy(status = "paused"), 4, "attended"))
+    check(!sceneActivationResultMayArm(selected, 3, returned, 4, "shadow"))
     println("Scene recovery checks passed.")
 }
