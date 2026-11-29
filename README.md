@@ -249,6 +249,10 @@ Remove-Variable localAdminPassword
 
 可单独指定其中一个期限。清理保留场次、任务、回执、统计和评论的决策依据。已到期的终态语音按记录和文件时间核对后删除。需要处理陈旧且无任务的临时文件时，显式加 `--orphan-tmp`，并保留 `--media-hours`。
 
+### 备份与恢复
+
+按[试点备份与恢复手册](docs/backup-restore.zh-CN.md)在停写窗口备份 PostgreSQL 和私有 WAV。恢复到独立数据库和新媒体目录，校验文件并处理旧会话后，再从隔离入口验收。
+
 ## 定向验证
 
 ```powershell

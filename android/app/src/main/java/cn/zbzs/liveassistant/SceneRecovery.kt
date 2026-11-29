@@ -52,6 +52,7 @@ private val sceneRecoveryReasons = mapOf(
     "user_paused" to SceneRecoveryGuidance("操作员暂停助播", "确认可以继续助播后，打开开播检查，再手动恢复。"),
     "manual_takeover" to SceneRecoveryGuidance("已由人工接管", "确认人工接管结束，核对直播间与设备状态后再手动恢复。"),
     "user_stopped" to SceneRecoveryGuidance("操作员发起结束助播", "如需继续，先核对抖音直播状态，再准备新的助播场次。"),
+    "backup_restored" to SceneRecoveryGuidance("系统从备份恢复，本场已中断", "在商户网页查看原场次记录。如需继续，请核对抖音直播间和设备，再手动启动新的助播场次。"),
     "device_transferred" to SceneRecoveryGuidance("场次已转到本机", "确认旧设备已停止送音，保护期结束后检查本机 USB 并手动恢复。"),
     "lease_expired" to SceneRecoveryGuidance("设备播报租约已过期", CHECK_DEVICE),
     "device_reconnected" to SceneRecoveryGuidance("设备通道已重连", CHECK_DEVICE),

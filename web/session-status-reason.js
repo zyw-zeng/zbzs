@@ -12,6 +12,7 @@ const labels = {
   manual_takeover: '用户已接管播报',
   user_stopped: '用户主动结束',
   device_transferred: '同场更换 Android 设备',
+  backup_restored: '系统从备份恢复，本场已中断',
   device_disconnected: '设备已断开',
   device_heartbeat_timeout: '设备心跳超时',
   device_reconnected: '设备通道已重新连接',

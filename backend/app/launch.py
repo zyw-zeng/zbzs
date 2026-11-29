@@ -22,7 +22,7 @@ from .worker_health import WORKER_STALE_AFTER
 
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
-TOOLS = ("preflight", "provision", "retention", "prewarm_faq", "prewarm_narration", "notify_operations")
+TOOLS = ("preflight", "provision", "retention", "prewarm_faq", "prewarm_narration", "notify_operations", "prepare_restore")
 PROCESS_POLL_INTERVAL = 0.25
 # Leave the previous worker's five-second source leases time to expire.
 WORKER_RESTART_INITIAL_DELAY = 6.0
