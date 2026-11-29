@@ -311,19 +311,25 @@ export async function showSessionDetail(api, id, roomName, { admin = false, task
   const detailView = el('div', { class: 'stack' }, el('div', { class: 'actions' }, refreshDetail), error, body,
     commentReview && commentReview.element, listenerChecks.element);
   showDialog(roomName || '场次详情', detailView);
+  const modal = detailView.closest('dialog');
+  const isOpen = () => modal.open && modal.contains(detailView);
   if (commentReview) commentReview.mount();
   listenerChecks.mount();
   let shown = false;
 
   async function readDetail() {
-    if (refreshDetail.disabled) return;
+    if (refreshDetail.disabled || !isOpen()) return;
+    const controller = new AbortController();
+    const requestSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(reportReadDeadline)]);
+    const cancelOnClose = () => { if (!isOpen()) controller.abort(); };
+    modal.addEventListener('close', cancelOnClose);
     refreshDetail.disabled = true;
     refreshDetail.textContent = '读取中…';
     error.hidden = true;
     if (!shown) body.replaceChildren(empty('正在读取场次…'));
     try {
-      const { data } = await api(endpoint);
-      if (!detailView.closest('dialog')?.open) return;
+      const { data } = await api(endpoint, { signal: requestSignal });
+      if (!isOpen()) return;
       const incidents = data.incidents || [];
       const reason = sessionStatusReason(data);
       const stopEvidence = sceneStopEvidence(data);
@@ -349,13 +355,17 @@ export async function showSessionDetail(api, id, roomName, { admin = false, task
       if (!shown && taskId && data.id === id) listenerChecks.openTask(taskId);
       shown = true;
     } catch (failure) {
-      if (detailView.closest('dialog')?.open && failure.name !== 'AbortError') {
+      const readError = requestSignal.reason ?? failure;
+      if (isOpen() && readError.name !== 'AbortError') {
         if (!shown) body.replaceChildren();
         else if (!admin) playbackWarning.hidden = false;
-        error.textContent = message(failure);
+        error.textContent = readError.name === 'TimeoutError'
+          ? (shown ? '读取场次详情超时，仍显示上次成功结果。' : '读取场次详情超时，请重试。')
+          : message(readError);
         error.hidden = false;
       }
     } finally {
+      modal.removeEventListener('close', cancelOnClose);
       refreshDetail.disabled = false;
       refreshDetail.textContent = '刷新详情';
     }
