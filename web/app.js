@@ -142,6 +142,7 @@ async function render() {
         audioRoomId: uuidPattern.test(audioRoomId) ? audioRoomId.toLowerCase() : '' });
     else await renderReports(content, scoped, user.role === 'platform_admin' ? 'admin' : 'merchant', {
       overview: path === '/admin', userId: search.get('user_id') || '',
+      account: user,
       sessionId: path === '/merchant/reports' && uuidPattern.test(sessionId) ? sessionId.toLowerCase() : '',
       taskId: uuidPattern.test(taskId) ? taskId.toLowerCase() : '',
       signal: controller.signal,

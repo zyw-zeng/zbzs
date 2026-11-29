@@ -23,6 +23,8 @@ const timeFormat = new Intl.DateTimeFormat('zh-CN', {
   hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
 });
 const maxDelay = 2_147_483_647;
+const saveDeadlineMs = 15_000;
+const attemptsByAccount = new WeakMap();
 
 function time(value) {
   if (typeof value !== 'string') return '—';
@@ -64,7 +66,7 @@ function observation(entry, admin) {
     !admin && check.note && el('div', {}, `备注：${check.note}`));
 }
 
-export function listenerChecksPanel(api, path, sessionId, { admin }) {
+export function listenerChecksPanel(api, path, sessionId, { admin, account }) {
   const endpoint = `${path}/listener-checks`;
   const taskInput = el('input', { name: 'task_id', type: 'search', maxlength: 36, autocomplete: 'off' });
   const list = el('div', { class: 'stack' });
@@ -84,6 +86,7 @@ export function listenerChecksPanel(api, path, sessionId, { admin }) {
   const delay = el('input', { name: 'delay_ms', type: 'number', min: 0, max: maxDelay, step: 1 });
   const device = el('input', { name: 'device_label', maxlength: 64 });
   const note = el('textarea', { name: 'note', rows: 3, maxlength: 240 });
+  const writeInputs = [result, observedAt, delay, device, note];
   const selectedLabel = el('p', { class: 'muted small decision-text' });
   const writeError = errorArea();
   const draftNotice = el('p', { class: 'notice warning', role: 'status', tabindex: -1, hidden: true },
@@ -108,7 +111,10 @@ export function listenerChecksPanel(api, path, sessionId, { admin }) {
   let activeRead;
   let activeWrite;
   let activeExport;
-  const writeKeys = new Map();
+  const writeAttempts = (account && attemptsByAccount.get(account)) || new Map();
+  if (account && !admin) attemptsByAccount.set(account, writeAttempts);
+  const attemptKey = (taskId) => `${sessionId}/${taskId}`;
+  const pendingWrite = () => writeAttempts.get(attemptKey(selectedTask));
 
   const attached = () => element.isConnected && Boolean(element.closest('dialog')?.open);
   taskInput.addEventListener('input', cancelExport);
@@ -127,16 +133,35 @@ export function listenerChecksPanel(api, path, sessionId, { admin }) {
     selectedLabel.textContent = `${entry.kind === 'narration' ? '讲解' : '回复'} · ${entry.task_id}`;
     savedStatus.hidden = true;
     editor.hidden = false;
-    result.focus();
+    const attempt = pendingWrite();
+    if (attempt) {
+      writeInputs.forEach((input, index) => { input.value = attempt.values[index]; });
+      showPendingWrite();
+    }
+    updateWriteControls();
+    (attempt ? save : result).focus();
   }
 
   function closeEditor() {
     selectedTask = null;
     editor.reset();
-    delay.disabled = false;
     editor.hidden = true;
     writeError.hidden = true;
     draftNotice.hidden = true;
+    updateWriteControls();
+  }
+
+  function showPendingWrite() {
+    showError(writeError, new Error('听音登记结果待核对。请按原填写核对上次结果。'));
+  }
+
+  function updateWriteControls() {
+    const writing = Boolean(activeWrite);
+    const verifying = Boolean(pendingWrite());
+    for (const input of writeInputs) input.disabled = writing || verifying;
+    delay.disabled ||= result.value === 'not_audible';
+    save.disabled = cancel.disabled = writing;
+    save.textContent = writing ? '正在保存…' : verifying ? '核对上次登记结果' : '保存听音登记';
   }
 
   function cancelExport() {
@@ -221,7 +246,8 @@ export function listenerChecksPanel(api, path, sessionId, { admin }) {
             && el('div', { class: 'muted small' }, `任务状态 · ${serviceTaskStates[entry.status]}`),
           el('div', { class: 'muted small' }, entry.task_id)),
         time(entry.dispatched_at), terminalReceipt(entry), observation(entry, admin),
-        el('div', { class: 'actions' }, !admin && button('登记听音', () => select(entry), 'btn-small'), exportButton(entry.task_id)),
+        el('div', { class: 'actions' }, !admin && button(writeAttempts.has(attemptKey(entry.task_id)) ? '核对上次登记' : '登记听音',
+          () => select(entry), 'btn-small'), exportButton(entry.task_id)),
       ])) : empty(taskId ? '未找到该任务。' : '本场暂无已下发的回复或讲解。'));
     } catch (error) {
       if (!isCurrent() || error.name === 'AbortError') return;
@@ -240,42 +266,50 @@ export function listenerChecksPanel(api, path, sessionId, { admin }) {
   async function saveEntry(event) {
     event.preventDefault();
     if (!attached() || activeWrite || !selectedTask) return;
-    const payload = { task_id: selectedTask, result: result.value };
-    if (observedAt.value) {
-      const observedDate = new Date(`${observedAt.value}+08:00`);
-      if (!Number.isFinite(+observedDate)) {
-        showError(writeError, new Error('请核对实测时间。'));
-        return;
+    const identity = attemptKey(selectedTask);
+    let attempt = pendingWrite();
+    if (!attempt) {
+      const payload = { task_id: selectedTask, result: result.value };
+      if (observedAt.value) {
+        const observedDate = new Date(`${observedAt.value}+08:00`);
+        if (!Number.isFinite(+observedDate)) {
+          showError(writeError, new Error('请核对实测时间。'));
+          return;
+        }
+        payload.observed_at = observedDate.toISOString();
       }
-      payload.observed_at = observedDate.toISOString();
+      if (result.value !== 'not_audible' && delay.value !== '') payload.delay_ms = delay.valueAsNumber;
+      if (device.value.trim()) payload.device_label = device.value.trim();
+      if (note.value.trim()) payload.note = note.value.trim();
+      attempt = { payload, key: idempotencyKey(), values: writeInputs.map((input) => input.value) };
+      writeAttempts.set(identity, attempt);
     }
-    if (result.value !== 'not_audible' && delay.value !== '') payload.delay_ms = delay.valueAsNumber;
-    if (device.value.trim()) payload.device_label = device.value.trim();
-    if (note.value.trim()) payload.note = note.value.trim();
-    const fingerprint = JSON.stringify(payload);
-    const key = writeKeys.get(fingerprint) || idempotencyKey();
-    writeKeys.set(fingerprint, key);
+    const forgetAttempt = () => { if (writeAttempts.get(identity) === attempt) writeAttempts.delete(identity); };
     const request = new AbortController();
+    const signal = AbortSignal.any([request.signal, AbortSignal.timeout(saveDeadlineMs)]);
     activeWrite = request;
     writeError.hidden = true;
-    for (const input of editor.elements) input.disabled = true;
-    save.textContent = '正在保存…';
+    updateWriteControls();
     try {
-      await api(endpoint, { method: 'POST', body: payload, signal: request.signal, headers: { 'Idempotency-Key': key } });
-      writeKeys.delete(fingerprint);
+      const { data } = await api(endpoint, { method: 'POST', body: attempt.payload, signal, headers: { 'Idempotency-Key': attempt.key } });
+      if (!data?.id || data.task_id !== attempt.payload.task_id) throw new Error('无法核对听音登记回包。');
+      forgetAttempt();
       if (!attached()) return;
       closeEditor();
       savedStatus.textContent = '已登记听音结果。';
       savedStatus.hidden = false;
       load(lookUpTask, { force: true });
     } catch (error) {
-      if (error.code === 'idempotency_conflict') writeKeys.delete(fingerprint);
-      if (attached() && error.name !== 'AbortError') showError(writeError, error);
+      const failure = signal.reason ?? error;
+      const rejected = failure.status >= 400 && failure.status < 500 && failure.status !== 408;
+      if (rejected) forgetAttempt();
+      if (attached() && failure.name !== 'AbortError') {
+        if (rejected) showError(writeError, failure);
+        else showPendingWrite();
+      }
     } finally {
       activeWrite = null;
-      for (const input of editor.elements) input.disabled = false;
-      delay.disabled = result.value === 'not_audible';
-      save.textContent = '保存听音登记';
+      updateWriteControls();
     }
   }
 

@@ -295,10 +295,10 @@ function sceneStopEvidence(scene) {
   return scene.started_at ? '暂无设备停声确认记录' : null;
 }
 
-export async function showSessionDetail(api, id, roomName, { admin = false, taskId = '' } = {}) {
+export async function showSessionDetail(api, id, roomName, { admin = false, taskId = '', account } = {}) {
   const prefix = admin ? '/admin/analytics' : '/reports';
   const endpoint = `${prefix}/sessions/${encodeURIComponent(id)}`;
-  const listenerChecks = listenerChecksPanel(api, endpoint, id, { admin });
+  const listenerChecks = listenerChecksPanel(api, endpoint, id, { admin, account });
   const commentReview = !admin && commentReviewPanel(api, endpoint, id);
   const refreshDetail = button('刷新详情', () => {
     listenerChecks.refreshIfOpen();
@@ -374,9 +374,10 @@ export async function showSessionDetail(api, id, roomName, { admin = false, task
   await readDetail();
 }
 
-export async function renderReports(container, api, mode, { overview = false, userId = '', sessionId = '', taskId = '', signal } = {}) {
+export async function renderReports(container, api, mode, { overview = false, userId = '', sessionId = '', taskId = '', account, signal } = {}) {
   const admin = mode === 'admin';
   const prefix = admin ? '/admin/analytics' : '/reports';
+  const openScene = (id, roomName, selectedTask = '') => showSessionDetail(api, id, roomName, { admin, taskId: selectedTask, account });
   const range = el('select', { name: 'range_days' }, options([['7', '近 7 天'], ['30', '近 30 天']], 7));
   const scope = el('select', { name: admin ? 'user_id' : 'room_id', disabled: true }, options([['', '正在读取…']], ''));
   const source = el('select', { name: 'source' }, options([
@@ -407,9 +408,9 @@ export async function renderReports(container, api, mode, { overview = false, us
     el('a', { href: '#/admin/users', class: 'btn btn-small' }, '管理用户'));
   const deviceStatus = admin ? null : deviceStatusPanel(api);
   const exceptionEvents = overview ? null : exceptionEventsPanel(api, { admin, prefix, signal, formatTime: pipelineTime,
-    showDetail: (event) => showSessionDetail(api, event.session_id, event.room_label, { admin }) });
+    showDetail: (event) => openScene(event.session_id, event.room_label) });
   const diagnostics = overview ? null : diagnosticSessionsPanel(api, { admin, getFilters: filtersForRequest, signal,
-    showDetail: (scene) => showSessionDetail(api, scene.id, scene.room_label, { admin }) });
+    showDetail: (scene) => openScene(scene.id, scene.room_label) });
   const title = overview ? '平台总览' : (admin ? '数据分析' : '数据统计');
   container.replaceChildren(heading(title, admin ? '查看账号使用和直播运行情况。' : '查看本工作区的助播记录和运行异常。', filters), filterWarning, refreshWarning, metrics,
     ...(deviceStatus ? [deviceStatus.element] : []),
@@ -502,7 +503,7 @@ export async function renderReports(container, api, mode, { overview = false, us
       ...(admin ? [reportMerchant(item)] : []), item.room_label, sessionSourceLabel(item.source),
       datetime(item.started_at), pill(item.status, item.status === 'active' ? '运行中' : null),
       number(item.reply_count), number(item.incident_count), el('button', { class: 'button-link', type: 'button', 'data-session-action': item.id,
-        onclick: () => showSessionDetail(api, item.id, item.room_label, { admin }) }, '查看'),
+        onclick: () => openScene(item.id, item.room_label) }, '查看'),
     ])));
     if (focusKey) Array.from(sessionBody.querySelectorAll(`[${focusAttribute}]`))
       .find((control) => control.getAttribute(focusAttribute) === focusKey)?.focus({ preventScroll: true });
@@ -678,5 +679,5 @@ export async function renderReports(container, api, mode, { overview = false, us
   document.addEventListener('visibilitychange', schedule, { signal });
   signal.addEventListener('abort', () => window.clearTimeout(timer), { once: true });
   await Promise.all([loadFilter(), load(), deviceStatus?.load(),
-    !admin && sessionId && isAttached() ? showSessionDetail(api, sessionId, undefined, { taskId }) : undefined]);
+    !admin && sessionId && isAttached() ? openScene(sessionId, undefined, taskId) : undefined]);
 }
