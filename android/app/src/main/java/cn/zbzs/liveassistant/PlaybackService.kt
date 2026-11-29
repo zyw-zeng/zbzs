@@ -150,12 +150,7 @@ internal class PlaybackService : Service() {
                 !credentialIsCurrent() -> disconnected("登录已更新，设备通道已关闭", PLAYBACK_LOGIN_CHECK)
                 deviceHeartbeatExpired(lastServerSignal, now) -> disconnected("设备通道超时")
                 PlaybackStatus.connected -> {
-                    val currentLease = lease
-                    if (currentLease != null && now >= currentLease.deadline) {
-                        val authorized = PlaybackStatus.allowsPlayback(currentLease.scene)
-                        stopAudio("播放租约已到期", clearApproval = authorized)
-                        if (!PlaybackStatus.armed) noticeIssue = PLAYBACK_LEASE_EXPIRED
-                    }
+                    expirePlaybackLease(now)
                     current.send(routeMessage("heartbeat").toString())
                     if (now >= renewAt && !renewalFetching) requestRenewal(current)
                 }
@@ -259,17 +254,23 @@ internal class PlaybackService : Service() {
                     lastServerSignal = SystemClock.elapsedRealtime()
                     socket = websocketClient.newWebSocket(request, object : WebSocketListener() {
                         override fun onOpen(webSocket: WebSocket, response: Response) {
+                            val receivedAt = SystemClock.elapsedRealtime()
                             main.post {
                                 if (ownsSocket(webSocket) && AppState.api.isCurrent(scope) && !scope.installationRevoked) {
-                                    lastServerSignal = SystemClock.elapsedRealtime()
+                                    if (deviceHeartbeatExpired(receivedAt, SystemClock.elapsedRealtime())) {
+                                        disconnected("设备通道回执超时")
+                                        return@post
+                                    }
+                                    lastServerSignal = receivedAt
                                     webSocket.send(routeMessage("hello").toString())
                                 }
                             }
                         }
 
                         override fun onMessage(webSocket: WebSocket, text: String) {
+                            val receivedAt = SystemClock.elapsedRealtime()
                             main.post {
-                                receive(webSocket, text)
+                                receive(webSocket, text, receivedAt)
                             }
                         }
 
@@ -364,7 +365,7 @@ internal class PlaybackService : Service() {
         return current == null
     }
 
-    private fun receive(channel: WebSocket, text: String) {
+    private fun receive(channel: WebSocket, text: String, receivedAt: Long) {
         if (!ownsSocket(channel)) return
         if (!credentialIsCurrent()) {
             disconnected("登录已更新，设备通道已关闭", PLAYBACK_LOGIN_CHECK)
@@ -378,13 +379,19 @@ internal class PlaybackService : Service() {
             "sync", "lease", "heartbeat_ack" -> {
                 val payload = event.optJSONObject("payload") ?: return
                 val time = parseTime(payload.text("server_time")) ?: return
-                lastServerSignal = SystemClock.elapsedRealtime()
+                val now = SystemClock.elapsedRealtime()
+                if (deviceHeartbeatExpired(receivedAt, now)) {
+                    disconnected("设备通道回执超时")
+                    return
+                }
+                expirePlaybackLease(receivedAt)
+                lastServerSignal = receivedAt
                 PlaybackStatus.connected = true
                 val leaseId = event.text("lease_id")
                 val sessionId = event.text("session_id")
                 val generation = event.optLong("generation", -1)
                 val remaining = payload.optLong("remaining_ms", 0L)
-                val hasLease = leaseId.isNotEmpty() && sessionId.isNotEmpty() && generation >= 0 && remaining > 350
+                val hasLease = leaseId.isNotEmpty() && sessionId.isNotEmpty() && generation >= 0 && remaining > DEVICE_LEASE_CLOCK_MARGIN_MS
                 val frame = if (type == "sync") sceneFrame(event, payload.text("status"))
                     else if (hasLease) PlaybackSceneFrame(PlaybackScene(sessionId, generation), "active") else null
                 val previous = lease
@@ -410,8 +417,8 @@ internal class PlaybackService : Service() {
                             previous.session != sessionId)) {
                         stopLeaseAudio("播放代次已切换", revokeApproval)
                     }
-                    lease = Lease(leaseId, sessionId, generation, lastServerSignal + minOf(remaining, 6000) - 350,
-                        time, lastServerSignal)
+                    lease = Lease(leaseId, sessionId, generation, deviceLeaseDeadline(receivedAt, remaining), time, receivedAt)
+                    expirePlaybackLease(now)
                 }
                 PlaybackStatus.description = if (PlaybackStatus.armed) "设备通道已连接 · $lastFinished"
                     else "设备通道已连接 · 等待手动开始或恢复"
@@ -438,7 +445,7 @@ internal class PlaybackService : Service() {
                 } else false
                 if (!cancellation.revoke && stopScene == null && !revokeApproval) return
                 payload?.let {
-                    lastServerSignal = SystemClock.elapsedRealtime()
+                    lastServerSignal = maxOf(lastServerSignal, receivedAt)
                     lastSequence = it.optLong("last_seq", lastSequence ?: 0)
                 }
                 if (stopScene != null) {
@@ -486,7 +493,7 @@ internal class PlaybackService : Service() {
             return
         }
         lastSequence = sequence
-        val job = Delivery(task, currentLease, currentLease.elapsedAt + (expiry - currentLease.serverAt) - 350, channel)
+        val job = Delivery(task, currentLease, currentLease.elapsedAt + (expiry - currentLease.serverAt) - DEVICE_LEASE_CLOCK_MARGIN_MS, channel)
         if (job.deadline <= SystemClock.elapsedRealtime()) {
             acknowledge(job, "expired", "expired")
             return
@@ -682,6 +689,14 @@ internal class PlaybackService : Service() {
         val oldScene = (lease ?: deliveries.current?.lease)?.scene
         stopAudio(reason, clearApproval = revokeApproval || oldScene?.let(PlaybackStatus::allowsPlayback) == true)
         if (!PlaybackStatus.armed && noticeIssue == null) noticeIssue = PLAYBACK_STOP_REVIEW
+    }
+
+    private fun expirePlaybackLease(now: Long) {
+        val current = lease ?: return
+        if (now < current.deadline) return
+        val authorized = PlaybackStatus.allowsPlayback(current.scene)
+        stopAudio("播放租约已到期", clearApproval = authorized)
+        if (!PlaybackStatus.armed) noticeIssue = PLAYBACK_LEASE_EXPIRED
     }
 
     private fun stopAudio(reason: String, clearApproval: Boolean = true) {
