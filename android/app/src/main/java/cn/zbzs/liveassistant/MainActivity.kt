@@ -516,8 +516,13 @@ class MainActivity : Activity() {
             val scope = api.loginScope
             val shownRooms = rooms
             val roomIds = shownRooms.map { it.text("id") }
-            val initialRoomId = selectedLiveRoomId(roomIds, config?.data?.text("default_room_id").orEmpty(),
-                scope, temporaryLiveRoom)
+            val defaultRoomId = config?.data?.text("default_room_id").orEmpty()
+            if (config?.etag != null && !settingsReadFailed) {
+                val savedRoom = shownRooms.firstOrNull { it.text("id") == defaultRoomId }
+                if (defaultRoomId.isEmpty()) card.description("工作区默认房间尚未设置")
+                else savedRoom?.let { card.description("工作区默认房间  ${it.text("label")}") }
+            }
+            val initialRoomId = selectedLiveRoomId(roomIds, defaultRoomId, scope, temporaryLiveRoom)
             val roomChoice = card.selector(shownRooms.map { it.text("label") }, roomIds.indexOf(initialRoomId))
             liveRoomSelector = roomChoice
             fun currentRoom(): JSONObject? {
@@ -2006,16 +2011,40 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun readLatestSettings(scope: LoginScope, canSend: (() -> Boolean)? = null): ApiReply =
+        api.call("GET", "settings", expectedScope = scope, canSend = canSend).takeUnless { it.etag.isNullOrBlank() }
+            ?: throw IOException("共享设置版本缺失")
+
     private fun readRoomConfiguration(scope: LoginScope, canSend: (() -> Boolean)? = null): RoomConfigurationRead<ApiReply, JSONObject> =
         readRoomConfigurationParts(
-            readSettings = { api.call("GET", "settings", expectedScope = scope, canSend = canSend) },
+            readSettings = { readLatestSettings(scope, canSend) },
             readRooms = { collection("rooms", scope, canSend).filter { it.optBoolean("authorized") } },
             abort = { it is ApiError && (it.status == 401 || it.status == 403 && !api.hasCredentials) },
         )
 
     private fun LinearLayout.showRoomConfigurationStatus() {
         if (roomsReadFailed) description("直播间授权暂未更新，请同步共享配置。")
-        if (settingsReadFailed) description("默认设置暂未更新，请同步共享配置。")
+        if (settingsReadFailed || config?.etag == null) {
+            description("共享设置暂未更新。")
+            action("读取最新设置", false) { refreshSettings() }
+        }
+    }
+
+    private fun refreshSettings() {
+        val scope = api.loginScope?.takeIf(foregroundAuth::ownsLogin) ?: return
+        val visit = foregroundAuth.foregroundVisit ?: return
+        fun canSend() = api.isCurrent(scope) && foregroundAuth.foregroundVisit == visit
+        submit({ runCatching { readLatestSettings(scope, ::canSend) } }) { result ->
+            if (handleSharedReadRevocation(scope, result.exceptionOrNull()) || applyForegroundRevocation()) return@submit
+            if (canSend() && foregroundAuth.ownsLogin(scope)) {
+                settingsReadFailed = result.isFailure
+                result.onSuccess {
+                    config = it
+                    notice = "已读取最新共享设置。请核对后再保存。"
+                }.onFailure { failure = "暂时无法读取共享设置，请重试。" }
+            }
+            render()
+        }
     }
 
     private fun applyRoomConfiguration(snapshot: RoomConfigurationRead<ApiReply, JSONObject>, hasUnboundRoom: Boolean?) {
@@ -2153,45 +2182,69 @@ class MainActivity : Activity() {
     }
 
     private fun updateSettings(key: String, value: String) {
-        val scope = api.loginScope ?: return
+        val scope = api.loginScope?.takeIf(foregroundAuth::ownsLogin) ?: return
         val etag = config?.etag
         if (etag == null) {
-            failure = "当前未读取共享配置版本，请先刷新。"
+            failure = "请先点「读取最新设置」，核对当前设置后再保存。"
             render()
             return
         }
-        submit({
+        submit({ runCatching {
             try {
                 api.call("PATCH", "settings", json(key to value), etag = etag, expectedScope = scope)
             } catch (error: ApiError) {
-                val voiceUnavailable = error.status == 422 && error.code == "voice_unavailable"
-                if (key == "voice_profile_id" && (voiceUnavailable || error.status == 412)) {
-                    val settings = try {
-                        api.call("GET", "settings", expectedScope = scope)
-                    } catch (refreshError: IOException) {
-                        if (refreshError is ApiError && (refreshError.status == 401 ||
-                                refreshError.status == 403 && !api.hasCredentials)) throw refreshError
-                        null
-                    }
-                    throw VoiceSettingsConflict(scope, value.takeIf { voiceUnavailable }, settings)
+                val rejectedVoice = value.takeIf {
+                    key == "voice_profile_id" && error.status == 422 && error.code == "voice_unavailable"
                 }
-                if (error.status == 412) {
-                    config = api.call("GET", "settings", expectedScope = scope)
-                    if (key == "reply_model_mode") throw ModelModeConflict()
+                if (error.status != 412 && rejectedVoice == null) throw error
+                val latest = try {
+                    readLatestSettings(scope)
+                } catch (readError: IOException) {
+                    if (readError is ApiError && (readError.status == 401 ||
+                            readError.status == 403 && !api.hasCredentials)) throw readError
+                    null
                 }
-                throw error
+                throw SettingsWriteConflict(key, rejectedVoice, latest)
             }
-        }) {
-            if (!api.isCurrent(scope)) {
-                render()
-                return@submit
+        } }) { result ->
+            if (handleSharedReadRevocation(scope, result.exceptionOrNull()) || applyForegroundRevocation()) return@submit
+            if (api.isCurrent(scope) && foregroundAuth.ownsLogin(scope)) {
+                result.onSuccess {
+                    config = it
+                    settingsReadFailed = false
+                    if (key == "reply_model_mode") pendingModelMode = null
+                    notice = "共享配置已保存"
+                }.onFailure { error ->
+                    if (error is SettingsWriteConflict) applySettingsConflict(error) else handleError(error)
+                }
             }
-            config = it
-            settingsReadFailed = false
-            if (key == "reply_model_mode") pendingModelMode = null
-            notice = "共享配置已保存"
             render()
         }
+    }
+
+    private fun applySettingsConflict(conflict: SettingsWriteConflict) {
+        settingsReadFailed = conflict.latest == null
+        if (conflict.latest != null) config = conflict.latest
+        else if (conflict.rejectedVoiceId == null) config = config?.copy(etag = null)
+        val field = when (conflict.key) {
+            "voice_profile_id" -> {
+                voiceRead.markStale()
+                conflict.rejectedVoiceId?.let { id ->
+                    voices = voices.filterNot { it.text("id") == id }
+                    if (selectedPreviewVoice == id) choosePreviewVoice("")
+                }
+                if (foregroundAuth.foregroundVisit == null) reloadSharedContentOnForeground = true
+                else reloadVoiceList()
+                "默认音色"
+            }
+            "default_room_id" -> "默认房间"
+            else -> "模型模式"
+        }
+        val reason = if (conflict.rejectedVoiceId == null) "共享设置已从其他端更新，本次${field}尚未保存。"
+            else "所选音色已不可用。"
+        val next = if (conflict.latest == null) "暂时无法读取最新版本。请点「读取最新设置」，核对后再保存。"
+            else "已读取最新版本。请核对当前设置与所选内容后，再手动保存。"
+        failure = reason + next
     }
 
     private fun faqEditorIsCurrent(scope: LoginScope, target: FaqRoomTarget, editor: FaqEditor): Boolean =
@@ -4225,25 +4278,6 @@ class MainActivity : Activity() {
                 return
             }
         }
-        if (error is VoiceSettingsConflict) {
-            if (!api.isCurrent(error.scope) || !foregroundAuth.ownsLogin(error.scope)) return
-            error.settings?.let {
-                config = it
-                settingsReadFailed = false
-            }
-            voiceRead.markStale()
-            error.rejectedVoiceId?.let { id ->
-                voices = voices.filterNot { it.text("id") == id }
-                if (selectedPreviewVoice == id) choosePreviewVoice("")
-            }
-            if (foregroundAuth.foregroundVisit == null) reloadSharedContentOnForeground = true
-            else reloadVoiceList()
-            val reason = if (error.rejectedVoiceId == null) "共享配置已更新，本次音色尚未保存。" else "所选音色已不可用。"
-            val next = if (error.settings == null) "暂时无法读取最新设置。请在「我的」同步配置后再保存。"
-                else "已读取最新设置。请核对默认音色和所选音色后，再手动保存。"
-            failure = "$reason$next"
-            return
-        }
         if (error is ApiError && error.status in listOf(401, 403) && (!api.hasCredentials || error.status == 401)) {
             PlaybackService.stop()
             api.clear()
@@ -4264,10 +4298,6 @@ class MainActivity : Activity() {
                 }
                 else -> handleError(error.original)
             }
-            return
-        }
-        if (error is ModelModeConflict) {
-            failure = "共享设置已更新。请核对当前模式，再保存你的选择。"
             return
         }
         if (error is ApiError && error.status == 412) {
@@ -4486,9 +4516,7 @@ class MainActivity : Activity() {
                                      val original: IOException) : IOException(original.message, original)
     private class NarrationRequestFailure(val scope: LoginScope, val editor: NarrationEditor, val reading: Boolean,
                                           val original: IOException) : IOException(original.message, original)
-    private class ModelModeConflict : IOException()
-    private class VoiceSettingsConflict(val scope: LoginScope, val rejectedVoiceId: String?,
-                                        val settings: ApiReply?) : IOException()
+    private class SettingsWriteConflict(val key: String, val rejectedVoiceId: String?, val latest: ApiReply?) : IOException()
 
     companion object {
         private const val ACTIVATION_OUTCOME_UNKNOWN = "启动或恢复结果待核对。请查看场次状态后再操作。"
