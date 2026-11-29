@@ -82,6 +82,8 @@ CLI 可用 `--planned-minutes` 检查从本次读取授权起的计划时段。�
 
 CLI 只在初次授权有效时发出下游探测。探测结束后使用独立只读快照复核目标工作区、绑定房间、授权记录及版本和有效期，同时刷新 worker、语音配置和可用音色。授权范围变化时，`checks.source_probe` 返回 `authorization_changed`。无法复核数据库时返回 `authorization_unconfirmed`。若启用了评论观察，`checks.source_observation` 返回同一状态。旧观察摘要和时间诊断样本清空，预检返回退出码 2。最新授权仍覆盖计划时，`plan.coverage` 可以显示 `covered`，评论接入需重新观察。
 
+初查和结束复核都在数据库读取返回时确认授权窗口仍有效。若账号或房间在等待期间到期，初查跳过下游探测；结束复核清除观察摘要和时间诊断样本，并将 `as_of` 记为复核返回时点。
+
 [抖音互动工具接入指南](https://developer.open-douyin.com/docs/resource/zh-CN/live-interactive-tools/introduction/interactive-tools-guide) · [抖音直播玩法云接入指南](https://developer.open-douyin.com/docs/resource/zh-CN/interaction/develop/douyincloud/guide)
 
 ### douyinLive 适配器契约

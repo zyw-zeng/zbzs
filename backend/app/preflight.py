@@ -111,6 +111,10 @@ def database_checks(args, checks, now) -> RoomAuthorizationSnapshot | None:
     except TimeoutError:
         checks.update(dict.fromkeys(DATABASE_CHECKS, "not_checked"), database="unavailable")
         return None
+    window = scope.window if scope is not None else None
+    if window is not None and window.valid_until <= utc_now():
+        result.update(dict.fromkeys(DATABASE_CHECKS, "not_checked"), database="ready", room_authorization="missing")
+        scope = None
     checks.update(result)
     return scope
 
@@ -252,8 +256,8 @@ def main(argv=None) -> int:
             requirements["source_observation"] = "received"
         if adapter and scope is not None:
             observation = asyncio.run(inspect_source(adapter, args, checks, diagnosis=diagnosis))
+            confirmed = database_checks(args, checks, utc_now())
             as_of = utc_now()
-            confirmed = database_checks(args, checks, as_of)
             if confirmed != scope:
                 status = "authorization_changed" if checks["database"] == "ready" else "authorization_unconfirmed"
                 checks["source_probe"] = status

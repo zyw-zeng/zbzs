@@ -159,6 +159,63 @@ def test_preflight_reports_authorized_cutoff_and_checks_requested_duration(real_
     assert "超出可用日期范围" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("delayed_read", [1, 2], ids=["initial", "after-observation"])
+def test_preflight_uses_authorization_current_when_database_read_returns(real_source_client, monkeypatch, capsys, delayed_read):
+    from app import preflight
+
+    client = real_source_client
+    provision(client)
+    state = client.app.state
+    monkeypatch.setenv("ZBZS_DATABASE_URL", state.settings.database_url)
+    clock = utc_now()
+    expires_at = clock + timedelta(seconds=1)
+    monkeypatch.setattr(preflight, "utc_now", lambda: clock)
+    with state.session_factory.begin() as db:
+        workspace_id = preflight.read_workspace(db, "worker-merchant")
+        grant = db.scalar(select(RoomGrant).where(RoomGrant.workspace_id == workspace_id, RoomGrant.room_key == ROOM_KEY))
+        grant.valid_until = expires_at
+        db.add(RuntimeWorker(id="preflight-deadline-worker", started_at=clock, seen_at=clock,
+                             tts_configured=True, model_configured=False))
+
+    database_reads = 0
+    read_database = preflight.read_database_checks
+
+    def finish_read(*args):
+        nonlocal clock, database_reads
+        result = read_database(*args)
+        database_reads += 1
+        if database_reads == delayed_read:
+            clock = expires_at
+        return result
+
+    calls = []
+
+    async def probe(_adapter, room):
+        calls.append("probe")
+        return RoomProbe("online", "90000001", True)
+
+    async def events(_adapter, room, **_options):
+        calls.append("events")
+        yield RoomStatus("ROOM_ONLINE", "online", room, clock)
+        yield CommentCandidate("本机联调", "101", clock, clock, "90000001", True, ("seconds", "missing"))
+
+    monkeypatch.setattr(preflight, "read_database_checks", finish_read)
+    monkeypatch.setattr(DouyinLiveAdapter, "probe", probe)
+    monkeypatch.setattr(DouyinLiveAdapter, "events", events)
+    args = ["--workspace", "worker-merchant", "--room-key", ROOM_KEY, "--mode", "attended",
+            "--observe-seconds", "1", "--diagnose-timestamps"]
+    assert preflight.main(args) == 2
+    result = json.loads(capsys.readouterr().out)
+    assert database_reads == delayed_read
+    assert result["as_of"] == iso(expires_at) and result["checks"]["database"] == "ready"
+    assert result["checks"]["room_authorization"] == "missing"
+    assert result["authorization_window"] is None and result["observation"] is None
+    assert result["timestamp_evidence"]["samples"] == 0 and not result["ready_for_field_check"]
+    assert calls == ([] if delayed_read == 1 else ["probe", "events"])
+    source_status = "not_checked" if delayed_read == 1 else "authorization_changed"
+    assert result["checks"]["source_probe"] == result["checks"]["source_observation"] == source_status
+
+
 def test_preflight_will_observe_only_authorized_room(real_source_client, monkeypatch, capsys):
     from app import preflight
 
