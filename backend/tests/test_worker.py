@@ -313,6 +313,47 @@ def test_media_requires_fresh_device_route_before_the_socket_can_cancel(real_sou
         assert cancel["type"] == "cancel" and cancel["payload"]["status_reason_code"] == "device_heartbeat_timeout"
 
 
+def test_device_media_serves_only_bytes_bound_to_the_dispatched_task(real_source_client):
+    client = real_source_client
+    android, device, session_id = provision(client)
+    state = client.app.state
+    sessions = state.session_factory
+    with client.websocket_connect(PREFIX + "/devices/stream", headers={"Authorization": f"Bearer {device}"}) as stream:
+        stream.send_json({"v": 1, "type": "hello", "payload": {"usb_ready": True, "route": "USB"}})
+        assert stream.receive_json()["payload"]["status"] == "idle"
+        data(send(client, "POST", f"/app/sessions/{session_id}/controls", android,
+                  {"action": "start", "expected_generation": 0}), 202)
+        assert stream.receive_json()["payload"]["status"] == "starting"
+        source = worker.claim_source(sessions)
+        assert worker.maintain_source(sessions, source, PLATFORM_SESSION_ID)
+        assert stream.receive_json()["payload"]["status"] == "active"
+
+        worker.record_comment(sessions, source, candidate("confirm-private-media-content", utc_now()))
+        generation = worker.claim_generation(sessions)
+        audio = sample_audio()
+        worker.finish_generation(sessions, generation, state.runtime_media, audio=audio)
+        play = stream.receive_json()
+        assert play["type"] == "play" and play["task_id"] == generation.task_id
+        media = f"/devices/media/{generation.task_id}?task_id={generation.task_id}"
+        path = state.runtime_media / f"{generation.task_id}.wav"
+        valid = send(client, "GET", media, device)
+        assert valid.status_code == 200 and valid.content == audio.wav
+        assert valid.headers["Cache-Control"] == "private, no-store"
+        assert int(valid.headers["Content-Length"]) == play["payload"]["size_bytes"]
+        assert hashlib.sha256(valid.content).hexdigest() == play["payload"]["sha256"]
+
+        wrong_last_byte = bytes([audio.wav[-1] ^ 1])
+        for replacement in (audio.wav[:-1] + wrong_last_byte, audio.wav[:-1], audio.wav + b"x"):
+            path.write_bytes(replacement)
+            unavailable = send(client, "GET", media, device)
+            assert unavailable.status_code == 404
+            assert unavailable.json()["error"]["code"] == "media_not_available"
+
+        path.write_bytes(audio.wav)
+        restored = send(client, "GET", media, device)
+        assert restored.status_code == 200 and restored.content == audio.wav
+
+
 def test_socket_keeps_usb_state_when_optional_hardware_label_cannot_be_stored(real_source_client):
     client = real_source_client
     android, device, session_id = provision(client)

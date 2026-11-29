@@ -11,7 +11,7 @@ from typing import Annotated, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, FastAPI, Header, Query, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy import and_, func, or_, select, update
@@ -46,6 +46,7 @@ LEASE_DURATION = timedelta(seconds=6)
 SOURCE_START_TIMEOUT = timedelta(seconds=12)
 TASK_LIFETIME = timedelta(seconds=12)
 DUPLICATE_QUESTION_WINDOW = timedelta(seconds=8)
+MAX_DEVICE_MEDIA_BYTES = 4_000_000  # Android's maximum declared WAV size.
 
 
 class SessionStart(BaseModel):
@@ -662,9 +663,18 @@ def device_media(media_id: str, task_id: str, request: Request, db: Db, device: 
     if not task_voice_available(db, row, task) or not current_task_content(db, row, task, now):
         raise ApiError(404, "media_not_available", "音频不再可用。")
     path = request.app.state.runtime_media / f"{task.id}.wav"
-    if not path.is_file():
+    if not 44 <= task.audio_size <= MAX_DEVICE_MEDIA_BYTES:
         raise ApiError(404, "media_not_available", "音频不再可用。")
-    return FileResponse(path, media_type="audio/wav", headers={"Cache-Control": "private, no-store"})
+    try:
+        if not path.is_file():
+            raise ApiError(404, "media_not_available", "音频不再可用。")
+        with path.open("rb") as audio:
+            content = audio.read(task.audio_size + 1)
+    except OSError:
+        raise ApiError(404, "media_not_available", "音频不再可用。") from None
+    if len(content) != task.audio_size or hashlib.sha256(content).hexdigest() != task.audio_sha256.lower():
+        raise ApiError(404, "media_not_available", "音频不再可用。")
+    return Response(content, media_type="audio/wav", headers={"Cache-Control": "private, no-store"})
 
 
 class WebStaticFiles(StaticFiles):
