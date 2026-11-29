@@ -78,7 +78,7 @@ def candidate(message_id, source_at, text=QUESTION):
     return CommentCandidate(text, message_id, source_at, utc_now(), PLATFORM_SESSION_ID, True)
 
 
-@pytest.mark.parametrize("ending", ["stop", "usb_loss"])
+@pytest.mark.parametrize("ending", ["stop", "usb_loss", "platform_rollover"])
 def test_real_source_worker_gates_and_cancels_playback(real_source_client, ending):
     client = real_source_client
     android, device, session_id = provision(client)
@@ -136,6 +136,16 @@ def test_real_source_worker_gates_and_cancels_playback(real_source_client, endin
             delivered = db.get(PlaybackTask, task_id)
             assert delivered.created_at <= delivered.generation_started_at <= delivered.audio_ready_at <= delivered.dispatched_at
 
+        if ending == "platform_rollover":
+            identity = {key: play[key] for key in ("session_id", "task_id", "generation", "lease_id")}
+            for sequence, status in enumerate(("accepted", "playing"), 1):
+                stream.send_json({"v": 1, "type": "playback_ack", **identity, "event_id": str(uuid4()),
+                                  "ack_seq": sequence, "payload": {"status": status}})
+            stream.send_json({"v": 1, "type": "heartbeat", "payload": {"usb_ready": True, "route": "USB"}})
+            assert stream.receive_json()["type"] == "lease"
+            with sessions() as db:
+                assert db.get(PlaybackTask, task_id).status == "playing"
+
         worker.record_comment(sessions, subscription, candidate("second", utc_now()))
         late = worker.claim_generation(sessions)
         assert late is not None and late.task_id != task_id
@@ -145,13 +155,22 @@ def test_real_source_worker_gates_and_cancels_playback(real_source_client, endin
             }), 202)
             assert stopped["status"] == "stopping"
             expected = "stopping"
-        else:
+        elif ending == "usb_loss":
             stream.send_json({"v": 1, "type": "route_status", "payload": {"usb_ready": False}})
             expected = "paused"
+        else:
+            assert not worker.maintain_source(sessions, subscription, "987654322")
+            expected = "idle"
         cancel = stream.receive_json()
         assert cancel["type"] == "cancel"
         assert cancel["payload"]["status"] == expected
-        assert cancel["generation"] > play["generation"] and cancel["lease_id"] is None
+        assert cancel["lease_id"] is None
+        if ending == "platform_rollover":
+            assert cancel["session_id"] is None and cancel["generation"] is None
+            scene = data(send(client, "GET", path, android))
+            assert scene["status"] == "ended" and scene["platform_session_id"] == PLATFORM_SESSION_ID
+        else:
+            assert cancel["session_id"] == session_id and cancel["generation"] > play["generation"]
         assert send(client, "GET", media_path, device).status_code == 404
 
         assert not worker.maintain_source(sessions, subscription, PLATFORM_SESSION_ID)

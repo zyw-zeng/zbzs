@@ -282,6 +282,8 @@ worker 通过 `FOR UPDATE SKIP LOCKED` 领取到期前的可执行任务，记�
 
 派发状态和 `device_commands` 下发记录在同一事务提交。服务端 `seq` 在设备维度持久递增，用于查漏和恢复顺序，由 `sync` 确认最新有效的基线序号和代次。WSS 转发器只投递已提交记录，按原任务 ID 重发。后端记录 `accepted → playing → completed` 或 `expired`、`stopped`、`failed`，重复回执幂等。设备在第一次送 PCM 前持久记录已开始。重连只重投明确未开始且仍有效的任务，开始状态不明时按已开始处理。
 
+平台换场结束原会话后，服务端可发送 `status=idle` 且 `session_id`、`generation` 和 `lease_id` 均为 `null` 的 `cancel`。Android 收到来自当前设备通道的该消息后立即停声、取消下载和清除原租约。同场定向取消仍校验场次与代次，`status=stopping` 的有效结束请求由设备确认。
+
 Android 在确认音轨开始送音时记录 `playing`，按播放位置确认最后一帧已经送出后记录 `completed`。回执描述本机播放，观众端是否可听通过独立设备核验。
 
 `config_revision` 固定任务使用的版本，`generation` 负责隔离已撤销的场次指令。Android 下载前和开始送音前再次核对 `session_id`、代次、租约和期限。租约只由服务端发放、续期或撤回。

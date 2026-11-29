@@ -26,6 +26,21 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
+internal data class PlaybackCancellation(val revoke: Boolean, val acknowledgeStop: Boolean)
+
+internal fun playbackCancellation(
+    currentSession: String?, currentGeneration: Long?,
+    eventSession: String?, eventGeneration: Long?, eventLease: String?, status: String
+): PlaybackCancellation {
+    val targetsLease = currentSession != null && currentGeneration != null &&
+        eventSession == currentSession && eventGeneration != null && eventGeneration >= currentGeneration
+    // The server sends an idle snapshot when the previous scene has already ended.
+    val idle = status == "idle" && eventSession == null && eventGeneration == null && eventLease == null
+    val acknowledgeStop = status == "stopping" && !eventSession.isNullOrEmpty() &&
+        eventGeneration != null && eventGeneration >= 0 && (currentSession == null || targetsLease)
+    return PlaybackCancellation(idle || targetsLease, acknowledgeStop)
+}
+
 internal object PlaybackStatus {
     @Volatile var description = "设备通道未启动"
     @Volatile var connected = false
@@ -251,18 +266,22 @@ internal class PlaybackService : Service() {
             }
             "cancel" -> {
                 val currentLease = lease
-                val eventSession = event.text("session_id")
-                val generation = event.optLong("generation", -1)
-                event.optJSONObject("payload")?.let { payload ->
+                val eventSession = event.text("session_id").takeUnless { event.opt("session_id") === JSONObject.NULL }
+                val generation = event.optLong("generation", -1).takeUnless { event.opt("generation") === JSONObject.NULL }
+                val eventLease = event.text("lease_id").takeUnless { event.opt("lease_id") === JSONObject.NULL }
+                val payload = event.optJSONObject("payload")
+                val cancellation = playbackCancellation(currentLease?.session, currentLease?.generation,
+                    eventSession, generation, eventLease, payload?.text("status").orEmpty())
+                if (!cancellation.revoke && !cancellation.acknowledgeStop) return
+                payload?.let {
                     lastServerSignal = SystemClock.elapsedRealtime()
-                    lastSequence = payload.optLong("last_seq", lastSequence ?: 0)
+                    lastSequence = it.optLong("last_seq", lastSequence ?: 0)
                 }
-                if (currentLease != null && eventSession == currentLease.session && generation >= currentLease.generation) {
+                if (cancellation.revoke) {
                     stopAudio("服务端已取消送音")
                     lease = null
                 }
-                if (eventSession.isNotEmpty() && generation >= 0 &&
-                    event.optJSONObject("payload")?.text("status") == "stopping") {
+                if (cancellation.acknowledgeStop) {
                     socket?.send(json("v" to 1, "type" to "stop_ack", "session_id" to eventSession,
                         "generation" to generation).toString())
                 }
