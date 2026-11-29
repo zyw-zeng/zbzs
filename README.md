@@ -29,7 +29,7 @@ if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 & $python -m app.launch --env-file .env serve --host 127.0.0.1 --port 8010
 ```
 
-`check` 只校验配置值。加 `--probe-source` 会核对评论服务的版本、密钥和能力。首次部署及版本升级先执行 `migrate`，也可在此次启动中使用 `serve --migrate --host 127.0.0.1 --port 8010`。`serve` 先启动 API 并等待 `/readyz`，真实来源已配置时再启动 worker。演示配置只启动 API。等启动器输出 `status` 为 `ready` 后再访问服务。在前台按 Ctrl+C 停止本次 `serve` 启动的进程。若只需自检，在同一 `serve` 命令加 `--verify-only`，启动器核对 API 就绪及本次启动的 worker 心跳后自行退出。
+`check` 只校验配置值。加 `--probe-source` 会核对评论服务的版本、密钥、能力和实际 WebSocket 地址上的入口响应。首次部署及版本升级先执行 `migrate`，也可在此次启动中使用 `serve --migrate --host 127.0.0.1 --port 8010`。`serve` 先启动 API 并等待 `/readyz`，真实来源已配置时再启动 worker。演示配置只启动 API。等启动器输出 `status` 为 `ready` 后再访问服务。在前台按 Ctrl+C 停止本次 `serve` 启动的进程。若只需自检，在同一 `serve` 命令加 `--verify-only`，启动器核对 API 就绪及本次启动的 worker 心跳后自行退出。
 
 现场预检返回 `checks.database=migration_needed` 时，数据库可访问，迁移记录缺失或版本待更新。使用同一 `.env` 执行 `migrate` 后重查。返回 `unavailable` 时，先核对连接、权限和数据库可读性。[现场预检](docs/field-acceptance.zh-CN.md#1-核对评论源)
 

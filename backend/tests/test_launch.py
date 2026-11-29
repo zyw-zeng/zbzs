@@ -45,26 +45,48 @@ def test_launcher_passes_incomplete_profile_to_read_only_preflight(monkeypatch):
     ("open_http", "auth_not_enforced", "v2.3.2"),
     ("wrong_path", "unsupported_capabilities", "v2.3.2"),
     ("missing_chat", "unsupported_capabilities", "v2.3.2"),
+    ("ws_unreachable", "websocket_unreachable", "v2.3.2"),
+    ("ws_route_missing", "websocket_route_unavailable", "v2.3.2"),
+    ("ws_redirect", "websocket_route_unavailable", "v2.3.2"),
+    ("ws_anonymous", "auth_not_enforced", "v2.3.2"),
+    ("ws_key_rejected", "websocket_credentials_rejected", "v2.3.2"),
 ])
 def test_launch_can_check_pinned_source_service_without_looking_up_a_room(monkeypatch, capsys, condition, expected, tag):
     from app import launch
     from app.adapters.douyinlive import DouyinLiveAdapter, MAX_FRAME_BYTES
 
     http_url = "http://source-helper.test:12080/downstream"
+    ws_url = "https://socket-helper.test:12443/proxy/ws/"
     api_key = "test-only-private-bearer"
     profile = {
         "ZBZS_DATABASE_URL": "postgresql://fixture:private-db-value@127.0.0.1/fixture",
         "ZBZS_SIGNING_KEY": "local-only-signing-key-for-launch-tests",
         "ZBZS_DOUYINLIVE_HTTP_URL": http_url + "/",
-        "ZBZS_DOUYINLIVE_WS_URL": "ws://source-helper.test:12080/downstream/ws",
+        "ZBZS_DOUYINLIVE_WS_URL": "wss://socket-helper.test:12443/proxy/ws",
         "ZBZS_DOUYINLIVE_API_KEY": api_key,
     }
     calls = []
 
     def reply(request):
-        assert request.method == "GET" and str(request.url).startswith(http_url + "/api/v1/")
-        endpoint = request.url.path.rsplit("/", 1)[-1]
+        assert request.method == "GET"
         auth = request.headers.get("authorization")
+        if str(request.url) == ws_url:
+            calls.append(("websocket", bool(auth)))
+            assert request.headers["upgrade"].lower() == "websocket"
+            assert request.headers["connection"].lower() == "upgrade"
+            assert request.headers["sec-websocket-version"] == "13" and request.headers["sec-websocket-key"]
+            if condition == "ws_unreachable":
+                raise httpx.ConnectError("private-transport-detail", request=request)
+            if condition == "ws_route_missing":
+                return httpx.Response(404)
+            if condition == "ws_redirect":
+                return httpx.Response(302, headers={"Location": "https://unauthorized-host.test/redirect"})
+            if auth is None:
+                return httpx.Response(400 if condition == "ws_anonymous" else 401)
+            assert auth == "Bearer " + api_key
+            return httpx.Response(401 if condition == "ws_key_rejected" else 400)
+        assert str(request.url).startswith(http_url + "/api/v1/")
+        endpoint = request.url.path.rsplit("/", 1)[-1]
         calls.append((endpoint, bool(auth)))
         if auth is None:
             assert endpoint == "health"
@@ -106,8 +128,12 @@ def test_launch_can_check_pinned_source_service_without_looking_up_a_room(monkey
     captured = capsys.readouterr()
     assert json.loads(captured.out) == {"status": "valid" if success else "invalid", "mode": "source",
                                        "database": "postgresql", "source_probe": {"status": expected, "tag": tag}}
-    assert "private-" not in captured.out + captured.err and "source-helper.test" not in captured.out + captured.err
-    if condition in {"ok", "open_http"}:
+    assert not any(secret in captured.out + captured.err for secret in ("private-", "source-helper.test", "socket-helper.test"))
+    if condition in {"ok", "ws_key_rejected"}:
+        assert calls == [("health", True), ("capabilities", True), ("health", False), ("websocket", False), ("websocket", True)]
+    elif condition.startswith("ws_"):
+        assert calls == [("health", True), ("capabilities", True), ("health", False), ("websocket", False)]
+    elif condition == "open_http":
         assert calls == [("health", True), ("capabilities", True), ("health", False)]
     elif tag:
         assert calls == [("health", True), ("capabilities", True)]

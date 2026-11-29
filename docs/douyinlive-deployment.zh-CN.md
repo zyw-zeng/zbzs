@@ -24,7 +24,7 @@ docker compose --env-file .\backend\.env -f .\deploy\douyinlive.compose.yaml ps
 & .\.venv\Scripts\python.exe -m app.launch --env-file .env check --probe-source
 ```
 
-成功时 JSON 中的 `source_probe.status` 为 `ready`，`tag` 为 `v2.3.2`，进程退出码为 0。检查在同一个 5 秒时限内核对受保护的健康和能力接口、标准 `/ws` 路径、评论消息类型及 Bearer 认证。命令只查询服务自身信息，实际房间通过现场预检和影子场次验收。 [douyinLive HTTP 接口](https://github.com/jwwsjlm/douyinLive/blob/v2.3.2/docs/http-api.md)
+成功时 JSON 中的 `source_probe.status` 为 `ready`，`tag` 为 `v2.3.2`，进程退出码为 0。检查在同一个 5 秒时限内核对受保护的健康和能力接口、评论消息类型、Bearer 认证及 `ZBZS_DOUYINLIVE_WS_URL` 的实际入口。对该地址的空房间路径发送升级请求，匿名应答 401，携带正确密钥的应答 400。下游在获取直播间前返回，授权房间握手和实际评论由现场预检及影子场次验收。[douyinLive HTTP 接口](https://github.com/jwwsjlm/douyinLive/blob/v2.3.2/docs/http-api.md) · [固定版本 WebSocket 处理](https://github.com/jwwsjlm/douyinLive/blob/v2.3.2/internal/server/app.go#L264-L295)
 
 | 返回状态 | 核对位置 |
 | --- | --- |
@@ -35,9 +35,14 @@ docker compose --env-file .\backend\.env -f .\deploy\douyinlive.compose.yaml ps
 | `unsupported_build` | 确认进程使用已核准的 v2.3.2 发布包或固定镜像 |
 | `auth_not_enforced` | 设置评论服务的 API 密钥，重启后复查 |
 | `unsupported_capabilities` | 核对评论类型、标准 WebSocket 路径和 Bearer 认证配置 |
+| `websocket_unreachable` | 核对 `ZBZS_DOUYINLIVE_WS_URL` 的主机、端口和 TLS 连接，检查是否超过总时限 |
+| `websocket_route_unavailable` | 核对实际 WebSocket 路径和代理转发，保持地址直达服务入口 |
+| `websocket_credentials_rejected` | 核对该 WebSocket 入口接受相同密钥，代理转发 `Authorization` |
 
 通过后按[项目运行手册](../README.md#部署真实房间试点)迁移并启动后端，再核对[已授权房间的评论](field-acceptance.zh-CN.md#1-核对评论源)。
 
 ## 本机发布包检查记录
 
 Windows x64 临时实例使用官方 `v2.3.2` ZIP，SHA-256 与发布页一致。可执行文件报告提交 `3b0c44876c2a`。`/health` 返回 200，匿名访问能力接口返回 401，项目 `check --probe-source` 使用正确密钥时返回 `ready`，更换为错误密钥时返回 `credentials_rejected`。检查使用临时空闲端口，并于结束时回收验证进程。真实房间的评论、时间字段和观众端听音按现场流程验证。[官方发布包与校验值](https://github.com/jwwsjlm/douyinLive/releases/expanded_assets/v2.3.2)
+
+保持官方实例的 HTTP 设置正确，分别将 WebSocket 地址指向错误路径和关闭的端口，预检返回对应的失败状态及退出码 2。恢复地址后通过服务级检查。

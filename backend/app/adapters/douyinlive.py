@@ -1,11 +1,13 @@
 """Consume the documented downstream interface of an independently operated douyinLive service."""
 
 import asyncio
+import base64
 import json
 import re
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from secrets import token_bytes
 from urllib.parse import urlsplit
 
 import httpx
@@ -180,8 +182,29 @@ class DouyinLiveAdapter:
             raise _ServiceProbeFailure("unexpected_response")
         return data
 
+    async def _probe_websocket_route(self) -> None:
+        # The empty room path is rejected before the pinned service acquires a room.
+        route = httpx.URL(self.ws_base_url + "/")
+        url = route.copy_with(scheme="https" if route.scheme == "wss" else "http")
+        upgrade = {"Connection": "Upgrade", "Upgrade": "websocket", "Sec-WebSocket-Version": "13",
+                   "Sec-WebSocket-Key": base64.b64encode(token_bytes(16)).decode("ascii")}
+        async with httpx.AsyncClient(transport=self._transport, trust_env=False, timeout=self._timeout,
+                                     follow_redirects=False) as client:
+            async with client.stream("GET", url, headers=upgrade) as anonymous:
+                status = anonymous.status_code
+            if status == 400 or status == 101 or 200 <= status < 300:
+                raise _ServiceProbeFailure("auth_not_enforced")
+            if status != 401:
+                raise _ServiceProbeFailure("websocket_route_unavailable")
+            async with client.stream("GET", url, headers={**upgrade, **self._headers}) as authorized:
+                if authorized.status_code in (401, 403):
+                    raise _ServiceProbeFailure("websocket_credentials_rejected")
+                if authorized.status_code != 400:
+                    raise _ServiceProbeFailure("websocket_route_unavailable")
+
     async def probe_service(self) -> ServiceProbe:
         tag = None
+        unreachable = "unreachable"
         try:
             async with asyncio.timeout(self._timeout):
                 health = await self._service_data("/api/v1/health")
@@ -206,10 +229,12 @@ class DouyinLiveAdapter:
                     raise _ServiceProbeFailure("auth_not_enforced")
                 if anonymous_status != 401:
                     raise _ServiceProbeFailure("unexpected_response")
+                unreachable = "websocket_unreachable"
+                await self._probe_websocket_route()
         except _ServiceProbeFailure as error:
             return ServiceProbe(str(error), tag)
         except (httpx.HTTPError, TimeoutError):
-            return ServiceProbe("unreachable", tag)
+            return ServiceProbe(unreachable, tag)
         except httpx.InvalidURL:
             return ServiceProbe("unexpected_response", tag)
         return ServiceProbe("ready", tag)

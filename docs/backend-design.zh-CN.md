@@ -713,7 +713,7 @@ SQLite 联调中，评论入库和设备通道先取得写事务，再读场次�
 
 Windows 试点用 `app.launch` 将同一份本机配置传给迁移、API、worker 和运维工具。`check` 校验配置值，`migrate` 应用数据库迁移。`serve` 验证本次 API 的 `/readyz`，源模式再等待本次启动的 worker 更新心跳。退出时回收同批创建的进程。启动就绪、来源收到评论、设备送音和观众端听音分别记录。[运行手册](../README.md)
 
-首次接入可显式执行 `check --probe-source`，在 5 秒内核对下游声明的发布标签 `v2.3.2`、只读 API 的 Bearer 认证与评论 WebSocket 能力。该命令发服务级请求，无需先创建房间和场次。已授权房间的开播状态与实际评论仍通过现场预检观察。 [评论服务部署](douyinlive-deployment.zh-CN.md)
+首次接入可显式执行 `check --probe-source`，在同一 5 秒内核对下游发布标签 `v2.3.2`、只读 HTTP API 的认证和评论能力，以及配置所指 WebSocket 地址的实际保护入口。WebSocket 检查发送空房间路径的升级请求，匿名应答 401，携带正确密钥的应答 400。该请求在下游获取房间前结束。已授权房间的开播状态和实际评论通过现场预检观察。[评论服务部署](douyinlive-deployment.zh-CN.md)
 
 首次配置评论时间时，运维可在获准房间的预检观察中开启 `--diagnose-timestamps`。诊断汇总同场次评论的候选时间字段、秒或毫秒匹配数和消息标识去重计数。输出为脱敏计数。通过当前来源配置、场次和连接时间边界判定的 `fresh_comment` 仍用于值守预检。[评论源验收](field-acceptance.zh-CN.md#1-核对评论源)
 
