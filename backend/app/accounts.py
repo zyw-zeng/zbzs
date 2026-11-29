@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -68,9 +68,9 @@ def due_soon_filter(now: datetime):
     return and_(Entitlement.disabled_at.is_(None), Entitlement.valid_until > now, Entitlement.valid_until <= cutoff)
 
 
-def service_cutoff(day: date) -> datetime:
+def service_cutoff(day: date, *, now: datetime | None = None) -> datetime:
     cutoff = expiry_cutoff(day)
-    if cutoff <= utc_now():
+    if cutoff <= (utc_now() if now is None else now):
         raise ApiError(422, "invalid_valid_until", "有效期不能早于今天")
     return cutoff
 
@@ -97,13 +97,12 @@ def login(payload: LoginInput, request: Request, db: Session = Depends(get_db)):
     now = utc_now()
     settings = request.app.state.settings
     refresh = token_urlsafe(32)
-    expires_at = now + timedelta(seconds=settings.refresh_seconds)
-    if entitlement is not None:
-        expires_at = min(expires_at, as_utc(entitlement.valid_until))
+    refresh_deadline = now + timedelta(seconds=settings.refresh_seconds)
+    expires_at = min(refresh_deadline, as_utc(entitlement.valid_until)) if entitlement else refresh_deadline
     session = AuthSession(user_id=user.id, workspace_id=workspace.id if workspace else None,
                           audience=WEB if payload.client == "web" else ANDROID,
                           credential_version=user.credential_version, refresh_digest=opaque_digest(refresh),
-                          expires_at=expires_at)
+                          expires_at=expires_at, refresh_deadline_at=refresh_deadline)
     user.last_activity_at = now
     db.add(session)
     db.flush()
@@ -294,17 +293,27 @@ def get_user(user_id: str, request: Request, _admin: Principal = Depends(require
 def edit_user(user_id: str, payload: ValidityInput, request: Request, admin: Principal = Depends(require_admin),
               db: Session = Depends(get_db)):
     user, workspace, entitlement = merchant(db, user_id, lock=True)
+    now = utc_now()
     previous = as_utc(entitlement.valid_until)
-    cutoff = service_cutoff(payload.valid_until)
+    cutoff = service_cutoff(payload.valid_until, now=now)
     entitlement.valid_until = cutoff
+    sessions = update(AuthSession).where(
+        AuthSession.workspace_id == workspace.id, AuthSession.revoked_at.is_(None),
+    )
+    if cutoff < previous or previous <= now:
+        session_cutoff = min(previous, cutoff)
+        db.execute(sessions.where(AuthSession.expires_at > session_cutoff).values(expires_at=session_cutoff))
+    elif cutoff > previous and entitlement.disabled_at is None:
+        # Only extend sessions that are still active and capped by the old entitlement.
+        deadline = AuthSession.refresh_deadline_at
+        db.execute(sessions.where(
+            AuthSession.user_id == user.id, AuthSession.credential_version == user.credential_version,
+            AuthSession.expires_at == previous, deadline > previous,
+        ).values(expires_at=case((deadline < cutoff, deadline), else_=cutoff)))
     if cutoff < previous:
-        db.execute(update(AuthSession).where(
-            AuthSession.workspace_id == workspace.id, AuthSession.revoked_at.is_(None),
-            AuthSession.expires_at > cutoff,
-        ).values(expires_at=cutoff))
         invalidate_live(request, db, workspace.id, user_id=user.id, reason="entitlement_shortened", valid_until=cutoff)
     audit(request, db, admin, user, workspace, "change_validity", {"before": iso(previous), "after": iso(cutoff)})
-    result = user_data(user, workspace, entitlement)
+    result = user_data(user, workspace, entitlement, now=now)
     db.commit()
     return success(request, result)
 

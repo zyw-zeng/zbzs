@@ -1,9 +1,14 @@
 import hashlib
 import time
+from datetime import UTC, date, datetime, timedelta
 from uuid import uuid4
 
+import jwt.api_jwt
+import pytest
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
+from app import accounts, runtime, runtime_stream, security
 from app.config import Settings
 from app.main import create_app
 
@@ -133,3 +138,103 @@ def test_admin_to_android_playback_with_idempotent_reply_report(tmp_path, monkey
             data(send(client, "POST", f"/admin/users/{merchant['id']}/disable", admin, {"reason": "测试停用"}))
             assert send(client, "GET", f"/devices/media/{task['task_id']}?task_id={task['task_id']}", bearer).status_code in {401, 403}
             assert send(client, "GET", "/reports/summary", web).status_code in {401, 403}
+
+
+@pytest.mark.parametrize("timely_renewal", [True, False], ids=["timely-renewal", "missed-renewal"])
+def test_android_attended_scene_crosses_former_entitlement_cutoff(tmp_path, monkeypatch, timely_renewal):
+    old_day = date(2030, 5, 10)
+    cutoff = accounts.expiry_cutoff(old_day)
+    clock = cutoff - timedelta(seconds=4)
+
+    class ClockMeta(type):
+        def __instancecheck__(cls, value):
+            # PyJWT still needs to recognize datetimes read from the database.
+            return isinstance(value, datetime)
+
+    class FrozenDateTime(datetime, metaclass=ClockMeta):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(clock.timestamp(), tz)
+
+    for module in (jwt.api_jwt, runtime, runtime_stream):
+        monkeypatch.setattr(module, "datetime", FrozenDateTime)
+    for module in (accounts, security):
+        monkeypatch.setattr(module, "utc_now", lambda: FrozenDateTime.now(UTC))
+
+    monkeypatch.setenv("ZBZS_MEDIA_DIR", str(tmp_path / "media"))
+    settings = Settings(
+        dev_mode=True, database_url="sqlite+pysqlite:///" + (tmp_path / "runtime.sqlite3").as_posix(),
+        signing_key="test-signing-key-with-at-least-thirty-two-bytes",
+        bootstrap_admin_username="platform-admin", bootstrap_admin_password="test-only-admin-password",
+        demo_grants=True, fixture_source=True,
+    )
+    with TestClient(create_app(settings)) as client:
+        admin = login(client, "platform-admin", "test-only-admin-password", "web")
+        merchant = data(send(client, "POST", "/admin/users", admin, {
+            "username": "renewal-audit", "workspace_name": "续期测试", "valid_until": old_day.isoformat(),
+        }), 201)
+        account = data(send(client, "POST", "/auth/login", payload={
+            "username": "renewal-audit", "password": merchant["initial_password"], "client": "android",
+        }))
+        android = account["access_token"]
+        room = data(send(client, "POST", "/rooms", android, {"room_key": "demo-room", "label": "联调房间"}), 201)
+        install = data(send(client, "POST", "/app/installations", android, {
+            "installation_id": str(uuid4()), "label": "Android USB",
+        }), 201)
+        token_path = f"/app/installations/{install['id']}/token"
+        original = data(send(client, "POST", token_path, android))
+        assert original["expires_in"] == 4
+        scene = data(send(client, "POST", "/app/sessions", android, {
+            "room_id": room["id"], "device_id": install["id"], "mode": "attended",
+        }), 201)
+        scene_path = f"/app/sessions/{scene['id']}"
+        heartbeat = {"v": 1, "type": "heartbeat", "payload": {"usb_ready": True, "route": "USB"}}
+        headers = {"Authorization": f"Bearer {original['device_token']}"}
+
+        with client.websocket_connect(PREFIX + "/devices/stream", headers=headers) as stream:
+            stream.send_json({**heartbeat, "type": "hello"})
+            assert stream.receive_json()["type"] == "sync"
+            active = data(send(client, "POST", scene_path + "/controls", android, {
+                "action": "start", "expected_generation": 0,
+            }), 202)
+            assert active["status"] == "active"
+            message = stream.receive_json()
+            assert message["payload"]["status"] == "active"
+            identity_keys = ("session_id", "generation", "lease_id")
+            original_identity = {key: message[key] for key in identity_keys}
+            assert original_identity["session_id"] == scene["id"] and original_identity["lease_id"]
+
+            clock = cutoff - timedelta(seconds=2)
+            data(send(client, "PATCH", f"/admin/users/{merchant['id']}", admin, {
+                "valid_until": (old_day + timedelta(days=4)).isoformat(),
+            }))
+            if timely_renewal:
+                replacement = data(send(client, "POST", token_path, android))
+                assert replacement["expires_in"] > 2
+                stream.send_json({"v": 1, "type": "renew", "payload": {"device_token": replacement["device_token"]}})
+                assert stream.receive_json()["type"] == "renewed"
+
+            stream.send_json(heartbeat)
+            lease = stream.receive_json()
+            assert lease["type"] == "lease" and lease["payload"]["remaining_ms"] > 3000
+            assert {key: lease[key] for key in identity_keys} == original_identity
+
+            clock = cutoff + timedelta(seconds=1)
+            stream.send_json(heartbeat)
+            if timely_renewal:
+                lease = stream.receive_json()
+                assert lease["type"] == "lease" and lease["payload"]["remaining_ms"] > 0
+                assert {key: lease[key] for key in identity_keys} == original_identity
+                renewed = data(send(client, "POST", "/auth/refresh", payload={"refresh_token": account["refresh_token"]}))
+                view = data(send(client, "GET", scene_path, renewed["access_token"]))
+                assert (view["status"], view["generation"]) == ("active", original_identity["generation"])
+                return
+
+            with pytest.raises(WebSocketDisconnect) as closed:
+                stream.receive_json()
+            assert closed.value.code == 4401
+
+        renewed = data(send(client, "POST", "/auth/refresh", payload={"refresh_token": account["refresh_token"]}))
+        view = data(send(client, "GET", scene_path, renewed["access_token"]))
+        assert (view["status"], view["status_reason_code"]) == ("paused", "device_disconnected")
+        assert view["generation"] > original_identity["generation"]

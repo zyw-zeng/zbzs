@@ -1,5 +1,6 @@
 from datetime import UTC, date, datetime, time, timedelta
 
+import jwt.api_jwt
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
@@ -7,7 +8,7 @@ from sqlalchemy import select
 from app import accounts, runtime_reports, security
 from app.config import Settings
 from app.main import create_app
-from app.models import Entitlement, FaqVersion, Membership, Workspace
+from app.models import AuthSession, Entitlement, FaqVersion, Membership, Workspace
 
 
 PREFIX = "/api/v1/live"
@@ -175,7 +176,8 @@ def test_foreign_room_and_device_are_inaccessible_before_lease(client):
     assert client.get("/readyz").status_code == 200
 
 
-def test_renewing_expired_entitlement_does_not_resurrect_old_tokens(client, monkeypatch):
+@pytest.mark.parametrize("legacy_session_with_later_expiry", [False, True])
+def test_renewing_expired_entitlement_does_not_resurrect_old_tokens(client, monkeypatch, legacy_session_with_later_expiry):
     admin = login(client, "test_admin", "Test-only-pass-123")["access_token"]
     _, _, user = onboard(client, admin, "shop_e")
     merchant = login(client, "shop_e", user["initial_password"])
@@ -184,12 +186,106 @@ def test_renewing_expired_entitlement_does_not_resurrect_old_tokens(client, monk
     assert call(client, "PATCH", path, admin, json={"valid_until": str(today)}).status_code == 200
 
     past_cutoff = datetime.combine(today + timedelta(days=1), time(0, 0, 1), accounts.SHANGHAI).astimezone(UTC)
+    if legacy_session_with_later_expiry:
+        with client.app.state.session_factory.begin() as db:
+            legacy = db.scalar(select(AuthSession).where(
+                AuthSession.refresh_digest == security.opaque_digest(merchant["refresh_token"]),
+            ))
+            legacy.refresh_deadline_at = None
+            legacy.expires_at = past_cutoff + timedelta(hours=1)
     monkeypatch.setattr(accounts, "utc_now", lambda: past_cutoff)
     monkeypatch.setattr(security, "utc_now", lambda: past_cutoff)
     assert call(client, "PATCH", path, admin, json={"valid_until": str(today + timedelta(days=45))}).status_code == 200
     access_status = call(client, "GET", "/me", merchant["access_token"]).status_code
     refresh_status = call(client, "POST", "/auth/refresh", json={"refresh_token": merchant["refresh_token"]}).status_code
     assert (access_status, refresh_status) == (401, 401)
+
+
+def test_renewing_active_entitlement_preserves_web_and_android_up_to_original_login_deadline(client, monkeypatch):
+    admin = login(client, "test_admin", "Test-only-pass-123")["access_token"]
+    _, _, user = onboard(client, admin, "shop_early_renewal")
+    now = datetime.now(UTC)
+    current = now
+    old_cutoff = now + timedelta(seconds=30)
+    first_day = now.astimezone(accounts.SHANGHAI).date() + timedelta(days=2)
+    first_renewed_cutoff = accounts.expiry_cutoff(first_day)
+    login_deadline = now + timedelta(seconds=client.app.state.settings.refresh_seconds)
+
+    class JwtClockMeta(type):
+        def __instancecheck__(cls, value):
+            return isinstance(value, datetime)
+
+    class JwtClock(datetime, metaclass=JwtClockMeta):
+        @classmethod
+        def now(cls, tz=None):
+            return current.astimezone(tz)
+
+    monkeypatch.setattr(accounts, "utc_now", lambda: current)
+    monkeypatch.setattr(security, "utc_now", lambda: current)
+    monkeypatch.setattr(jwt.api_jwt, "datetime", JwtClock)
+    sessions = client.app.state.session_factory
+    with sessions.begin() as db:
+        db.get(Entitlement, user["workspace_id"]).valid_until = old_cutoff
+
+    logins = {audience: login(client, user["username"], user["initial_password"], audience)
+              for audience in ("web", "android")}
+    installation = call(client, "POST", "/app/installations", logins["android"]["access_token"],
+                        {"Idempotency-Key": "renewing-device"},
+                        json={"installation_id": "renewing-device", "label": "续期测试设备"})
+    assert installation.status_code == 201, installation.text
+    device_path = f"/app/installations/{installation.json()['data']['id']}/token"
+    revoked = login(client, user["username"], user["initial_password"])
+    assert call(client, "POST", "/auth/logout", revoked["access_token"]).status_code == 200
+    legacy = login(client, user["username"], user["initial_password"])
+
+    def stored(db, session):
+        return db.scalar(select(AuthSession).where(AuthSession.refresh_digest == security.opaque_digest(session["refresh_token"])))
+
+    with sessions.begin() as db:
+        old = stored(db, legacy)
+        old.refresh_deadline_at = None
+        old_id = old.id
+        revoked_id = stored(db, revoked).id
+        ids = {audience: stored(db, session).id for audience, session in logins.items()}
+
+    path = f"/admin/users/{user['id']}"
+    assert call(client, "PATCH", path, admin, json={"valid_until": str(first_day)}).status_code == 200
+    current = old_cutoff + timedelta(seconds=1)
+
+    def refresh(session):
+        return call(client, "POST", "/auth/refresh", json={"refresh_token": session["refresh_token"]})
+
+    for audience, original in logins.items():
+        assert call(client, "GET", "/me", original["access_token"]).status_code == 401
+        response = refresh(original)
+        assert response.status_code == 200, response.text
+        logins[audience] = response.json()["data"]
+        assert datetime.fromisoformat(logins[audience]["user"]["valid_until"]) == first_renewed_cutoff
+        assert refresh(original).status_code == 401  # The old refresh secret was rotated.
+    device = call(client, "POST", device_path, logins["android"]["access_token"])
+    assert device.status_code == 200 and device.json()["data"]["device_token"]
+    assert refresh(legacy).status_code == refresh(revoked).status_code == 401
+    with sessions() as db:
+        for audience, data in logins.items():
+            session = stored(db, data)
+            assert session.id == ids[audience]
+            assert security.as_utc(session.expires_at) == first_renewed_cutoff
+            assert security.as_utc(session.refresh_deadline_at) == login_deadline
+        assert security.as_utc(db.get(AuthSession, old_id).expires_at) == old_cutoff
+        assert security.as_utc(db.get(AuthSession, revoked_id).expires_at) == old_cutoff
+
+    shorter_day = first_day - timedelta(days=1)
+    assert call(client, "PATCH", path, admin, json={"valid_until": str(shorter_day)}).status_code == 200
+    with sessions() as db:
+        for session_id in ids.values():
+            assert security.as_utc(db.get(AuthSession, session_id).expires_at) == accounts.expiry_cutoff(shorter_day)
+    assert call(client, "PATCH", path, admin, json={"valid_until": str(first_day + timedelta(days=42))}).status_code == 200
+    with sessions() as db:
+        for session_id in ids.values():
+            assert security.as_utc(db.get(AuthSession, session_id).expires_at) == login_deadline
+    current = login_deadline
+    for session in logins.values():
+        assert refresh(session).status_code == 401
 
 
 def test_disable_and_reactivate_preserve_account_but_revoke_sessions(client):
