@@ -72,7 +72,7 @@ async function render() {
     else if (path === '/admin/operations' && user.role === 'platform_admin') await renderOperations(content, scoped, controller.signal);
     else if (path === '/merchant') await renderSettings(content, scoped, user, controller.signal);
     else await renderReports(content, scoped, user.role === 'platform_admin' ? 'admin' : 'merchant', {
-      overview: path === '/admin', userId: search.get('user_id') || '',
+      overview: path === '/admin', userId: search.get('user_id') || '', signal: controller.signal,
     });
   } catch (error) {
     if (!controller.signal.aborted) {

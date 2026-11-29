@@ -15,6 +15,8 @@ const incidentLabels = {
 };
 const counts = new Intl.NumberFormat('zh-CN');
 const number = (value) => value == null ? '—' : counts.format(value);
+const reportRefreshInterval = 60_000;
+const maxDashboardPage = 100;
 const latencySources = { douyinlive: '抖音评论源', fixture: '本地联调（模拟）' };
 const latencyColumns = ['来源', '回复任务', '有效样本', '过期且无起播回执', 'P50（毫秒）', 'P95（毫秒）'];
 const latencyDescription = '从服务端收到评论算到收到设备的开始送音回执。观众侧听音需独立核对。';
@@ -125,12 +127,13 @@ function latencyCells(item) {
 }
 
 function drawLatency(section, data) {
+  const expanded = section.querySelector('details')?.open;
   const items = Array.isArray(data.items) ? data.items : [];
   const days = Array.isArray(data.days) ? data.days : [];
   const samples = days.flatMap(({ day, items }) => (items || []).map((item) => [day, ...latencyCells(item)]));
   section.replaceChildren(el('div', { class: 'surface-body stack' },
     items.some((item) => item.reply_tasks > 0) ? table(latencyColumns, items.map(latencyCells)) : empty('当前范围内暂无符合条件的回复任务。'),
-    samples.length > 0 && el('details', { class: 'pipeline-trace' }, el('summary', {}, '查看开场日期明细（北京时间）'),
+    samples.length > 0 && el('details', { class: 'pipeline-trace', open: expanded }, el('summary', {}, '查看开场日期明细（北京时间）'),
       table(['日期', ...latencyColumns], samples)),
     data.as_of && el('p', { class: 'muted small' }, `快照 ${datetime(data.as_of)} · 北京时间`)));
 }
@@ -195,7 +198,9 @@ function loadError(err, retry) {
 function drawTrends(section, values) {
   if (!values.length) { section.replaceChildren(empty('当前范围内没有趋势数据。')); return; }
   const series = [['session_count', '助播场次'], ['reply_count', '已播答复'], ['incident_session_count', '异常场次']];
-  const selector = el('select', { 'aria-label': '趋势指标' }, options(series, 'reply_count'));
+  const previous = section.querySelector('select');
+  const focused = previous && previous === document.activeElement;
+  const selector = el('select', { 'aria-label': '趋势指标' }, options(series, previous?.value || 'reply_count'));
   const figure = el('figure', { class: 'report-chart' });
   function draw() {
     const key = selector.value;
@@ -217,6 +222,7 @@ function drawTrends(section, values) {
   selector.addEventListener('change', draw);
   section.replaceChildren(el('div', { class: 'surface-body stack' },
     el('div', { class: 'actions' }, field('趋势指标', selector)), figure));
+  if (focused) selector.focus({ preventScroll: true });
   draw();
 }
 
@@ -270,7 +276,7 @@ export async function showSessionDetail(api, id, roomName, { admin = false } = {
   await readDetail();
 }
 
-export async function renderReports(container, api, mode, { overview = false, userId = '' } = {}) {
+export async function renderReports(container, api, mode, { overview = false, userId = '', signal } = {}) {
   const admin = mode === 'admin';
   const prefix = admin ? '/admin/analytics' : '/reports';
   const range = el('select', { name: 'range_days' }, options([['7', '近 7 天'], ['30', '近 30 天']], 7));
@@ -278,14 +284,16 @@ export async function renderReports(container, api, mode, { overview = false, us
   const refresh = button('刷新', () => load());
   const filters = el('div', { class: 'reports-filters' }, field('时间范围', range), field(admin ? '商户' : '直播间', scope), refresh);
   const filterWarning = el('p', { class: 'notice warning', role: 'status', hidden: true });
+  const refreshWarning = el('p', { class: 'notice warning', role: 'status', hidden: true });
   const metrics = el('div', { class: 'metrics' });
   const sessionBody = el('div');
   const trendBody = el('div');
   const exceptionBody = el('div');
   const latencyBody = el('div');
   const recentStatus = el('div');
-  const windowNode = el('p', { class: 'muted small', role: 'status' });
-  const sessions = panel(overview ? '最近助播' : '场次明细', '列出当前筛选范围内的会话。', sessionBody);
+  const windowNode = el('p', { class: 'muted small' });
+  const paginationNote = el('p', { class: 'surface-body muted small', hidden: true }, '已展开超过 100 条场次。自动刷新已暂停，已展开的场次仍在当前快照。');
+  const sessions = panel(overview ? '最近助播' : '场次明细', '列出当前筛选范围内的会话。', el('div', {}, sessionBody, paginationNote));
   const exceptions = panel('异常分类', '按异常事件次数汇总。', exceptionBody);
   const trends = panel('助播趋势', '按北京时间和场次开场日期统计。', trendBody);
   const latency = panel('回复送音时延', latencyDescription, latencyBody);
@@ -293,7 +301,7 @@ export async function renderReports(container, api, mode, { overview = false, us
     el('a', { href: '#/admin/users', class: 'btn btn-small' }, '管理用户'));
   const deviceStatus = admin ? null : deviceStatusPanel(api);
   const title = overview ? '平台总览' : (admin ? '数据分析' : '数据统计');
-  container.replaceChildren(heading(title, admin ? '查看账号使用和直播运行情况。' : '查看本工作区的助播记录和运行异常。', filters), filterWarning, metrics,
+  container.replaceChildren(heading(title, admin ? '查看账号使用和直播运行情况。' : '查看本工作区的助播记录和运行异常。', filters), filterWarning, refreshWarning, metrics,
     ...(deviceStatus ? [deviceStatus.element] : []),
     overview ? el('div', { class: 'report-grid' }, sessions, current) : el('div', { class: 'report-grid' }, trends, exceptions),
     ...(!overview ? [latency, sessions] : []), windowNode);
@@ -301,6 +309,16 @@ export async function renderReports(container, api, mode, { overview = false, us
   let selectedUser = admin ? userId : '';
   let sequence = 0;
   let rows = [];
+  let nextButton = null;
+  let shownScope = null;
+  let snapshotTime = null;
+  let pending = null;
+  let reading = false;
+  let timer;
+  const initialLimit = overview ? 5 : 20;
+  const isAttached = () => !signal.aborted && container.isConnected;
+  const isVisible = () => isAttached() && document.visibilityState === 'visible';
+  const dialogOpen = () => Boolean(document.querySelector('dialog[open]'));
 
   function filtersForRequest() {
     return { range_days: range.value, [admin ? 'user_id' : 'room_id']: scope.disabled ? selectedUser : scope.value };
@@ -320,66 +338,147 @@ export async function renderReports(container, api, mode, { overview = false, us
         ['正在助播', number(data.active_sessions)], ['在线设备', number(data.online_devices)], ['快照时间', datetime(data.as_of)],
       ])));
     }
-    if (data.window_start && data.window_end) windowNode.textContent = `统计日期 ${businessDay(data.window_start)} 至 ${validityDay(data.window_end)} · 北京时间`;
+    if (data.window_start && data.window_end) {
+      const label = `统计日期 ${businessDay(data.window_start)} 至 ${validityDay(data.window_end)}`;
+      const timestamp = pipelineTime(data.as_of);
+      windowNode.replaceChildren(label, ...(timestamp ? [' · 快照 ', el('time', { datetime: data.as_of }, timestamp)] : []), ' · 北京时间');
+    }
   }
 
-  function drawSessions(data, generation, selection, append = false) {
+  function updatePagination() {
+    const deep = rows.length > maxDashboardPage;
+    paginationNote.hidden = !deep;
+    refresh.textContent = deep ? '刷新最新 100 条' : '刷新';
+  }
+
+  function drawSessions(data, selection, append = false) {
+    const focused = document.activeElement;
+    const focusKey = sessionBody.contains(focused) ? focused.dataset.sessionAction : null;
     rows = append ? [...rows, ...data.items] : data.items;
+    nextButton = null;
+    updatePagination();
     if (!rows.length) { sessionBody.replaceChildren(empty('当前范围内没有助播场次。')); return; }
     const columns = [...(admin ? ['商户'] : []), '直播间', '开场时间', '状态', '已播答复', '异常', '详情'];
     sessionBody.replaceChildren(table(columns, rows.map((item) => [
       ...(admin ? [item.workspace_name] : []), item.room_label, datetime(item.started_at), pill(item.status, item.status === 'active' ? '运行中' : null),
-      number(item.reply_count), number(item.incident_count), el('button', { class: 'button-link', type: 'button', onclick: () => showSessionDetail(api, item.id, item.room_label, { admin }) }, '查看'),
+      number(item.reply_count), number(item.incident_count), el('button', { class: 'button-link', type: 'button', 'data-session-action': item.id,
+        onclick: () => showSessionDetail(api, item.id, item.room_label, { admin }) }, '查看'),
     ])));
+    if (focusKey) Array.from(sessionBody.querySelectorAll('[data-session-action]'))
+      .find((button) => button.dataset.sessionAction === focusKey)?.focus({ preventScroll: true });
     if (data.next_cursor) {
-      const next = button('加载更多', async () => {
-        next.disabled = true;
-        try {
-          const { data: more } = await api(`${prefix}/sessions${query({ ...selection, cursor: data.next_cursor, limit: overview ? 5 : 20 })}`);
-          if (generation === sequence) drawSessions(more, generation, selection, true);
-        } catch (error) {
-          if (generation === sequence && error.name !== 'AbortError') {
-            next.remove();
-            footer.append(loadError(error, () => load()));
-          }
-        } finally { next.disabled = false; }
-      }, 'btn-small');
-      const footer = el('div', { class: 'pager' }, next);
+      const pageError = errorArea();
+      nextButton = button('加载更多', () => loadNext(selection, data.next_cursor, pageError), 'btn-small');
+      const footer = el('div', { class: 'pager' }, nextButton);
       sessionBody.append(footer);
+      sessionBody.append(pageError);
     }
   }
 
-  async function load() {
-    const generation = ++sequence;
-    const selection = filtersForRequest();
-    const params = query(selection);
-    refresh.disabled = true;
-    [metrics, sessionBody, trendBody, exceptionBody, recentStatus, latencyBody].forEach((section) => section.replaceChildren(empty('正在读取…')));
-    windowNode.textContent = '';
-    function fetchSection(path, section, draw) {
-      return api(`${prefix}${path}`).then(({ data }) => {
-        if (generation === sequence) draw(data);
-      }).catch((error) => {
-        if (generation === sequence && error.name !== 'AbortError') {
-          const retry = section === latencyBody ? () => {
-            if (generation !== sequence) return;
-            section.replaceChildren(empty('正在读取…'));
-            return fetchSection(path, section, draw);
-          } : load;
-          section.replaceChildren(loadError(error, retry));
-          if (overview && section === metrics) recentStatus.replaceChildren(empty('暂时无法读取当前状态。'));
-        }
-      });
+  function dashboard(selection, limit, cursor) {
+    return api(`${prefix}/dashboard${query({ ...selection, limit, cursor, overview: overview || undefined })}`);
+  }
+
+  function setReading(value) {
+    reading = refresh.disabled = value;
+    if (nextButton) nextButton.disabled = value;
+  }
+
+  function schedule() {
+    window.clearTimeout(timer);
+    if (isVisible() && !reading && rows.length <= maxDashboardPage) {
+      timer = window.setTimeout(() => {
+        if (dialogOpen()) schedule();
+        else if (isVisible()) load(true);
+      }, reportRefreshInterval);
     }
-    const requests = [fetchSection(`/summary${params}`, metrics, drawSummary),
-      fetchSection(`/sessions${query({ ...selection, limit: overview ? 5 : 20 })}`, sessionBody, (data) => drawSessions(data, generation, selection))];
-    if (!overview) requests.push(fetchSection(`/trends${params}`, trendBody, (data) => drawTrends(trendBody, data.items || [])),
-      fetchSection(`/exceptions${params}`, exceptionBody, (data) => exceptionBody.replaceChildren(data.items?.length
-        ? table(['异常类型', '发生次数'], data.items.map((item) => [incidentName(item.code), number(item.count)]))
-        : empty('当前范围内没有异常记录。'))),
-      fetchSection(`/playback-latency${params}`, latencyBody, (data) => drawLatency(latencyBody, data)));
-    await Promise.all(requests);
-    if (generation === sequence) refresh.disabled = false;
+  }
+
+  function load(automatic = false) {
+    if (!isAttached() || (automatic && (reading || !isVisible() || rows.length > maxDashboardPage))) return;
+    const selection = filtersForRequest();
+    const key = query(selection);
+    const retain = key === shownScope;
+    const limit = retain ? Math.min(maxDashboardPage, Math.max(initialLimit, rows.length)) : initialLimit;
+    pending = { selection, key, limit, generation: ++sequence, automatic };
+    if (!retain) {
+      shownScope = snapshotTime = nextButton = null;
+      rows = [];
+      updatePagination();
+      refreshWarning.hidden = true;
+      windowNode.textContent = '';
+      for (const section of [metrics, sessionBody, trendBody, exceptionBody, recentStatus, latencyBody]) {
+        section.replaceChildren(empty('正在读取…'));
+      }
+    }
+    return readPending();
+  }
+
+  async function readPending() {
+    if (reading || !pending || !isAttached()) return;
+    setReading(true);
+    window.clearTimeout(timer);
+    try {
+      while (pending && isAttached()) {
+        const { selection, key, limit, generation, automatic } = pending;
+        pending = null;
+        try {
+          const { data } = await dashboard(selection, limit);
+          if (!isAttached() || generation !== sequence || (automatic && (!isVisible() || dialogOpen()))) continue;
+          if (!data?.as_of || !data.summary || !Array.isArray(data.sessions?.items) || (!overview
+            && (!Array.isArray(data.trends?.items) || !Array.isArray(data.exceptions?.items) || !data.playback_latency))) {
+            throw new Error('报表返回的数据不完整。');
+          }
+          drawSummary({ ...data.summary, as_of: data.as_of, window_start: data.window_start, window_end: data.window_end });
+          drawSessions(data.sessions, selection);
+          if (!overview) {
+            drawTrends(trendBody, data.trends.items);
+            exceptionBody.replaceChildren(data.exceptions.items.length
+              ? table(['异常类型', '发生次数'], data.exceptions.items.map((item) => [incidentName(item.code), number(item.count)]))
+              : empty('当前范围内没有异常记录。'));
+            drawLatency(latencyBody, data.playback_latency);
+          }
+          shownScope = key;
+          snapshotTime = data.as_of;
+          refreshWarning.hidden = true;
+        } catch (error) {
+          if (!isAttached() || generation !== sequence || error.name === 'AbortError') continue;
+          if (shownScope === key) {
+            refreshWarning.textContent = `刷新报表失败，仍显示上次成功读取的快照。${message(error)}`;
+            refreshWarning.hidden = false;
+          } else {
+            metrics.replaceChildren(loadError(error, () => load()));
+            for (const section of [sessionBody, trendBody, exceptionBody, recentStatus, latencyBody]) section.replaceChildren(empty('暂时无可用数据。'));
+          }
+        }
+      }
+    } finally {
+      setReading(false);
+      schedule();
+    }
+  }
+
+  async function loadNext(selection, cursor, pageError) {
+    if (reading || !isAttached()) return;
+    const generation = sequence;
+    setReading(true);
+    window.clearTimeout(timer);
+    pageError.hidden = true;
+    try {
+      const { data } = await dashboard(selection, initialLimit, cursor);
+      if (!isAttached() || generation !== sequence) return;
+      if (data.as_of !== snapshotTime) throw new Error('场次快照已经变化，请刷新后继续。');
+      drawSessions(data.sessions, selection, true);
+    } catch (error) {
+      if (isAttached() && generation === sequence && error.name !== 'AbortError') {
+        pageError.textContent = message(error);
+        pageError.hidden = false;
+      }
+    } finally {
+      setReading(false);
+      if (pending) await readPending();
+      else schedule();
+    }
   }
 
   async function loadFilter() {
@@ -397,7 +496,9 @@ export async function renderReports(container, api, mode, { overview = false, us
     }
   }
 
-  range.addEventListener('change', load);
+  range.addEventListener('change', () => load());
   scope.addEventListener('change', () => { selectedUser = scope.value; load(); });
+  document.addEventListener('visibilitychange', schedule, { signal });
+  signal.addEventListener('abort', () => window.clearTimeout(timer), { once: true });
   await Promise.all([loadFilter(), load(), deviceStatus?.load()]);
 }

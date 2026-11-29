@@ -1,7 +1,5 @@
 """Room-level readiness of the current private audio cache entries."""
 
-from collections.abc import Iterator
-
 from fastapi import APIRouter, Depends, Request
 from sqlalchemy import and_, case, select
 from sqlalchemy.orm import Session
@@ -9,7 +7,7 @@ from sqlalchemy.orm import Session
 from .adapters.minimax import MiniMaxTTS
 from .audio_cache import audio_fingerprint
 from .contracts import ApiError, success
-from .db import iso, utc_now
+from .db import get_read_snapshot, iso, utc_now
 from .faq_audio import FaqAudio, FaqAudioKey
 from .models import Faq, FaqVersion, Room, RoomGrant, VoiceProfile, WorkspaceSettings, active_room_grant_filter
 from .narration_audio import MAX_LINE_POSITION, NarrationAudio, NarrationAudioKey
@@ -19,14 +17,6 @@ from .security import get_principal, require_merchant
 
 
 router = APIRouter()
-
-
-def readiness_db(request: Request) -> Iterator[Session]:
-    with request.app.state.session_factory() as db:
-        # The room scope and both counts must observe the same committed state as authentication.
-        if db.get_bind().dialect.name == "postgresql":
-            db.connection(execution_options={"isolation_level": "REPEATABLE READ"})
-        yield db
 
 
 def faq_readiness(db: Session, room: Room, voice: VoiceProfile, profile: str) -> dict[str, int]:
@@ -82,7 +72,7 @@ def narration_readiness(db: Session, room: Room, voice: VoiceProfile, profile: s
 
 
 @router.get("/rooms/{room_id}/audio-readiness")
-def room_audio_readiness(room_id: str, request: Request, db: Session = Depends(readiness_db)):
+def room_audio_readiness(room_id: str, request: Request, db: Session = Depends(get_read_snapshot)):
     now = utc_now()
     principal = require_merchant(get_principal(request, db))
     query = (

@@ -65,3 +65,10 @@ def get_db(request: Request) -> Iterator[Session]:
         if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
             reserve_sqlite_writer(session)
         yield session
+
+
+def get_read_snapshot(request: Request) -> Iterator[Session]:
+    with request.app.state.session_factory() as session:
+        if session.get_bind().dialect.name == "postgresql":
+            session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+        yield session

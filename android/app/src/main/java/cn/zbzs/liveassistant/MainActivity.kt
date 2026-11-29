@@ -115,7 +115,7 @@ class MainActivity : Activity() {
 
     private val statusPoll = object : Runnable {
         override fun run() {
-            updateStatus()
+            if (clearRevokedLocalScene()) render() else updateStatus()
             val available = session
             if (loggedIn && !busy && !refreshingSession && available != null &&
                 currentPage == "直播" && available.text("status") !in terminalStates
@@ -140,9 +140,17 @@ class MainActivity : Activity() {
                         }.onFailure { error ->
                             playbackRequestedAt = null
                             updateStatus()
-                            if (error is ApiError && (error.status == 401 || error.status == 403)) {
-                                handleError(error)
-                                render()
+                            if (error is ApiError) {
+                                when (error.status) {
+                                    401, 403 -> {
+                                        handleError(error)
+                                        render()
+                                    }
+                                    404 -> {
+                                        releaseLocalScene("此场次已不可用，已清除本机记录。")
+                                        render()
+                                    }
+                                }
                             }
                         }
                     }
@@ -321,7 +329,8 @@ class MainActivity : Activity() {
         status(page)
 
         val live = session
-        val active = live != null && live.text("status") !in terminalStates
+        val history = live?.text("status") in terminalStates
+        val active = live != null && !history
         val card = page.card()
         card.heading("直播间", 18)
         if (active) {
@@ -407,14 +416,20 @@ class MainActivity : Activity() {
         }
 
         page.card().apply {
-            heading("场次与送音", 18)
+            heading(if (history) "最近一次场次" else "场次与送音", 18)
+            if (history) {
+                live?.text("room_label")?.takeIf(String::isNotEmpty)?.let { description(it) }
+                description(if (live?.text("source") == "fixture") "本地联调" else "抖音评论源")
+            }
             sessionStatus = description("")
             sessionRecovery = description("").apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
-            deviceStatus = description("")
-            heading("当前播报", 16)
-            currentPlaybackStatus = description("")
-            playbackWaiting = description("")
-            playbackReceipt = description("")
+            if (!history) {
+                deviceStatus = description("")
+                heading("当前播报", 16)
+                currentPlaybackStatus = description("")
+                playbackWaiting = description("")
+                playbackReceipt = description("")
+            }
             if (active) {
                 if (live.text("mode") == "attended") {
                     val narrationEnabled = live.optBoolean("narration_enabled")
@@ -448,10 +463,10 @@ class MainActivity : Activity() {
                 notice = "已停止本机送音"
                 render()
             }
-            if (live != null) action("场次诊断", false) { showDiagnostics(live.text("id")) }
+            if (live != null) action(if (history) "最近场次诊断" else "场次诊断", false) { showDiagnostics(live.text("id")) }
         }
         page.card().apply {
-            heading("最近弹幕", 18)
+            heading(if (history) "最近场次弹幕" else "最近弹幕", 18)
             if (live != null) action("刷新弹幕", false) { refreshComments(manual = true) }
             commentPanel = linear().also { addView(it) }
             renderComments()
@@ -1145,32 +1160,46 @@ class MainActivity : Activity() {
 
     private fun openLive() {
         selectedRoom = config?.data?.text("default_room_id").orEmpty().ifEmpty { rooms.firstOrNull()?.text("id").orEmpty() }
-        val existing = api.lastSessionId
         render()
-        if (!api.installationRevoked && (deviceId.isEmpty() || (session == null && existing.isNotEmpty()))) submit({
-            val id = deviceId.ifEmpty(api::registerInstallation)
-            val current = api.call("GET", "app/sessions/current?device_id=$id").data
-            val localSession = if (current.text("id").isNotEmpty() && sceneUsesLocalDevice(id, current.text("device_id"))) {
-                current
-            } else if (existing.isNotEmpty()) {
+        if (needsLocalSceneRestore()) restoreLocalScene()
+    }
+
+    private fun needsLocalSceneRestore(): Boolean = !api.installationRevoked &&
+        (deviceId.isEmpty() || session == null && api.lastSessionId.isNotEmpty())
+
+    private fun restoreLocalScene() {
+        val scope = api.loginScope ?: return
+        val remembered = api.lastSessionId
+        val knownDevice = deviceId
+        submit({
+            val id = knownDevice.ifEmpty { api.registerInstallation(scope) }
+            val current = api.call("GET", "app/sessions/current?device_id=${URLEncoder.encode(id, "UTF-8")}",
+                expectedScope = scope).data
+            val local = chooseRestoredScene(id, current, remembered, ::sceneIdentity) { previousId ->
                 try {
-                    api.call("GET", "app/sessions/$existing").data.takeIf {
-                        sceneUsesLocalDevice(id, it.text("device_id"))
-                    } ?: JSONObject()
+                    api.call("GET", "app/sessions/${URLEncoder.encode(previousId, "UTF-8")}", expectedScope = scope).data
                 } catch (error: ApiError) {
-                    if (error.status == 404) JSONObject() else throw error
+                    if (error.status == 404) null else throw error
                 }
-            } else JSONObject()
-            id to localSession
-        }) { (id, current) ->
+            }
+            id to local
+        }) { (id, local) ->
+            if (!api.isCurrent(scope)) return@submit
+            if (api.installationRevoked) {
+                if (clearRevokedLocalScene()) render()
+                return@submit
+            }
             deviceId = id
-            if (current.text("id").isEmpty()) api.lastSessionId = "" else acceptSession(current)
+            if (local != null) acceptSession(local)
+            else if (session != null) releaseLocalScene("未找到此设备的场次，已清除本机记录。")
+            else api.lastSessionId = ""
             render()
         }
     }
 
     private fun reload() = submit({ loadConfig() }) {
         if (selectedRoom.isEmpty() || rooms.none { it.text("id") == selectedRoom }) openLive()
+        else if (needsLocalSceneRestore()) restoreLocalScene()
         else render()
     }
 
@@ -1277,19 +1306,18 @@ class MainActivity : Activity() {
 
     private fun connectDevice() {
         if (showRevokedInstallation()) return
+        val scope = api.loginScope ?: return
         val connectionVersion = PlaybackStatus.stopVersion.get()
-        submit({ api.registerInstallation() }) {
+        submit({ api.registerInstallation(scope) }) {
+            if (!api.isCurrent(scope)) return@submit
+            val deviceChanged = deviceId.isNotEmpty() && deviceId != it
             deviceId = it
             if (!api.installationRevoked && connectionVersion == PlaybackStatus.stopVersion.get()) {
                 PlaybackService.start(this, deviceId)
             }
             render()
-            if (session == null || session?.text("status") == "ready" || pendingTransfer != null) submit({
-                api.call("GET", "app/sessions/current?device_id=$deviceId").data
-            }) { current ->
-                acceptSession(current)
-                render()
-            }
+            val phase = session?.text("status").orEmpty()
+            if (deviceChanged || phase.isEmpty() || phase == "ready" || phase in terminalStates || pendingTransfer != null) restoreLocalScene()
         }
     }
 
@@ -1560,7 +1588,7 @@ class MainActivity : Activity() {
         val key = createSessionKey?.takeIf { it.signature == signature }?.value
             ?: UUID.randomUUID().toString().also { createSessionKey = ActionKey(signature, it) }
         submit({
-            val id = deviceId.ifEmpty(api::registerInstallation)
+            val id = deviceId.ifEmpty { api.registerInstallation() }
             val created = api.call("POST", "app/sessions",
                 json("room_id" to room, "mode" to mode, "device_id" to id, "narration_enabled" to narrationEnabled),
                 idempotencyKey = key).data
@@ -1580,6 +1608,7 @@ class MainActivity : Activity() {
 
     private fun issue(action: String, localStop: Boolean = false, armAfter: Boolean = false) {
         val current = session ?: return
+        if (!sceneIdentity(current).maySendControls()) return
         val localId = deviceId
         if (!sceneUsesLocalDevice(localId, current.text("device_id"))) {
             releaseLocalScene()
@@ -1624,15 +1653,18 @@ class MainActivity : Activity() {
     }
 
     private fun acceptSession(value: JSONObject, requestedAt: Long? = null): Boolean {
-        val id = value.text("id")
+        val identity = sceneIdentity(value)
+        val id = identity.id
         if (id.isEmpty()) {
             playbackRequestedAt = null
             return false
         }
-        if (!sceneUsesLocalDevice(deviceId, value.text("device_id"))) {
+        if (!sceneUsesLocalDevice(deviceId, identity.deviceId)) {
             if (session?.text("id") == id || api.lastSessionId == id) releaseLocalScene()
             return false
         }
+        val rememberedId = identity.rememberedId(deviceId) ?: return false
+        if (api.installationRevoked) return false
         val changedSession = session?.text("id") != id
         if (!voicePreviewSceneAllowsPlayback(value.text("status"))) cancelVoicePreview("场次状态已变化，试听已停止。")
         if (changedSession) clearComments()
@@ -1649,13 +1681,16 @@ class MainActivity : Activity() {
         session = value
         if (pendingTransfer?.sceneId == id) pendingTransfer = null
         acceptPlaybackSnapshot(value.optJSONObject("playback"), requestedAt)
-        api.lastSessionId = if (value.text("status") in terminalStates) "" else id
+        api.lastSessionId = rememberedId
         if (value.text("status") in terminalStates && PlaybackStatus.armed) PlaybackService.stop(this)
         if (changedSession) refreshComments()
         return true
     }
 
-    private fun releaseLocalScene() {
+    private fun sceneIdentity(value: JSONObject) = LocalSceneIdentity(
+        value.text("id"), value.text("device_id"), value.text("source"), value.text("status"))
+
+    private fun releaseLocalScene(message: String = "场次已由其他设备或登录会话接管，本机已退出场控。") {
         PlaybackService.disarm(this)
         session = null
         api.lastSessionId = ""
@@ -1667,7 +1702,7 @@ class MainActivity : Activity() {
         audioReadinessDialog?.dismiss()
         startReadinessDialog?.dismiss()
         clearComments()
-        notice = "场次已由其他设备或登录会话接管，本机已退出场控。"
+        notice = message
     }
 
     private fun acceptPlaybackSnapshot(value: JSONObject?, requestedAt: Long?) {
@@ -1960,10 +1995,12 @@ class MainActivity : Activity() {
     }
 
     private fun showDiagnostics(sessionId: String) {
-        if (sessionId.isEmpty()) return
+        val scope = api.loginScope ?: return
+        val identity = session?.let(::sceneIdentity) ?: return
+        if (api.installationRevoked || identity.rememberedId(deviceId) != sessionId) return
         val content = linear().apply { setPadding(dp(22), dp(6), dp(22), dp(10)) }
         val dialog = AlertDialog.Builder(this)
-            .setTitle("场次诊断")
+            .setTitle(if (identity.status in terminalStates) "最近场次诊断" else "场次诊断")
             .setView(ScrollView(this).apply { addView(content) })
             .setPositiveButton("关闭", null)
             .setNeutralButton("刷新", null)
@@ -1982,11 +2019,25 @@ class MainActivity : Activity() {
                     content.description("正在读取场次诊断…")
                 }
                 commentJobs.execute {
-                    val result = runCatching { api.call("GET", "app/sessions/$sessionId/diagnostics").data }
+                    val result = runCatching { api.call("GET", "app/sessions/$sessionId/diagnostics", expectedScope = scope).data }
                     main.post {
                         if (isDestroyed || !dialog.isShowing) return@post
-                        if (!loggedIn || session?.text("id") != sessionId) {
+                        val error = result.exceptionOrNull()
+                        val scopedScene = loggedIn && session?.let(::sceneIdentity)?.rememberedId(deviceId) == sessionId
+                        val scopedLogin = api.isCurrent(scope)
+                        if (scopedScene && (scopedLogin || api.user == null) && error is ApiError &&
+                            (error.status == 401 || error.status == 403 && !api.hasCredentials)) {
+                            handleError(error)
+                            render()
+                            return@post
+                        }
+                        if (!scopedScene || !scopedLogin || api.installationRevoked) {
                             dialog.dismiss()
+                            return@post
+                        }
+                        if (error is ApiError && error.status == 404 && error.code == "session_not_found") {
+                            releaseLocalScene("此场次已不可用，已清除本机记录。")
+                            render()
                             return@post
                         }
                         refresh.isEnabled = true
@@ -2300,7 +2351,15 @@ class MainActivity : Activity() {
 
     private fun showRevokedInstallation(): Boolean {
         if (!api.installationRevoked) return false
+        clearRevokedLocalScene()
         render()
+        return true
+    }
+
+    private fun clearRevokedLocalScene(): Boolean {
+        if (!api.installationRevoked || session == null && api.lastSessionId.isEmpty() && pendingTransfer == null) return false
+        pendingTransfer = null
+        releaseLocalScene(INSTALLATION_REVOKED_MESSAGE)
         return true
     }
 
@@ -2336,6 +2395,7 @@ class MainActivity : Activity() {
     private fun handleError(error: Throwable) {
         if (error is ApiError && error.installationRevoked) {
             PlaybackService.stop(this)
+            clearRevokedLocalScene()
             return
         }
         if (error is SessionConflict) {
@@ -2553,7 +2613,7 @@ class MainActivity : Activity() {
         private val MODEL_MODES = listOf("off" to "关闭", "observe" to "仅记录", "assist" to "播报已审回复")
         private val FACT_LOCAL_TIME = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm")
             .withResolverStyle(ResolverStyle.STRICT)
-        private val terminalStates = setOf("ended", "interrupted", "failed")
+        private val terminalStates = terminalSceneStates
         private val INK = Color.rgb(21, 52, 43)
         private val ACCENT = Color.rgb(32, 101, 73)
         private val MUTED = Color.rgb(78, 100, 92)

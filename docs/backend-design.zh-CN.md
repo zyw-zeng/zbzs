@@ -281,6 +281,8 @@ Android「开播检查」针对当前所选房间和模式，显示本机 USB �
 
 暂停后，Android 在「场次与送音」显示原因和核对步骤。点击「恢复助播」复用开播检查，核对的是该场次绑定的房间和模式。现场人员确认后才提交 `resume`。提交前再次检查当前场次代次和设备接手保护期，值守模式还须具备本机 USB 回送和设备通道。worker 恢复后重新核对原平台场次，换场时原场次结束。
 
+重启 Android 后，先查询当前安装占用中的场次。没有当前场次时，同一次登录可重新查询本机最近一场。仅在当前账号、工作区、服务地址及安装仍一致时展示。终态场次用于回看诊断，继续助播时创建新场次。
+
 ```json
 {
   "v": 1,
@@ -359,19 +361,20 @@ Android 在确认音轨开始送音时记录 `playing`，按播放位置确认�
 
 P50、P95 采用最近秩法。把有效时延从小到大排序，分别读取从 1 开始的第 `ceil(0.50 × n)`、`ceil(0.95 × n)` 项。零样本的分位数为空，实际零毫秒可作为样本。单场诊断和 Web 总览使用同一口径，整场统计覆盖所有符合条件的任务。独立观众端听音单独在现场登记。
 
-首次查询由服务端生成 `as_of`，同次看板的后续查询沿用此时点和区间。筛选场次开始时间、播放完成入库时间与异常入库时间均以此为事实截止点。单请求使用一致读快照。刷新后重新取时点，纳入迟到回执，设备在线等当前状态继续标明单独的快照时间。
+看板通过一次聚合请求读取汇总、趋势、异常、时延与首批场次。服务端生成同一个 `as_of` 和业务日区间，在一致读事务内完成权限校验及聚合。场次开场时间、有效完成回执和异常事件都受此时点限制。跨午夜完成的回复沿用场次开场日。刷新重新取时点并纳入迟到回执，设备在线等当前状态按快照时间标注。
 
 ### 9.2 查询路径与分页
 
 | 入口 | 路径及筛选 |
 | --- | --- |
+| 看板快照 | `GET /admin/analytics/dashboard` 或 `GET /reports/dashboard`。管理员可按 `user_id` 筛选，商户可按 `room_id` 筛选。平台总览传 `overview=true` 只读汇总和场次，数据分析和数据统计读取完整聚合 |
 | 管理员分析 | `GET /admin/analytics/{summary,trends,sessions,exceptions}`。支持全部商户或可选 `user_id`，时间用 `range_days`，单场详情使用 `GET /admin/analytics/sessions/{id}` |
 | 商户报表 | `GET /reports/{summary,trends,sessions,exceptions}`，单场使用 `GET /reports/sessions/{id}`。支持 `range_days` 和可选 `room_id`，工作区由认证上下文限定 |
 | 互动回复送音时延 | `GET /reports/playback-latency` 与 `GET /admin/analytics/playback-latency`，沿用近 7／30 天、商户房间与管理员用户过滤。真实来源及本地联调分别返回总体与每日样本 |
 
 总览、趋势、异常分类和场次列表共享同一组筛选。异常下钻继承时间和账号或房间条件，附加异常类别。商户可查询本工作区留存的历史房间及场次，接口对房间 ID、场次 ID 和游标分别校验归属。管理员仅可查看运营元数据。场次列表使用 `started_at DESC, id DESC` 做游标分页；异常列表按异常发生时间与事件 ID 做稳定排序。响应返回 `next_cursor`，游标绑定查询范围和查询时点，修改筛选后重新从第一页请求。越权资源返回 `404`，无效筛选或游标返回 `422`。
 
-索引覆盖场次的工作区、房间、开始时间及稳定排序键，以及任务的场次、类型和完成状态，异常的场次、类别和时间。首版查询持久化事实。页面切换筛选时替换上一组响应，晚到的旧响应按请求筛选条件丢弃。
+索引覆盖场次的工作区、房间、开始时间及稳定排序键，以及任务的场次、类型和完成状态，异常的场次、类别和时间。看板游标绑定登录权限、筛选范围、截止时间和分页位置。追加页继续使用原截止时间统计场次、回执和异常。场次运行状态由该页请求时可读的数据给出。页面切换筛选时替换上一组响应，晚到的旧响应按请求筛选条件丢弃。
 
 **验收。** 以业务日 23:59 开场、次日送音完成的用例核对日期归属。对同一完成回执重放三次仍为一次播报；同场有两次独立 USB 异常时计一场异常、两次异常。不同商户使用相同房间键时各自只读自有数据。7 天和 30 天的概览、日趋势和会话下钻使用同一分母，换页排序稳定。
 
@@ -401,6 +404,7 @@ P50、P95 采用最近秩法。把有效时延从小到大排序，分别读取�
 | `GET/POST /admin/users/{id}/room-grants` | 只允许平台管理员读取及录入该商户的房间授权。列表按房间标识分页，支持 `room_key` 精确筛选，返回当前资格状态、已经绑定的房间名称、许可范围、UTC 截止时间和 `etag`。创建时提交 `room_key`、`authorization_ref`、`valid_until` 和 `Idempotency-Key` 请求头，许可字段默认关闭，重复房间返回 `409` |
 | `PATCH /admin/users/{id}/room-grants/{grant_id}`、`POST /admin/users/{id}/room-grants/{grant_id}/revoke` | 更新有效期或用途、恢复或撤权。带 `If-Match` 和 `Idempotency-Key`，过期版本返回 `412` 及当前记录。恢复提交 `restore_revoked=true` 和该房间未使用过的审批编号，撤权使用独立审批编号。CLI 与网页共享版本和管理员审计 |
 | `GET /admin/analytics/{summary,trends,sessions,exceptions}`、`GET /admin/analytics/sessions/{id}` | 管理员使用 `range_days=7` 或 `30` 与可选 `user_id`，获取平台统计、趋势、场次列表、异常明细或单场详情。`summary` 的 `account_status` 包含 `active`、`due_soon`、`expired`、`disabled`，与 `as_of` 取同一时点。管理员用户详情复用按账号筛选的 7 天汇总 |
+| `GET /admin/analytics/dashboard` | 平台管理员读取一致时点的看板，沿用 `user_id`、`range_days`、`limit`。平台总览提交 `overview=true`。用原筛选条件和 `cursor` 读取下一批场次 |
 | `GET /admin/operations` | 平台管理员读取 worker 心跳、当前场次的评论源与设备状态、待播时间和回执，以及近 15 分钟的来源、语音和设备故障。默认返回最近 30 个占用中的场次，每次最多 100 个 |
 
 房间授权有效期包含所选北京时间日期。普通更新省略许可字段时沿用原值，恢复时省略该字段则关闭对应许可。迁移 `0016_room_grant_revision` 为存量授权初始化版本。网页发生版本冲突时保留输入，管理员核对当前记录后再提交。
@@ -419,6 +423,7 @@ P50、P95 采用最近秩法。把有效时延从小到大排序，分别读取�
 | `GET /voice-profiles` | 商户读取工作区可用音色及显示名 |
 | `POST /voice-profiles/{voice_id}/preview` | Web 与 Android 商户试听本工作区启用的音色，可提交空对象。响应为私有且不可缓存的 JSON，包含 `voice_profile_id`、`source`、`format`、`duration_ms`、`sha256` 和 `wav_base64`。本地联调返回标记为 `fixture` 的测试音。未缓存请求受工作区频控约束 |
 | `GET /reports/{summary,trends,sessions,exceptions}`、`GET /reports/sessions/{id}` | 商户查看自身报表。`range_days=7` 或 `30`，支持可选 `room_id`，汇总、趋势和下钻采用同一过滤与口径。单场返回最近 20 条 `comment_decisions`，`pipeline.playback` 为当前送音快照，`device_transfers` 返回设备交接时间。交接记录独立于运行异常统计 |
+| `GET /reports/dashboard` | 商户读取本工作区一致时点的看板，支持 `room_id`、`range_days` 和 `limit`。用原筛选条件和 `cursor` 读取下一批场次 |
 | `GET /reports/device-status` | 商户读取当前工作区 `online_devices`、`usb_ready_devices`、`latest_online_at` 和 `as_of`。快照独立于日期和房间筛选。没有在线设备时 `latest_online_at` 为空 |
 | `POST /app/installations` | Android 登录后按工作区和安装标识幂等登记并获取独立设备身份。登记设备后仍须取得场次短期播放租约 |
 | `GET /app/installations` | 商户 Web 和 Android 按 `limit`、`cursor` 查看本人及当前工作区的设备。每项返回服务端设备 ID、名称、登记时间、停用时间、`online`／`offline`／`revoked` 状态及 USB 就绪。分页返回 `next_cursor` 和 `as_of` |
@@ -436,6 +441,8 @@ P50、P95 采用最近秩法。把有效时延从小到大排序，分别读取�
 | `GET /devices/media/{id}?task_id=…` | 设备凭令牌下载任务对应的私有音频。下载前核对设备、工作区、有效租约、任务代次和期限 |
 
 Android 场次读取和控制响应、商户与管理员的单场详情、管理员运行诊断提供可空的 `status_reason_code`。存量场次或没有已知原因时为 `null`，界面使用通用提示。响应只发送已定义的原因码。
+
+看板快照响应包含 `as_of`、`window_start`、`window_end` 和 `sessions`，不可缓存。首次请求还返回 `summary`、`trends`、`exceptions` 及 `playback_latency`，平台总览省略后三项。分页请求只返回同一截止时间下的 `sessions`。无效游标或筛选不一致返回 `422`。
 
 开播检查中的 `room_authorization` 表示房间当前许可，`source` 表示配置类型，`timestamp` 表示值守所需来源时间配置。`worker`、`tts` 使用新鲜的进程心跳，`voice` 核对本工作区启用的默认音色，`device` 核对安装与最新 USB 上报，`narration` 核对选中的开场讲解是否已发布。影子模式或本地联调不适用的项目返回 `not_required` 或 `not_requested`。本地联调开启讲解时仍检查默认音色。请求只读取本机配置和数据库，现场评论与观众听音另行验证。
 

@@ -122,6 +122,7 @@ internal class LiveApi(context: Context) {
     private var session: LoginSession? = null
     private var loginAttempt = 0L
     val user: JSONObject? get() = session?.user
+    val loginScope: LoginScope? get() = session?.scope
     val hasCredentials get() = session != null || vault.read().isNotEmpty()
     val installationRevoked: Boolean get() = session?.scope?.installationRevoked == true
 
@@ -184,8 +185,8 @@ internal class LiveApi(context: Context) {
     }
 
     fun call(method: String, path: String, body: JSONObject? = null, etag: String? = null,
-             idempotencyKey: String? = null): ApiReply =
-        authenticatedCall(method, path, body, etag, idempotencyKey).first
+             idempotencyKey: String? = null, expectedScope: LoginScope? = null): ApiReply =
+        authenticatedCall(method, path, body, etag, idempotencyKey, expectedScope).first
 
     private fun authenticatedCall(method: String, path: String, body: JSONObject? = null, etag: String? = null,
                                   idempotencyKey: String? = null, expectedScope: LoginScope? = null): Pair<ApiReply, LoginScope> {
@@ -197,7 +198,11 @@ internal class LiveApi(context: Context) {
             execute(active.scope.origin, method, path, body, active.accessToken, etag, idempotencyKey)
         } catch (error: IOException) {
             if (!isCurrent(active.scope)) throw loginChanged()
-            active.scope.recordFailure(error)
+            if (error is ApiError && error.installationRevoked) synchronized(this) {
+                if (!isCurrent(active.scope)) throw loginChanged()
+                active.scope.recordFailure(error)
+                lastSessionId = ""
+            }
             throw error
         }
         val result = try {
@@ -216,8 +221,9 @@ internal class LiveApi(context: Context) {
         return result to original.scope
     }
 
-    fun registerInstallation(): String {
+    fun registerInstallation(expectedScope: LoginScope? = null): String {
         val active = session ?: throw loginChanged()
+        if (expectedScope != null && active.scope !== expectedScope) throw loginChanged()
         val account = active.user ?: throw IOException("服务器未返回账号资料")
         val key = installationKey(active.scope, account)
         val installationId = synchronized(this) {
