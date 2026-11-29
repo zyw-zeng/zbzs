@@ -86,7 +86,7 @@ export function roomGrantsPanel(api, accountPath, refreshAudit) {
     }
   }
 
-  function showEditor(action, initial, draft = {}) {
+  function showEditor(action, initial, carriedApproval) {
     const [title, submitLabel, saved] = actions[action];
     const isCreate = action === 'create';
     const isRestore = action === 'restore';
@@ -98,11 +98,11 @@ export function roomGrantsPanel(api, accountPath, refreshAudit) {
     let fingerprint, key;
     const room = el('input', { name: 'room_key', required: true, maxlength: '80', autocomplete: 'off', pattern: String.raw`[A-Za-z0-9_\-][A-Za-z0-9_.\-]{0,79}` });
     const reference = el('input', { name: 'authorization_ref', required: true, maxlength: '120', autocomplete: 'off',
-      pattern: String.raw`[A-Za-z0-9][A-Za-z0-9._:\-]{0,119}`, value: draft.authorization_ref });
+      pattern: String.raw`[A-Za-z0-9][A-Za-z0-9._:\-]{0,119}`, value: carriedApproval?.authorization_ref });
     const valid = el('input', { type: 'date', name: 'valid_until', required: true, min: businessDay(),
-      value: draft.valid_until || (initial?.valid_until ? validityDay(initial.valid_until) : '') });
-    const [playback, playbackField] = checkbox('allow_playback', '允许播报', action === 'edit' && (draft.allow_playback ?? initial.allow_playback));
-    const [model, modelField] = checkbox('allow_model', '允许外部模型', action === 'edit' && (draft.allow_model ?? initial.allow_model));
+      value: carriedApproval?.valid_until ?? (initial?.valid_until ? validityDay(initial.valid_until) : '') });
+    const [playback, playbackField] = checkbox('allow_playback', '允许播报', action === 'edit' && initial.allow_playback);
+    const [model, modelField] = checkbox('allow_model', '允许外部模型', action === 'edit' && initial.allow_model);
     const downgrade = notice('关闭播报权限会停止该房间正在运行的值守助播。授权仍允许观察。', 'notice warning');
     const submit = el('button', { type: 'submit', class: `btn ${isRevoke ? 'btn-danger' : 'btn-primary'}` }, submitLabel);
     const error = errorArea();
@@ -113,6 +113,7 @@ export function roomGrantsPanel(api, accountPath, refreshAudit) {
       el('p', {}, '授权记录已有变化。已保留本次输入，请先核对当前版本。'), reload, reloadError, currentView);
     const form = el('form', { class: 'form' },
       isCreate ? field('直播间标识', room) : el('p', {}, initial.room_label || initial.room_key, initial.room_label && ` · ${initial.room_key}`),
+      action === 'edit' && carriedApproval && notice('已带入本次审批引用和有效期。授权权限沿用已有记录，可在此明确调整。'),
       isRevoke && notice('撤销会停止该房间正在运行的助播，并阻止使用此授权开启新场次。', 'notice warning'),
       field('审批引用', reference, '填写非敏感审批单号等可追溯编号。'),
       !isRevoke && field('授权有效期', valid, '所选日期当天有效，按北京时间计算。'),
@@ -167,7 +168,7 @@ export function roomGrantsPanel(api, accountPath, refreshAudit) {
       isCreate && current ? button(current.status === 'revoked' ? '打开现有授权的恢复表单' : '带入草稿编辑现有授权',
         () => {
           if (!isCurrent() || current?.room_key !== roomKey) return;
-          showEditor(editAction(current), current, draftValues());
+          showEditor(editAction(current), current, { authorization_ref: reference.value.trim(), valid_until: valid.value });
         }, 'btn-small')
         : el('p', {}, blocked ? '当前状态已变化。关闭窗口并刷新授权后可查看最新操作。' : '请核对当前记录和本次输入，再确认提交。'));
       error.hidden = true;
