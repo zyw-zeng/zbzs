@@ -3,6 +3,8 @@ package cn.zbzs.liveassistant
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Color
@@ -30,6 +32,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
+import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
@@ -101,6 +104,7 @@ class MainActivity : Activity() {
     private var showCommentLoading = false
     private var commentsFailed = false
     private var diagnosticDialog: AlertDialog? = null
+    private var updateDiagnosticCopy: (() -> Unit)? = null
     private var audioReadinessDialog: AlertDialog? = null
     private var startReadinessDialog: AlertDialog? = null
     private var roomDialog: AlertDialog? = null
@@ -182,6 +186,7 @@ class MainActivity : Activity() {
     override fun onStop() {
         main.removeCallbacks(statusPoll)
         liveViewEpoch++
+        diagnosticDialog?.dismiss()
         audioReadinessDialog?.dismiss()
         startReadinessDialog?.dismiss()
         playbackRequestedAt = null
@@ -250,6 +255,7 @@ class MainActivity : Activity() {
                         if (tab != currentPage) {
                             cancelVoicePreview("已停止试听。")
                             liveViewEpoch++
+                            diagnosticDialog?.dismiss()
                             audioReadinessDialog?.dismiss()
                             startReadinessDialog?.dismiss()
                             playbackRequestedAt = null
@@ -2053,23 +2059,68 @@ class MainActivity : Activity() {
     private fun showDiagnostics(sessionId: String) {
         val scope = api.loginScope ?: return
         val identity = session?.let(::sceneIdentity) ?: return
+        val displayedId = diagnosticId(sessionId) ?: return
         if (api.installationRevoked || identity.rememberedId(deviceId) != sessionId) return
-        val content = linear().apply { setPadding(dp(22), dp(6), dp(22), dp(10)) }
+        diagnosticDialog?.dismiss()
+        val epoch = liveViewEpoch
+        val localDeviceId = deviceId
+        val panel = linear().apply { setPadding(dp(22), dp(6), dp(22), dp(10)) }
+        panel.description("业务场次编号  $displayedId").setTextIsSelectable(true)
+        val copy = panel.action("复制本次诊断摘要", false) { }.apply { isEnabled = false }
+        val copyHint = panel.description("场次状态已变化，请刷新后复制。").apply { visibility = View.GONE }
+        val content = linear().also { panel.addView(it) }
         val dialog = AlertDialog.Builder(this)
             .setTitle(if (identity.status in terminalStates) "最近场次诊断" else "场次诊断")
-            .setView(ScrollView(this).apply { addView(content) })
+            .setView(ScrollView(this).apply { addView(panel) })
             .setPositiveButton("关闭", null)
             .setNeutralButton("刷新", null)
             .create()
         var snapshot: JSONObject? = null
+        var snapshotScene: DiagnosticSummaryScene? = null
         var selectedEventId = ""
+        var selectedTrace: JSONObject? = null
+        fun scopedScene(): JSONObject? = session?.takeIf {
+            diagnosticDialog === dialog && dialog.isShowing && !isDestroyed && loggedIn && currentPage == "直播" &&
+                liveViewEpoch == epoch && deviceId == localDeviceId && sceneIdentity(it).rememberedId(localDeviceId) == sessionId
+        }
+        fun currentSummaryScene(): DiagnosticSummaryScene? = scopedScene()?.takeIf {
+            api.isCurrent(scope) && !api.installationRevoked
+        }?.let { DiagnosticSummaryScene(sessionId, it.text("source"), it.text("mode"), it.text("status"), it.optLong("generation")) }
+
+        fun updateCopy() {
+            val enabled = diagnosticSummaryCurrent(snapshotScene, currentSummaryScene())
+            copy.isEnabled = enabled
+            copyHint.visibility = if (snapshotScene != null && !enabled) View.VISIBLE else View.GONE
+        }
+        copy.setOnClickListener {
+            val accepted = snapshotScene ?: return@setOnClickListener
+            val displayed = snapshot ?: return@setOnClickListener
+            if (!diagnosticSummaryCurrent(accepted, currentSummaryScene())) {
+                updateCopy()
+                return@setOnClickListener
+            }
+            val summary = diagnosticSummaryText(accepted, displayed::text, selectedTrace?.let { trace -> trace::text })
+                ?: return@setOnClickListener
+            val clipboard = getSystemService(ClipboardManager::class.java) ?: return@setOnClickListener
+            clipboard.setPrimaryClip(ClipData.newPlainText("场次诊断摘要", summary))
+            Toast.makeText(this, "已复制诊断摘要", Toast.LENGTH_SHORT).show()
+        }
         dialog.setOnDismissListener {
-            if (diagnosticDialog === dialog) diagnosticDialog = null
+            if (diagnosticDialog === dialog) {
+                diagnosticDialog = null
+                updateDiagnosticCopy = null
+            }
         }
         dialog.setOnShowListener {
             val refresh = dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
             fun load() {
+                val requestScene = currentSummaryScene() ?: run {
+                    dialog.dismiss()
+                    return
+                }
                 refresh.isEnabled = false
+                snapshotScene = null
+                updateCopy()
                 if (snapshot == null) {
                     content.removeAllViews()
                     content.description("正在读取场次诊断…")
@@ -2079,15 +2130,15 @@ class MainActivity : Activity() {
                     main.post {
                         if (isDestroyed || !dialog.isShowing) return@post
                         val error = result.exceptionOrNull()
-                        val scopedScene = loggedIn && session?.let(::sceneIdentity)?.rememberedId(deviceId) == sessionId
+                        val hasScopedScene = scopedScene() != null
                         val scopedLogin = api.isCurrent(scope)
-                        if (scopedScene && (scopedLogin || api.user == null) && error is ApiError &&
+                        if (hasScopedScene && (scopedLogin || api.user == null) && error is ApiError &&
                             (error.status == 401 || error.status == 403 && !api.hasCredentials)) {
                             handleError(error)
                             render()
                             return@post
                         }
-                        if (!scopedScene || !scopedLogin || api.installationRevoked) {
+                        if (!hasScopedScene || !scopedLogin || api.installationRevoked) {
                             dialog.dismiss()
                             return@post
                         }
@@ -2098,16 +2149,29 @@ class MainActivity : Activity() {
                         }
                         refresh.isEnabled = true
                         content.removeAllViews()
-                        result.onSuccess { snapshot = it }.onFailure { error ->
+                        result.onSuccess {
+                            snapshot = it
+                            snapshotScene = requestScene.takeIf { _ -> diagnosticTime(it.text("as_of")) != null }
+                        }.onFailure { error ->
                             if (error is ApiError && error.status in listOf(401, 403, 404)) snapshot = null
                             content.description(if (snapshot == null) "场次诊断暂不可用，请重试"
                             else "刷新失败，显示上次读取的快照").setTextColor(ERROR)
                         }
-                        snapshot?.let { showDiagnosticSnapshot(content, it, selectedEventId) { id -> selectedEventId = id } }
+                        selectedTrace = null
+                        snapshot?.let { displayed ->
+                            showDiagnosticSnapshot(content, displayed, selectedEventId) { id, trace ->
+                                if (snapshot === displayed && diagnosticDialog === dialog) {
+                                    selectedEventId = id
+                                    selectedTrace = trace
+                                }
+                            }
+                        }
+                        updateCopy()
                     }
                 }
             }
             refresh.setOnClickListener { load() }
+            updateDiagnosticCopy = ::updateCopy
             load()
         }
         diagnosticDialog = dialog
@@ -2115,29 +2179,12 @@ class MainActivity : Activity() {
     }
 
     private fun showDiagnosticSnapshot(content: LinearLayout, snapshot: JSONObject, selectedEventId: String,
-                                       selectEvent: (String) -> Unit) {
-        val source = when (snapshot.text("source_state")) {
-            "connected" -> "采集源已连接"
-            "starting" -> "采集源连接中"
-            "expired" -> "采集源信号已过期"
-            "inactive" -> "采集源未运行"
-            "fixture" -> "使用模拟评论源"
-            else -> "采集源状态未知"
-        }
-        val device = when (snapshot.text("device_state")) {
-            "online" -> "设备在线"
-            "stale" -> "设备信号已过期"
-            "missing" -> "未收到设备信号"
-            else -> "设备状态未知"
-        }
+                                       selectEvent: (String, JSONObject) -> Unit) {
+        val source = diagnosticSourceStateLabel(snapshot.text("source_state"))
+        val device = diagnosticDeviceStateLabel(snapshot.text("device_state"))
         val usbStatus = if (snapshot.optBoolean("usb_ready")) "USB 已报告就绪" else "USB 未就绪"
         content.description("$source · $device · $usbStatus")
-        content.diagnosticTimes(snapshot, listOf(
-            "as_of" to "快照时间",
-            "last_device_at" to "最近设备信号",
-            "last_comment_at" to "最近评论",
-            "last_receipt_at" to "最近设备回执"
-        ))
+        content.diagnosticTimes(snapshot, diagnosticSnapshotTimes)
 
         renderReplyLatency(content, snapshot.optJSONObject("reply_latency"))
         content.heading("最近送音链路", 17)
@@ -2151,7 +2198,7 @@ class MainActivity : Activity() {
         val details = linear()
         fun showTrace(index: Int) {
             val trace = traces.getOrNull(index) ?: return
-            selectEvent(if (index == 0) "" else trace.text("event_id"))
+            selectEvent(if (index == 0) "" else trace.text("event_id"), trace)
             details.removeAllViews()
             renderDiagnosticTrace(details, trace)
         }
@@ -2162,7 +2209,7 @@ class MainActivity : Activity() {
                 if (received == null) label else "$label · $received"
             }, selected).onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                    showTrace(position)
+                    if (parent?.isAttachedToWindow == true) showTrace(position)
                 }
 
                 override fun onNothingSelected(parent: AdapterView<*>?) = Unit
@@ -2217,17 +2264,7 @@ class MainActivity : Activity() {
             "failed" -> "失败"
             else -> task
         })
-        details.diagnosticTimes(trace, listOf(
-            "source_at" to "平台评论时间",
-            "received_at" to "后端收到评论",
-            "queued_at" to "任务入队",
-            "generation_started_at" to "开始合成",
-            "audio_ready_at" to "音频就绪",
-            "dispatched_at" to "派发设备",
-            "accepted_at" to "设备接单",
-            "playing_at" to "本机起播回执",
-            "completed_at" to "本机完成回执"
-        ))
+        details.diagnosticTimes(trace, diagnosticTraceTimes)
         val elapsed = trace.optLong("receive_to_play_ms", -1L)
         if (elapsed >= 0) details.description("评论接收至本机起播回执  $elapsed ms")
         listOf("event_id" to "事件", "task_id" to "任务").forEach { (key, label) ->
@@ -2396,6 +2433,7 @@ class MainActivity : Activity() {
             val message = recovery?.let { "原因  ${it.reason}\n核对  ${it.check}" }.orEmpty()
             if (text.toString() != message) text = message
         }
+        updateDiagnosticCopy?.invoke()
     }
 
     private fun verifiedUsb(): Boolean = VerifiedRoute.matches(usb.route())

@@ -1,0 +1,31 @@
+package cn.zbzs.liveassistant
+
+fun main() {
+    val scene = DiagnosticSummaryScene("423a7f73-7168-40c3-9d25-16d8240fc3c6", "douyinlive", "shadow", "ready", 3)
+    val asOf = "2026-11-29T15:45:01.123456+08:00"
+    val snapshot = mapOf("as_of" to asOf, "source_state" to "inactive", "device_state" to "missing",
+        "last_comment_at" to "malformed-private-error", "comment_text" to "private-comment", "device_token" to "secret-token")
+    val event = "c5d5f967-1556-4ac0-8b95-6c514f26330e"
+    val task = "97abf84b-56a9-4dad-9d75-595bc315d813"
+    val trace = mapOf("event_id" to event, "task_id" to task, "received_at" to asOf, "playing_at" to asOf,
+        "nickname" to "private-nickname", "reason_code" to "raw-error")
+    fun field(values: Map<String, String>): (String) -> String = { key -> values[key].orEmpty() }
+
+    val full = checkNotNull(diagnosticSummaryText(scene, field(snapshot), field(trace)))
+    check(full.contains("业务场次编号 ${scene.id}") && full.contains("抖音评论源") && full.contains("影子观察") && full.contains("待启动"))
+    check(full.contains("事件 ID $event") && full.contains("任务 ID $task"))
+    check(full.contains("2026-11-29T07:45:01.123456Z") && !full.contains("+08:00"))
+    check(listOf("private-comment", "secret-token", "private-nickname", "raw-error", "malformed-private-error").none(full::contains))
+
+    val empty = checkNotNull(diagnosticSummaryText(scene, field(snapshot), null))
+    check(empty.contains("业务场次编号") && !empty.contains("事件 ID") && !empty.contains("任务 ID"))
+    val invalid = checkNotNull(diagnosticSummaryText(scene, field(snapshot), field(trace + ("task_id" to "private-task"))))
+    check(!invalid.contains("private-task") && !invalid.contains("任务 ID"))
+    check(diagnosticSummaryText(scene, field(emptyMap()), null) == null)
+    check(diagnosticSummaryText(scene.copy(id = "1-2-3-4-5"), field(snapshot), null) == null)
+    check(diagnosticSummaryCurrent(scene, scene))
+    check(!diagnosticSummaryCurrent(scene, scene.copy(generation = 4)))
+    check(!diagnosticSummaryCurrent(scene, scene.copy(status = "paused")))
+    check(!diagnosticSummaryCurrent(scene, null) && !diagnosticSummaryCurrent(null, scene))
+    println("Diagnostic summary checks passed.")
+}

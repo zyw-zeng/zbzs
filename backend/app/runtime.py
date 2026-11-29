@@ -163,16 +163,30 @@ def transfer_protection_active(row: LiveSession, now: datetime) -> bool:
     return row.transfer_ready_at is not None and utc(row.transfer_ready_at) > now
 
 
+def complete_lease_stop(row: LiveSession, now: datetime) -> None:
+    row.status = "ended"
+    row.ended_at = now
+    row.lease_expires_at = None
+    row.stop_confirmation = "lease_expired"
+
+
 def finish_stop(row: LiveSession, now: datetime) -> bool:
     if row.status == "stopping" and not transfer_protection_active(row, now) and (
         not row.lease_expires_at or utc(row.lease_expires_at) <= now
     ):
-        row.status = "ended"
-        row.ended_at = now
-        row.lease_expires_at = None
-        row.stop_confirmation = "lease_expired"
+        complete_lease_stop(row, now)
         return True
     return False
+
+
+def request_scene_stop(db: Session, row: LiveSession, now: datetime, *, reason: str) -> None:
+    if row.status == "ready":
+        # Drafts never held the room or device; ending them must not acquire either slot.
+        invalidate(db, row, "ended", reason=reason)
+        complete_lease_stop(row, now)
+    else:
+        invalidate(db, row, "stopping", reason=reason, retain_lease=True)
+        finish_stop(row, now)
 
 
 def expire_active(db: Session, row: LiveSession, now: datetime) -> None:
@@ -416,8 +430,7 @@ def control_session(session_id: str, payload: Control, request: Request, db: Db,
     elif action in {"pause", "takeover"} and row.status in {"starting", "active"}:
         invalidate(db, row, "paused", reason="user_paused" if action == "pause" else "manual_takeover")
     elif action == "stop" and row.status in {"ready", *OCCUPIED}:
-        invalidate(db, row, "stopping", reason="user_stopped", retain_lease=True)
-        finish_stop(row, now)
+        request_scene_stop(db, row, now, reason="user_stopped")
     else:
         raise ApiError(409, "session_state_conflict", "当前状态不允许此操作。")
     row = save_request(db, actor, operation, key, digest, row, now)
@@ -605,7 +618,8 @@ def invalidate_live_access(db, workspace_id, user_id=None, auth_session_id=None,
     for row in rows:
         if valid_until and utc(valid_until) > now and (not row.lease_expires_at or utc(row.lease_expires_at) <= utc(valid_until)):
             continue
-        if row.status != "stopping":
-            invalidate(db, row, "stopping", reason=reason, retain_lease=True)
+        if row.status == "stopping":
+            finish_stop(row, now)
+        else:
+            request_scene_stop(db, row, now, reason=reason)
             incident(db, row, reason, now)
-        finish_stop(row, now)

@@ -30,9 +30,10 @@ const labels = {
   narration_changed: '播报使用的讲解稿已撤回或变更',
   product_fact_changed: '播报使用的商品资料已撤回或变更',
 };
+const statusLabels = { paused: '暂停原因', stopping: '结束原因', ended: '结束原因', stopped: '结束原因',
+  failed: '失败原因', interrupted: '中断原因' };
 
 export function sessionStatusReason({ status, status_reason_code: code }) {
-  const label = status === 'paused' ? '暂停原因' : status === 'stopping' || status === 'ended' ? '结束原因' : null;
-  if (!label) return null;
-  return [label, typeof code === 'string' && Object.hasOwn(labels, code) ? labels[code] : '暂无记录'];
+  if (!Object.hasOwn(statusLabels, status)) return null;
+  return [statusLabels[status], typeof code === 'string' && Object.hasOwn(labels, code) ? labels[code] : '暂无记录'];
 }

@@ -15,8 +15,8 @@ from .models import Entitlement, Installation, Membership, Room, User, Workspace
 from .pipeline import pipeline_snapshot
 from .playback_latency import playback_latency_report
 from .runtime import Db, SIGNAL_TIMEOUT, recent_comments, session_view, stamp
-from .runtime_contracts import DEVICE_TRANSFER_EVENT, report_window, utc
-from .runtime_models import DeviceSignal, LiveIncident, LiveSession, PlaybackReceipt, PlaybackTask
+from .runtime_contracts import DEVICE_TRANSFER_EVENT, report_window, safe_status_reason_code, utc
+from .runtime_models import CommentEvent, DeviceSignal, LiveIncident, LiveSession, PlaybackReceipt, PlaybackTask
 from .security import Principal, get_principal, require_admin, require_merchant
 
 reports_router = APIRouter()
@@ -25,6 +25,7 @@ Merchant = Annotated[Principal, Depends(require_merchant)]
 Snapshot = Annotated[Session, Depends(get_read_snapshot)]
 Report = Literal["summary", "trends", "sessions", "exceptions", "playback-latency"]
 DASHBOARD_CURSOR_ISSUER = "zbzs-report-dashboard"
+DIAGNOSTIC_CURSOR_ISSUER = "zbzs-report-diagnostic-sessions"
 PRIVATE_REPORT_HEADERS = {"Cache-Control": "private, no-store"}
 
 
@@ -148,15 +149,21 @@ def report_result(db, report, days, workspace_id, room_id, cursor, limit, *, now
             "next_cursor": items[-1].id if items and start_index + limit < len(sessions) else None}
 
 
-def decode_dashboard_cursor(cursor, scope, signing_key):
+def decode_report_cursor(cursor, scope, signing_key, *, issuer=DASHBOARD_CURSOR_ISSUER, order_field="started_at"):
     try:
-        claims = jwt.decode(cursor, signing_key, algorithms=["HS256"], issuer=DASHBOARD_CURSOR_ISSUER,
-                            options={"require": ["iss", "scope", "as_of", "started_at", "id"]})
+        claims = jwt.decode(cursor, signing_key, algorithms=["HS256"], issuer=issuer,
+                            options={"require": ["iss", "scope", "as_of", order_field, "id"]})
         if claims["scope"] == scope:
-            return datetime.fromisoformat(claims["as_of"]), datetime.fromisoformat(claims["started_at"]), claims["id"]
+            return datetime.fromisoformat(claims["as_of"]), datetime.fromisoformat(claims[order_field]), claims["id"]
     except (jwt.InvalidTokenError, ValueError, TypeError):
         pass
     raise ApiError(422, "invalid_cursor", "游标不适用于当前筛选。")
+
+
+def encode_report_cursor(scope, signing_key, as_of, order_date, record_id, *, issuer=DASHBOARD_CURSOR_ISSUER,
+                         order_field="started_at"):
+    claims = {"iss": issuer, "scope": scope, "as_of": stamp(as_of), order_field: stamp(order_date), "id": record_id}
+    return jwt.encode(claims, signing_key, algorithm="HS256")
 
 
 def dashboard_scene_scope(start, end, as_of, workspace_id, room_id):
@@ -205,7 +212,7 @@ def dashboard_result(db, request, actor, days, workspace_id, *, room_id=None, us
                      cursor=None, limit):
     scope_key = [actor.role, actor.user_id, workspace_id, room_id, user_id, days, overview]
     signing_key = request.app.state.settings.signing_key
-    as_of, cursor_start, cursor_id = (decode_dashboard_cursor(cursor, scope_key, signing_key) if cursor is not None
+    as_of, cursor_start, cursor_id = (decode_report_cursor(cursor, scope_key, signing_key) if cursor is not None
                                      else (datetime.now(UTC), None, None))
     start, end = validated_report_window(as_of, days)
     times = {"as_of": stamp(as_of), "window_start": stamp(start), "window_end": stamp(end)}
@@ -221,9 +228,7 @@ def dashboard_result(db, request, actor, days, workspace_id, *, room_id=None, us
     next_cursor = None
     if len(page_rows) > limit:
         last_scene = page_rows[limit - 1][0]
-        next_cursor = jwt.encode({"iss": DASHBOARD_CURSOR_ISSUER, "scope": scope_key, "as_of": times["as_of"],
-                                  "started_at": stamp(last_scene.started_at), "id": last_scene.id},
-                                 signing_key, algorithm="HS256")
+        next_cursor = encode_report_cursor(scope_key, signing_key, as_of, last_scene.started_at, last_scene.id)
     page_items = {row.id: {**session_view(row), "workspace_name": name, "reply_count": 0, "incident_count": 0}
                   for row, name in page_rows[:limit]}
     if cursor is not None:
@@ -265,15 +270,19 @@ def dashboard_result(db, request, actor, days, workspace_id, *, room_id=None, us
     return result
 
 
+def validate_report_room(db, room_id, workspace_id):
+    if room_id:
+        room = db.get(Room, room_id)
+        if not room or room.workspace_id != workspace_id:
+            raise ApiError(404, "room_not_found", "房间不存在。")
+
+
 @reports_router.get("/reports/dashboard")
 def merchant_dashboard(request: Request, db: Snapshot, range_days: int = 7, room_id: str | None = None,
                        cursor: str | None = Query(None, min_length=1, max_length=1200),
                        limit: int = Query(50, ge=1, le=100)):
     actor = require_merchant(get_principal(request, db))
-    if room_id:
-        room = db.get(Room, room_id)
-        if not room or room.workspace_id != actor.workspace_id:
-            raise ApiError(404, "room_not_found", "房间不存在。")
+    validate_report_room(db, room_id, actor.workspace_id)
     result = dashboard_result(db, request, actor, range_days, actor.workspace_id, room_id=room_id,
                               cursor=cursor, limit=limit)
     return success(request, result, headers=PRIVATE_REPORT_HEADERS)
@@ -292,6 +301,81 @@ def admin_dashboard(request: Request, db: Snapshot, range_days: int = 7, user_id
     return success(request, result, headers=PRIVATE_REPORT_HEADERS)
 
 
+def diagnostic_session_result(db, request, actor, days, workspace_id, *, room_id=None, user_id=None, cursor=None, limit):
+    scope = [actor.role, actor.user_id, workspace_id, room_id, user_id, days]
+    signing_key = request.app.state.settings.signing_key
+    cursor_format = {"issuer": DIAGNOSTIC_CURSOR_ISSUER, "order_field": "created_at"}
+    as_of = datetime.now(UTC)
+    if cursor is not None:
+        as_of, before, before_id = decode_report_cursor(cursor, scope, signing_key, **cursor_format)
+    start, end = validated_report_window(as_of, days)
+    query = select(LiveSession, Workspace.name).select_from(LiveSession).join(
+        Workspace, Workspace.id == LiveSession.workspace_id,
+    ).where(
+        LiveSession.status != "ready", LiveSession.created_at >= start,
+        LiveSession.created_at < end, LiveSession.created_at <= as_of,
+        or_(LiveSession.mode == "shadow", and_(LiveSession.mode == "attended", LiveSession.started_at.is_(None))),
+    )
+    if workspace_id is not None:
+        query = query.where(LiveSession.workspace_id == workspace_id)
+    if room_id is not None:
+        query = query.where(LiveSession.room_id == room_id)
+    if cursor is not None:
+        query = query.where(or_(LiveSession.created_at < before,
+                                and_(LiveSession.created_at == before, LiveSession.id < before_id)))
+    rows = db.execute(query.order_by(LiveSession.created_at.desc(), LiveSession.id.desc()).limit(limit + 1)).all()
+    page = rows[:limit]
+    comment_counts = {}
+    if page:
+        comment_counts = {scene_id: (total, seen_at) for scene_id, total, seen_at in db.execute(
+            select(CommentEvent.session_id, func.count(), func.max(CommentEvent.received_at)).join(
+                LiveSession, LiveSession.id == CommentEvent.session_id,
+            ).where(
+                CommentEvent.session_id.in_([row.id for row, _ in page]),
+                CommentEvent.source.in_(("douyinlive", "fixture")), CommentEvent.source == LiveSession.source,
+                CommentEvent.received_at <= as_of,
+            ).group_by(CommentEvent.session_id),
+        )}
+    items = []
+    for row, workspace_name in page:
+        count, last_at = comment_counts.get(row.id, (0, None))
+        items.append({
+            "id": row.id, "workspace_name": workspace_name, "room_label": row.room_label,
+            "mode": row.mode, "source": row.source, "status": row.status,
+            "status_reason_code": safe_status_reason_code(row.status_reason_code), "created_at": stamp(row.created_at),
+            "started_at": stamp(row.started_at), "ended_at": stamp(row.ended_at),
+            "comment_count": count, "last_comment_at": stamp(last_at),
+        })
+    next_cursor = None
+    if len(rows) > limit:
+        last_scene = page[-1][0]
+        next_cursor = encode_report_cursor(scope, signing_key, as_of, last_scene.created_at, last_scene.id, **cursor_format)
+    return {"as_of": stamp(as_of), "window_start": stamp(start), "window_end": stamp(end),
+            "items": items, "next_cursor": next_cursor}
+
+
+@reports_router.get("/reports/diagnostic-sessions")
+def merchant_diagnostic_sessions(request: Request, db: Snapshot, range_days: int = 7, room_id: str | None = None,
+                                 cursor: str | None = Query(None, min_length=1, max_length=1200),
+                                 limit: int = Query(50, ge=1, le=100)):
+    actor = require_merchant(get_principal(request, db))
+    validate_report_room(db, room_id, actor.workspace_id)
+    result = diagnostic_session_result(db, request, actor, range_days, actor.workspace_id, room_id=room_id,
+                                       cursor=cursor, limit=limit)
+    return success(request, result, headers=PRIVATE_REPORT_HEADERS)
+
+
+@reports_router.get("/admin/analytics/diagnostic-sessions")
+def admin_diagnostic_sessions(request: Request, db: Snapshot, range_days: int = 7, user_id: str | None = None,
+                              cursor: str | None = Query(None, min_length=1, max_length=1200),
+                              limit: int = Query(50, ge=1, le=100)):
+    actor = require_admin(get_principal(request, db))
+    workspace_id = merchant_account(db, user_id)[1].id if user_id else None
+    result = diagnostic_session_result(db, request, actor, range_days, workspace_id, user_id=user_id,
+                                       cursor=cursor, limit=limit)
+    return success(request, result, headers=PRIVATE_REPORT_HEADERS)
+
+
 @reports_router.get("/reports/device-status")
 def merchant_device_status(request: Request, db: Db, actor: Merchant):
     return success(request, device_status(db, datetime.now(UTC), actor.workspace_id), headers=REDACT_HEADERS)
@@ -300,10 +384,7 @@ def merchant_device_status(request: Request, db: Db, actor: Merchant):
 @reports_router.get("/reports/{report}")
 def merchant_report(report: Report, request: Request, db: Db, actor: Merchant, range_days: int = 7,
                     room_id: str | None = None, cursor: str | None = None, limit: int = Query(50, ge=1, le=100)):
-    if room_id:
-        room = db.get(Room, room_id)
-        if not room or room.workspace_id != actor.workspace_id:
-            raise ApiError(404, "room_not_found", "房间不存在。")
+    validate_report_room(db, room_id, actor.workspace_id)
     result = report_result(db, report, range_days, actor.workspace_id, room_id, cursor, limit)
     headers = {"Cache-Control": "private, no-store"} if report == "playback-latency" else None
     return success(request, result, headers=headers)
@@ -336,7 +417,8 @@ def report_detail(db, session_id, workspace_id):
     device_transfers = db.scalars(select(LiveIncident.occurred_at).where(
         LiveIncident.session_id == row.id, LiveIncident.code == DEVICE_TRANSFER_EVENT,
     ).order_by(LiveIncident.occurred_at, LiveIncident.id))
-    detail = {**session_view(row), "workspace_name": workspace.name, "reply_count": replies.get(row.id, 0),
+    detail = {**session_view(row), "workspace_name": workspace.name, "created_at": stamp(row.created_at),
+              "reply_count": replies.get(row.id, 0),
               "narration_count": narration_count,
               "pipeline": pipeline_snapshot(db, row),
               "device_transfers": [{"occurred_at": stamp(occurred_at)} for occurred_at in device_transfers],

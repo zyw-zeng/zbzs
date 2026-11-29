@@ -1,0 +1,160 @@
+from datetime import UTC, datetime, timedelta
+from urllib.parse import urlencode
+from uuid import uuid4
+
+import pytest
+
+from app import runtime_reports, worker
+from app.runtime_models import CommentEvent
+from app.security import authenticate_token
+from test_audio_readiness import open_room
+from test_playback_latency import add_devices, add_scene
+from test_runtime import data, login, send
+from test_worker import PLATFORM_SESSION_ID, provision, real_source_client
+
+
+def test_diagnostic_session_history_keeps_shadow_and_pre_start_failures_separate(real_source_client, monkeypatch):
+    client = real_source_client
+    admin = login(client, "platform-admin", "local-worker-admin-only", "web")
+    owner, web, android, room_id = open_room(client, admin, "diagnostic-owner")
+    _, other_web, other_android, other_room = open_room(client, admin, "diagnostic-other")
+    state = client.app.state
+    checked_at = datetime(2026, 3, 10, 3, tzinfo=UTC)
+    current = checked_at
+
+    class ReportClock(datetime):
+        @classmethod
+        def now(cls, zone):
+            return current.astimezone(zone)
+
+    monkeypatch.setattr(runtime_reports, "datetime", ReportClock)
+
+    def comment(scene, when, source):
+        return CommentEvent(id=str(uuid4()), session_id=scene, source=source, received_at=when,
+                            decision="shadow", text="private-observed-comment")
+
+    with state.session_factory.begin() as db:
+        actor = authenticate_token(db, android, state.settings)
+        other = authenticate_token(db, other_android, state.settings)
+        device, _ = add_devices(db, actor)
+        other_device, _ = add_devices(db, other)
+        old = checked_at - timedelta(hours=1)
+        real = add_scene(db, actor, room_id, device, old, mode="shadow")
+        local = add_scene(db, actor, room_id, device, old, mode="shadow", source="fixture")
+        local.status = "paused"
+        failure = add_scene(db, actor, room_id, device, checked_at - timedelta(minutes=10))
+        failure.started_at = None
+        failure.status = "failed"
+        failure.status_reason_code = "source_unavailable"
+        ready = add_scene(db, actor, room_id, device, checked_at - timedelta(minutes=15), mode="shadow")
+        ready.status, ready.started_at = "ready", None
+        attended = add_scene(db, actor, room_id, device, checked_at - timedelta(minutes=20))
+        add_scene(db, actor, room_id, device, checked_at - timedelta(minutes=21))
+        older = add_scene(db, actor, room_id, device, checked_at - timedelta(days=10), mode="shadow")
+        foreign = add_scene(db, other, other_room, other_device, old, mode="shadow")
+        future = add_scene(db, actor, room_id, device, checked_at + timedelta(seconds=2), mode="shadow")
+        received = old + timedelta(seconds=2)
+        db.add_all([
+            comment(real.id, received, "douyinlive"),
+            comment(real.id, received + timedelta(seconds=1), "internal_narration"),
+            comment(real.id, received + timedelta(seconds=2), "fixture"),
+            comment(local.id, received, "fixture"),
+            comment(foreign.id, received, "douyinlive"),
+        ])
+        real_id, local_id, failed_id, foreign_id, older_id, attended_id, future_id = (
+            real.id, local.id, failure.id, foreign.id, older.id, attended.id, future.id,
+        )
+
+    def fetch(parameters=None, *, admin_view=False, token=None, endpoint="diagnostic-sessions"):
+        prefix = "/admin/analytics" if admin_view else "/reports"
+        return send(client, "GET", f"{prefix}/{endpoint}?{urlencode(parameters or {})}", token or (admin if admin_view else web))
+
+    selection = {"room_id": room_id, "range_days": 7, "limit": 1}
+    response = fetch(selection)
+    first = data(response)
+    assert response.headers["Cache-Control"] == "private, no-store"
+    assert set(first) == {"as_of", "window_start", "window_end", "items", "next_cursor"}
+    assert first["as_of"] == checked_at.isoformat()
+    failed, = first["items"]
+    assert failed["id"] == failed_id and failed["mode"] == "attended" and failed["started_at"] is None
+    assert failed["status_reason_code"] == "source_unavailable" and failed["comment_count"] == 0
+    assert failed["last_comment_at"] is None
+    cursor = first["next_cursor"]
+    assert cursor and fetch({**selection, "range_days": 30, "cursor": cursor}).status_code == 422
+    assert fetch({**selection, "cursor": cursor + "invalid"}).status_code == 422
+    assert fetch({**selection, "cursor": cursor}, endpoint="dashboard").status_code == 422
+    original_dashboard = data(fetch(selection, endpoint="dashboard"))
+    assert original_dashboard["summary"]["session_count"] == 2
+    assert original_dashboard["sessions"]["items"][0]["id"] == attended_id
+    assert fetch({**selection, "cursor": original_dashboard["sessions"]["next_cursor"]}).status_code == 422
+
+    with state.session_factory.begin() as db:
+        db.add(comment(real_id, checked_at + timedelta(seconds=1), "douyinlive"))
+    current += timedelta(seconds=5)
+
+    page = data(fetch({**selection, "cursor": cursor}))
+    last_page = data(fetch({**selection, "cursor": page["next_cursor"]}))
+    rows = page["items"] + last_page["items"]
+    assert [item["id"] for item in rows] == sorted([real_id, local_id], reverse=True)
+    for item in rows:
+        assert item["comment_count"] == 1 and item["last_comment_at"] == received.isoformat()
+    assert page["as_of"] == last_page["as_of"] == first["as_of"] and last_page["next_cursor"] is None
+
+    all_ours = data(fetch({"range_days": 30}))
+    assert {item["id"] for item in all_ours["items"]} == {real_id, local_id, failed_id, older_id, future_id}
+    actual = next(item for item in all_ours["items"] if item["id"] == real_id)
+    assert actual["comment_count"] == 2
+    assert actual["last_comment_at"] == (checked_at + timedelta(seconds=1)).isoformat()
+    assert fetch({"room_id": other_room}).status_code == 404
+    assert [item["id"] for item in data(fetch(token=other_web))["items"]] == [foreign_id]
+    assert fetch(admin_view=True, token=web).status_code == 403
+    admin_response = fetch({"user_id": owner["id"]}, admin_view=True)
+    assert {item["id"] for item in data(admin_response)["items"]} >= {real_id, local_id, failed_id}
+    assert foreign_id not in admin_response.text and "private-observed-comment" not in admin_response.text
+    detail = send(client, "GET", f"/admin/analytics/sessions/{real_id}", admin)
+    assert "private-observed-comment" not in detail.text and data(detail)["created_at"] == old.isoformat()
+    owner_detail = data(send(client, "GET", f"/reports/sessions/{real_id}", web))
+    assert any(item["text"] == "private-observed-comment" for item in owner_detail["comment_decisions"])
+
+
+@pytest.mark.parametrize("ending", ("stop", "revoke"))
+def test_stopping_a_ready_scene_does_not_claim_the_room(real_source_client, ending):
+    client = real_source_client
+    android, _, running_id = provision(client, mode="shadow")
+    running_path = f"/app/sessions/{running_id}"
+    prepared = data(send(client, "GET", running_path, android))
+    owner = admin = None
+    draft_actor, draft_room = android, prepared["room_id"]
+    if ending == "revoke":
+        admin = login(client, "platform-admin", "local-worker-admin-only", "web")
+        owner, _, draft_actor, draft_room = open_room(client, admin, "other-ready-merchant")
+    second = data(send(client, "POST", "/app/installations", draft_actor, {
+        "installation_id": str(uuid4()), "label": "另一安装",
+    }), 201)
+    draft = data(send(client, "POST", "/app/sessions", draft_actor, {
+        "room_id": draft_room, "device_id": second["id"], "mode": "shadow",
+    }), 201)
+    running = data(send(client, "POST", running_path + "/controls", android, {
+        "action": "start", "expected_generation": prepared["generation"],
+    }), 202)
+    sessions = client.app.state.session_factory
+    subscription = worker.claim_source(sessions)
+    assert worker.maintain_source(sessions, subscription, PLATFORM_SESSION_ID)
+
+    draft_path = f"/app/sessions/{draft['id']}"
+    if ending == "stop":
+        stop = {"action": "stop", "expected_generation": draft["generation"]}
+        ended = data(send(client, "POST", draft_path + "/controls", draft_actor, stop, key="stop-unused-scene"), 202)
+        assert ended["status_reason_code"] == "user_stopped"
+        assert data(send(client, "POST", draft_path + "/controls", draft_actor, stop, key="stop-unused-scene"), 202) == ended
+    else:
+        grants = f"/admin/users/{owner['id']}/room-grants"
+        grant, = data(send(client, "GET", grants, admin))["items"]
+        data(send(client, "POST", f"{grants}/{grant['id']}/revoke", admin, {"authorization_ref": "REVOKE-READY"}, etag=grant["etag"]))
+        ended = data(send(client, "GET", draft_path, draft_actor))
+        assert ended["status_reason_code"] == "authorization_revoked"
+    assert ended["status"] == "ended" and ended["started_at"] is None
+    assert ended["generation"] == draft["generation"] + 1
+    current = data(send(client, "GET", running_path, android))
+    assert current["status"] == "active" and current["generation"] == running["generation"]
+    assert current["platform_session_id"] == PLATFORM_SESSION_ID

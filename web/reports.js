@@ -1,5 +1,6 @@
 import { el, button, field, options, heading, panel, table, facts, empty, notice, errorArea, datetime, businessDay, validityDay, pill, query, showDialog, message } from './ui.js';
 import { deviceStatusPanel } from './device-status.js';
+import { diagnosticSessionsPanel, sessionModeLabel, sessionSourceLabel } from './diagnostic-sessions.js';
 import { sessionStatusReason } from './session-status-reason.js';
 
 const incidentLabels = {
@@ -17,7 +18,6 @@ const counts = new Intl.NumberFormat('zh-CN');
 const number = (value) => value == null ? '—' : counts.format(value);
 const reportRefreshInterval = 60_000;
 const maxDashboardPage = 100;
-const latencySources = { douyinlive: '抖音评论源', fixture: '本地联调（模拟）' };
 const latencyColumns = ['来源', '回复任务', '有效样本', '过期且无起播回执', 'P50（毫秒）', 'P95（毫秒）'];
 const latencyDescription = '从服务端收到评论算到收到设备的开始送音回执。观众侧听音需独立核对。';
 const incidentName = (code) => incidentLabels[code] || code || '未知异常';
@@ -122,7 +122,7 @@ function traceCard(trace, index) {
 }
 
 function latencyCells(item) {
-  return [latencySources[item.source] || '未知来源', number(item.reply_tasks), number(item.sample_count),
+  return [sessionSourceLabel(item.source), number(item.reply_tasks), number(item.sample_count),
     number(item.expired_without_play_count), number(item.p50_ms), number(item.p95_ms)];
 }
 
@@ -250,7 +250,9 @@ export async function showSessionDetail(api, id, roomName, { admin = false } = {
       const reason = sessionStatusReason(data);
       playbackWarning.hidden = true;
       body.replaceChildren(facts([
-        ...(admin ? [['商户', data.workspace_name]] : []), ['直播间', data.room_label], ['开场时间', datetime(data.started_at)],
+        ...(admin ? [['商户', data.workspace_name]] : []), ['直播间', data.room_label], ['业务场次编号', data.id],
+        ['模式', sessionModeLabel(data.mode)], ['评论来源', sessionSourceLabel(data.source)],
+        ['创建时间', datetime(data.created_at)], ['开场时间', datetime(data.started_at)],
         ['结束时间', datetime(data.ended_at)], ['状态', pill(data.status, data.status === 'active' ? '运行中' : null)],
         ...(reason ? [reason] : []), ['已播答复', number(data.reply_count)],
         ...(data.narration_count != null ? [['已播讲解', number(data.narration_count)]] : []),
@@ -300,11 +302,13 @@ export async function renderReports(container, api, mode, { overview = false, us
   const current = panel('当前资格与设备', '资格和设备状态按所选商户显示当前快照。', recentStatus,
     el('a', { href: '#/admin/users', class: 'btn btn-small' }, '管理用户'));
   const deviceStatus = admin ? null : deviceStatusPanel(api);
+  const diagnostics = overview ? null : diagnosticSessionsPanel(api, { admin, getFilters: filtersForRequest, signal,
+    showDetail: (scene) => showSessionDetail(api, scene.id, scene.room_label, { admin }) });
   const title = overview ? '平台总览' : (admin ? '数据分析' : '数据统计');
   container.replaceChildren(heading(title, admin ? '查看账号使用和直播运行情况。' : '查看本工作区的助播记录和运行异常。', filters), filterWarning, refreshWarning, metrics,
     ...(deviceStatus ? [deviceStatus.element] : []),
     overview ? el('div', { class: 'report-grid' }, sessions, current) : el('div', { class: 'report-grid' }, trends, exceptions),
-    ...(!overview ? [latency, sessions] : []), windowNode);
+    ...(!overview ? [latency, sessions] : []), windowNode, ...(diagnostics ? [diagnostics.element] : []));
 
   let selectedUser = admin ? userId : '';
   let sequence = 0;
@@ -496,8 +500,13 @@ export async function renderReports(container, api, mode, { overview = false, us
     }
   }
 
-  range.addEventListener('change', () => load());
-  scope.addEventListener('change', () => { selectedUser = scope.value; load(); });
+  function changeFilters() {
+    selectedUser = scope.disabled ? selectedUser : scope.value;
+    diagnostics?.filterChanged();
+    load();
+  }
+  range.addEventListener('change', changeFilters);
+  scope.addEventListener('change', changeFilters);
   document.addEventListener('visibilitychange', schedule, { signal });
   signal.addEventListener('abort', () => window.clearTimeout(timer), { once: true });
   await Promise.all([loadFilter(), load(), deviceStatus?.load()]);
