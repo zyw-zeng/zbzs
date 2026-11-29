@@ -49,6 +49,10 @@ class MiniMaxTTS:
             http_transport=http_transport,
         )
 
+    @property
+    def configured(self) -> bool:
+        return bool(self._api_key.strip() and self._model.strip())
+
     async def synthesize(self, text: str, provider_voice_id: str) -> AudioResult:
         """Send only caller-approved speech text and the selected provider voice ID."""
         if (not text.strip() or len(text) >= 10_000 or not provider_voice_id.strip()):

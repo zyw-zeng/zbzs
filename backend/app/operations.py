@@ -1,0 +1,173 @@
+"""Admin snapshot of the live comment, synthesis, and device pipeline."""
+
+from datetime import timedelta
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Query, Request
+from sqlalchemy import and_, case, func, select
+
+from .contracts import success
+from .db import as_utc, utc_now
+from .models import Workspace
+from .runtime import Db, OCCUPIED, OPEN_TASKS, SIGNAL_TIMEOUT, stamp
+from .runtime_models import CommentEvent, DeviceSignal, LiveIncident, LiveSession, PlaybackReceipt, PlaybackTask, RuntimeWorker
+from .security import Principal, require_admin
+from .worker_health import WORKER_STALE_AFTER
+
+
+operations_router = APIRouter()
+Admin = Annotated[Principal, Depends(require_admin)]
+FAULT_WINDOW = timedelta(minutes=15)
+WAITING = ("queued", "generating", "ready")
+FAULT_GROUPS = {
+    "source_faults": (
+        "source_lease_expired", "source_disconnected", "source_unavailable", "source_offline", "source_ended",
+        "source_account_no_room", "source_not_found", "source_unknown", "platform_session_changed",
+    ),
+    "tts_faults": (
+        "voice_unavailable", "tts_unconfigured", "tts_timeout", "tts_http_error", "tts_transport_error",
+        "tts_provider_error", "tts_invalid_input", "tts_invalid_response", "tts_invalid_audio",
+        "tts_response_too_large", "audio_storage_error", "audio_missing", "narration_audio_too_long",
+    ),
+    "device_faults": (
+        "device_disconnected", "device_route_unavailable", "device_heartbeat_timeout", "device_reconnected",
+        "usb_unavailable", "device_playback_failed", "lease_expired",
+    ),
+}
+FAULT_CODES = tuple(code for codes in FAULT_GROUPS.values() for code in codes)
+
+
+def worker_snapshot(db, now):
+    workers = db.scalars(select(RuntimeWorker).order_by(
+        RuntimeWorker.stopped_at.is_not(None), RuntimeWorker.seen_at.desc(), RuntimeWorker.id,
+    ).limit(100))
+    return [{
+        "id": worker.id, "started_at": stamp(worker.started_at), "seen_at": stamp(worker.seen_at),
+        "stopped_at": stamp(worker.stopped_at),
+        "status": ("stopped" if worker.stopped_at else
+                   "online" if as_utc(worker.seen_at) > now - WORKER_STALE_AFTER else "stale"),
+        "tts_configured": worker.tts_configured, "model_configured": worker.model_configured,
+    } for worker in workers]
+
+
+def matching_tasks(now):
+    return and_(PlaybackTask.generation == LiveSession.generation, PlaybackTask.expires_at > now)
+
+
+def recent_faults(now):
+    return and_(LiveIncident.code.in_(FAULT_CODES), LiveIncident.occurred_at > now - FAULT_WINDOW,
+                LiveIncident.occurred_at <= now)
+
+
+def summary_snapshot(db, now):
+    active = select(func.count()).select_from(LiveSession).where(LiveSession.status == "active")
+    devices = select(func.count()).select_from(DeviceSignal).where(DeviceSignal.seen_at > now - SIGNAL_TIMEOUT)
+    waiting = select(func.count()).select_from(PlaybackTask).join(LiveSession, LiveSession.id == PlaybackTask.session_id).where(
+        LiveSession.status == "active", matching_tasks(now), PlaybackTask.status.in_(WAITING),
+    )
+    active_count, device_count, waiting_count = db.execute(select(
+        active.scalar_subquery(), devices.scalar_subquery(), waiting.scalar_subquery(),
+    )).one()
+    faults = dict(db.execute(select(LiveIncident.code, func.count()).where(recent_faults(now))
+                             .group_by(LiveIncident.code)).all())
+    return {
+        "active_sessions": active_count, "online_devices": device_count, "queue_waiting": waiting_count,
+        **{name: sum(faults.get(code, 0) for code in codes) for name, codes in FAULT_GROUPS.items()},
+    }
+
+
+def scene_tasks(db, ids, now):
+    partition = PlaybackTask.session_id
+    waiting = PlaybackTask.status.in_(WAITING)
+    ranked = select(
+        PlaybackTask.session_id, PlaybackTask.kind, PlaybackTask.status,
+        func.sum(case((waiting, 1), else_=0)).over(partition_by=partition).label("pending"),
+        func.min(case((waiting, PlaybackTask.created_at))).over(partition_by=partition).label("oldest"),
+        func.row_number().over(partition_by=partition, order_by=(
+            case((waiting, 1), else_=0), PlaybackTask.created_at, PlaybackTask.id,
+        )).label("rank"),
+    ).join(LiveSession, LiveSession.id == PlaybackTask.session_id).where(
+        PlaybackTask.session_id.in_(ids), matching_tasks(now), PlaybackTask.status.in_(OPEN_TASKS),
+    ).subquery()
+    results = db.execute(select(ranked).where(ranked.c.rank == 1))
+    return {result.session_id: result for result in results}
+
+
+def scene_faults(db, ids, now):
+    ranked = select(
+        LiveIncident.session_id, LiveIncident.code, LiveIncident.occurred_at,
+        func.row_number().over(partition_by=LiveIncident.session_id,
+                               order_by=(LiveIncident.occurred_at.desc(), LiveIncident.id.desc())).label("rank"),
+    ).where(LiveIncident.session_id.in_(ids), recent_faults(now)).subquery()
+    return {row.session_id: row for row in db.execute(select(ranked).where(ranked.c.rank == 1))}
+
+
+def source_state(row, now):
+    if row.status not in ("starting", "active"):
+        return "inactive"
+    if row.source == "fixture":
+        return "fixture"
+    if row.source_expires_at is None or as_utc(row.source_expires_at) <= now:
+        return "expired"
+    if row.status == "starting":
+        return "starting"
+    return "connected" if row.source_owner and row.platform_session_id else "expired"
+
+
+def session_snapshot(db, now, limit):
+    rows = db.execute(select(LiveSession, Workspace.name, DeviceSignal.seen_at, DeviceSignal.usb_ready)
+                      .join(Workspace, Workspace.id == LiveSession.workspace_id)
+                      .outerjoin(DeviceSignal, and_(DeviceSignal.device_id == LiveSession.device_id,
+                                                   DeviceSignal.workspace_id == LiveSession.workspace_id))
+                      .where(LiveSession.status.in_(OCCUPIED))
+                      .order_by(LiveSession.created_at.desc(), LiveSession.id.desc()).limit(limit)).all()
+    if not rows:
+        return []
+    ids = [row[0].id for row in rows]
+    comments = dict(db.execute(select(CommentEvent.session_id, func.max(CommentEvent.received_at))
+                               .where(CommentEvent.session_id.in_(ids), CommentEvent.source.in_(("douyinlive", "fixture")),
+                                      CommentEvent.received_at <= now).group_by(CommentEvent.session_id)).all())
+    receipts = dict(db.execute(select(PlaybackTask.session_id, func.max(PlaybackReceipt.received_at))
+                               .join(PlaybackReceipt, PlaybackReceipt.task_id == PlaybackTask.id)
+                               .where(PlaybackTask.session_id.in_(ids), PlaybackReceipt.received_at <= now)
+                               .group_by(PlaybackTask.session_id)).all())
+    tasks = scene_tasks(db, ids, now)
+    faults = scene_faults(db, ids, now)
+
+    result = []
+    for row, workspace_name, seen_at, usb_ready in rows:
+        device_state = "missing" if seen_at is None else "online" if as_utc(seen_at) > now - SIGNAL_TIMEOUT else "stale"
+        task = tasks.get(row.id)
+        fault = faults.get(row.id)
+        result.append({
+            "id": row.id, "workspace_name": workspace_name, "room_label": row.room_label,
+            "status": row.status, "mode": row.mode, "source": row.source, "source_state": source_state(row, now),
+            "last_comment_at": stamp(comments.get(row.id)), "source_lease_expires_at": stamp(row.source_expires_at),
+            "device_state": device_state, "device_seen_at": stamp(seen_at),
+            "usb_ready": bool(device_state == "online" and usb_ready), "lease_expires_at": stamp(row.lease_expires_at),
+            "pending_tasks": task.pending if task else 0,
+            "oldest_task_age_seconds": (max(0, int((now - as_utc(task.oldest)).total_seconds()))
+                                        if task and task.oldest else None),
+            "last_receipt_at": stamp(receipts.get(row.id)), "last_fault_code": fault.code if fault else None,
+            "last_fault_at": stamp(fault.occurred_at) if fault else None,
+            "current_task_kind": task.kind if task else None, "current_task_status": task.status if task else None,
+        })
+    return result
+
+
+@operations_router.get("/admin/operations")
+def admin_operations(request: Request, db: Db, _actor: Admin, limit: int = Query(30, ge=1, le=100)):
+    now = utc_now()
+    state = request.app.state
+    source_mode = "fixture" if state.runtime_fixture else "configured" if state.runtime_source else "disabled"
+    workers = worker_snapshot(db, now)
+    summary = summary_snapshot(db, now)
+    alerts = []
+    if source_mode == "configured" and not any(worker["status"] == "online" for worker in workers):
+        alerts.append({"code": "worker_not_online", "severity": "error", "count": 1})
+    alerts.extend({"code": code, "severity": "warning", "count": summary[code]}
+                  for code in FAULT_GROUPS if summary[code])
+    return success(request, {
+        "as_of": stamp(now), "source_mode": source_mode, "workers": workers, "summary": summary,
+        "sessions": session_snapshot(db, now, limit), "alerts": alerts,
+    }, headers={"Cache-Control": "private, no-store"})

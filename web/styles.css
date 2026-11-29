@@ -95,6 +95,13 @@ textarea { resize: vertical; min-height: 94px; }
 .narration-review summary { color: var(--accent); font-weight: 650; cursor: pointer; }
 .narration-line-preview { margin: 7px 0 0; padding-inline-start: 21px; overflow-wrap: anywhere; }
 .decision-text { min-width: 92px; overflow-wrap: anywhere; }
+.operations-metrics { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+.operations-alerts, .operations-sessions { margin: 0; padding: 0; list-style: none; }
+.operations-alerts li { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 8px; padding: 10px 15px; }
+.operations-session { display: grid; grid-template-columns: 1.2fr repeat(4, minmax(0, 1fr)); gap: 12px; padding: 13px 15px; }
+.operations-session + .operations-session, .operations-alerts li + li { border-top: 1px solid var(--line); }
+.operation-cell { min-width: 0; overflow-wrap: anywhere; }
+.operation-cell > .pill { margin-block: 3px; white-space: normal; }
 .empty { padding: 20px 15px; color: var(--muted); }
 .empty + .btn { margin-inline: 15px; margin-bottom: 12px; }
 .muted { color: var(--muted); }
@@ -124,6 +131,11 @@ dialog { width: min(600px, calc(100% - 28px)); max-height: calc(100% - 28px); bo
 dialog::backdrop { background: #132c21a0; }
 .dialog-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; border-bottom: 1px solid var(--line); padding: 13px 17px; }
 .dialog-body { padding: 17px; }
+@media (max-width: 900px) {
+  .operations-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .operations-session { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .operation-identity { grid-column: 1 / -1; }
+}
 @media (max-width: 760px) {
   .wrap { width: calc(100% - 28px); }
   .settings-grid, .report-grid { grid-template-columns: 1fr; }
@@ -134,7 +146,8 @@ dialog::backdrop { background: #132c21a0; }
 @media (max-width: 450px) {
   .account { gap: 6px; }
   .account span { max-width: 115px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .navigation { gap: 0; }
+  .navigation { gap: 0; flex-wrap: wrap; }
   .navigation a { padding-inline: 10px; }
+  .operations-session { grid-template-columns: 1fr; }
   main { padding-top: 20px; }
 }

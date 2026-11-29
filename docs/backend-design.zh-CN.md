@@ -360,6 +360,7 @@ Android 在确认音轨开始送音时记录 `playing`，按播放位置确认�
 | `POST /admin/users/{id}/disable`、`/reactivate`、`/reset-password` | 管理员提交 `reason` 写审计。停用与重置撤销目标会话、刷新权限和关联播放租约，终止旧任务。重新启用后由商户重新登录及开场。历史数据保留 |
 | `GET /admin/users/{id}/audit` | 管理员查看受限账号审计分页，返回操作者、动作、理由、时间和结果 |
 | `GET /admin/analytics/{summary,trends,sessions,exceptions}`、`GET /admin/analytics/sessions/{id}` | 管理员使用 `range_days=7` 或 `30` 与可选 `user_id`，获取平台统计、趋势、场次列表、异常明细或单场详情 |
+| `GET /admin/operations` | 平台管理员读取 worker 心跳、当前场次的评论源与设备状态、待播时间和回执，以及近 15 分钟的来源、语音和设备故障。默认返回最近 30 个占用中的场次，每次最多 100 个 |
 
 ### 10.3 商户共享配置、报表与 Android 操作
 
@@ -455,6 +456,8 @@ Android 在 `/app/sessions/{id}/controls` 请求体中附上当前读取到的�
 
 本地验收可用单主机 PostgreSQL、API 和 worker。正式部署把数据库和采集服务置于私网，经 TLS 对 Web 和 Android 提供 HTTPS/WSS。管理员首账号通过部署引导一次性建立，账户密码按 Argon2id 保存摘要。密钥由环境或密钥服务注入，浏览器和 Android 仅持有对应会话凭据。API 的 `/healthz` 仅检查进程，`/readyz` 检查数据库及迁移版本。评论来源可用性、worker 心跳和设备状态分别由内部诊断查询呈现。
 
+worker 每两秒续写一次进程心跳，正常退出时标记停止，八秒未更新的实例显示失联。管理员运行诊断独立展示来源租约、最近收到评论的时刻、设备心跳及 USB 就绪状态。来源已连接且没有收到评论时，可以正常显示为暂无评论。故障汇总使用最近 15 分钟的固定类别，用户正文、设备原始路由和供应商凭据不进入管理视图。
+
 [OWASP 密码存储指南](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html)
 
 ### 故障处理
@@ -469,6 +472,8 @@ Android 在 `/app/sessions/{id}/controls` 请求体中附上当前读取到的�
 | 历史统计与场次详情不符 | 时间区间、工作区、按场次开始日归组、重复回执、异常场次与次数 | 用统一事实表和查询筛选重新核对，保留修正记录 |
 
 日志通过 `request_id`、`workspace_id`、`session_id`、`task_id` 和 `device_id` 关联。记录阶段耗时、分类错误和不含正文的诊断，排除密码、密钥、短期媒体凭据、完整评论帧和模型原始输出。评论、音频及聚合事实按授权分别配置留存期。过期媒体与正在使用的资产按引用关系清理，撤权时先停止入站和出站，再依职责删除或降权。
+
+`python -m app.retention` 默认统计将被清理的条数。音频清理要求任务终态且任务到期、文件修改时间均早于保留界限。目录和文件按专用媒体路径、文件名及文件类型核对，保护正在使用的媒体。清理评论只擦除符合留存条件的原始正文，保护关联未完成任务及待处理模型结果的评论，保留场次、决策、回执和统计口径。实操命令见[运行手册](../README.md)。
 
 上线使用获准直播载体、自动语音用途和运营形态。画面、AI 内容标识、值守和停播能力按实际账号及场景配置。 [抖音直播治理公告](https://trust.douyin.com/article/2781758768696590?channel=safety&enter_from=channel_page) · [生成合成内容标识办法](https://www.nrta.gov.cn/art/2025/3/14/art_113_70340.html)
 

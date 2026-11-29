@@ -74,3 +74,15 @@ Android 工程位于 [android](android/)。线下真机验收需准备目标机�
 商户在 Web「直播配置」或 Android「回复」选择关闭、仅记录或播报已审回复。房间的审批允许外部模型处理相关内容后，用 `app.provision room-grant --allow-model` 录入权限，参数见命令的 `--help`。关闭模型用途时使用 `--deny-model`。只修改模型用途时沿用原有效期，保持其他授权范围。
 
 将 `ZBZS_DEEPSEEK_API_KEY` 注入 worker，可用 `ZBZS_DEEPSEEK_MODEL` 设置模型。优先在影子场次核对结果。已有 FAQ 和关键词规则优先执行。模型按候选编号选择主题，服务器按已发布的原文和当前授权决定是否派发。选择仅记录或运行影子场次时，结果显示在最近评论中。[DeepSeek JSON 输出](https://api-docs.deepseek.com/guides/json_mode/)
+
+## 运行诊断与留存
+
+平台管理员登录后打开「运行诊断」。页面按刷新时刻提供 worker 心跳、评论源和设备状态、待播任务、最后回执与近 15 分钟故障。已连接的直播间可能暂时没有新评论。语音与模型的配置标记用于核对 worker 是否已取得对应配置。
+
+在受信任的运行主机上显式设置目标 `ZBZS_DATABASE_URL`。清理音频也需设置 `ZBZS_MEDIA_DIR` 为 API 和 worker 使用的同一个专用目录。在 `backend` 预演，确认结果符合房间授权的留存时间后，再执行同一命令并加 `--apply`。
+
+```powershell
+& $python -m app.retention --media-hours 48 --comment-days 7
+```
+
+可单独指定其中一个期限。清理保留场次、任务、回执、统计和评论的决策依据。已到期的终态语音按记录和文件时间核对后删除。需要处理陈旧且无任务的临时文件时，显式加 `--orphan-tmp`，并保留 `--media-hours`。

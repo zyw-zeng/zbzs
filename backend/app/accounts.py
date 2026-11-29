@@ -148,7 +148,7 @@ def me(request: Request, principal: Principal = Depends(get_principal)):
         raise ApiError(401, "invalid_audience", "此接口需要用户会话")
     result = user_data(principal.user, principal.workspace, principal.entitlement)
     result["capabilities"] = (
-        ["admin:users", "admin:analytics"] if principal.role == "platform_admin" else
+        ["admin:users", "admin:analytics", "admin:operations"] if principal.role == "platform_admin" else
         ["merchant:settings", "merchant:reports"] + (["app:operate", "app:install"] if principal.aud == ANDROID else [])
     )
     return success(request, result)

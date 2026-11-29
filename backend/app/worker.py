@@ -22,6 +22,7 @@ from .reply_decisions import ReplyDecision, current_product_evidence, determine_
 from .runtime import SIGNAL_TIMEOUT, expire_active, faq_revision, id_value, incident, invalidate, lease_deadline, media_directory, queue_has_room, reply_deadline, room_grant
 from .runtime_models import CommentEvent, DeviceSignal, LiveSession, PlaybackTask
 from .runtime_source_config import SourceConfig
+from .worker_health import publish_heartbeats
 
 
 SOURCE_LEASE = timedelta(seconds=5)
@@ -486,6 +487,7 @@ async def synthesize(sessions, tts, media: Path, kind: str):
 
 async def run_worker(sessions, adapter, tts, media, selector=None):
     async with asyncio.TaskGroup() as group:
+        group.create_task(publish_heartbeats(sessions, tts_configured=tts.configured, model_configured=selector is not None))
         group.create_task(synthesize(sessions, tts, media, "reply"))
         group.create_task(synthesize(sessions, tts, media, "narration"))
         group.create_task(classify_comments(sessions, selector))

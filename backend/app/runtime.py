@@ -399,6 +399,7 @@ def device_media(media_id: str, task_id: str, request: Request, db: Db, device: 
 
 
 def configure_runtime(app: FastAPI) -> None:
+    from .operations import operations_router
     from .runtime_reports import reports_router
     from .runtime_stream import stream_router
 
@@ -409,6 +410,7 @@ def configure_runtime(app: FastAPI) -> None:
     app.include_router(router, prefix="/api/v1/live")
     app.include_router(stream_router, prefix="/api/v1/live")
     app.include_router(reports_router, prefix="/api/v1/live")
+    app.include_router(operations_router, prefix="/api/v1/live")
     web = Path(__file__).resolve().parents[2] / "web"
     if (web / "index.html").is_file():
         app.mount("/", StaticFiles(directory=web, html=True), name="web")

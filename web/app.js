@@ -2,6 +2,7 @@ import { api, login, logout, resume } from './api.js';
 import { renderUsers, renderUser } from './admin.js';
 import { renderSettings } from './merchant.js';
 import { renderReports } from './reports.js';
+import { renderOperations } from './operations.js';
 import { el, button, field, errorArea, run, closeDialog, empty, message } from './ui.js';
 
 const main = document.querySelector('#main');
@@ -10,7 +11,7 @@ const account = document.querySelector('#account');
 const accountName = document.querySelector('#account-name');
 const logoutButton = document.querySelector('#logout');
 const pages = {
-  platform_admin: [['/admin', '平台总览'], ['/admin/users', '用户管理'], ['/admin/analytics', '数据分析']],
+  platform_admin: [['/admin', '平台总览'], ['/admin/users', '用户管理'], ['/admin/analytics', '数据分析'], ['/admin/operations', '运行诊断']],
   merchant: [['/merchant', '直播配置'], ['/merchant/reports', '数据统计']],
 };
 let user = null;
@@ -68,6 +69,7 @@ async function render() {
   try {
     if (detail) await renderUser(content, scoped, detail[1]);
     else if (path === '/admin/users') await renderUsers(content, scoped);
+    else if (path === '/admin/operations' && user.role === 'platform_admin') await renderOperations(content, scoped);
     else if (path === '/merchant') await renderSettings(content, scoped, user);
     else await renderReports(content, scoped, user.role === 'platform_admin' ? 'admin' : 'merchant', {
       overview: path === '/admin', userId: search.get('user_id') || '',

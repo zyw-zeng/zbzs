@@ -126,3 +126,14 @@ class LiveIncident(Base):
     session_id: Mapped[str] = mapped_column(ForeignKey("live_sessions.id"), index=True)
     code: Mapped[str] = mapped_column(String(64))
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class RuntimeWorker(Base):
+    __tablename__ = "runtime_workers"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    stopped_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    tts_configured: Mapped[bool] = mapped_column(Boolean)
+    model_configured: Mapped[bool] = mapped_column(Boolean)
