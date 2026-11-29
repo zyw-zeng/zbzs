@@ -10,13 +10,15 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from sqlalchemy import and_, or_, select, update
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 
 from .adapters.deepseek import DeepSeekSelector, SelectorError
 from .adapters.douyinlive import CommentCandidate, DouyinLiveAdapter, RoomStatus, SourceUnavailable
 from .adapters.minimax import MiniMaxTTS, TtsError
 from .config import Settings
-from .db import as_utc, create_engine_for, utc_now
+from .db import as_utc, create_engine_for, reserve_sqlite_writer, utc_now
+from .faq_audio import FaqAudioKey, read_faq_audio
 from .models import AuthSession, Entitlement, Installation, VoiceProfile, WorkspaceSettings
 from .narration_runtime import MAX_NARRATION_MS, current_task_content, disable_narration
 from .reply_decisions import ReplyDecision, current_product_evidence, determine_reply, model_question
@@ -372,11 +374,32 @@ class Generation:
     expires_at: datetime
     kind: str
     workspace_id: str
+    faq_audio_key: FaqAudioKey | None = None
+
+
+def _faq_audio_key(db, row, task, voice) -> FaqAudioKey | None:
+    if task.kind != "reply" or task.faq_revision <= 0:
+        return None
+    evidence = db.scalar(select(CommentEvent.evidence).where(
+        CommentEvent.id == task.comment_id, CommentEvent.session_id == row.id,
+        CommentEvent.source == row.source, CommentEvent.reply_action == "speak",
+    ))
+    if not isinstance(evidence, dict) or evidence.get("type") != "faq":
+        return None
+    revision = evidence.get("revision")
+    epoch = evidence.get("publication_epoch", 0)
+    faq_id = evidence.get("id")
+    if (type(revision) is not int or revision != task.faq_revision
+            or type(epoch) is not int or epoch < 0 or not isinstance(faq_id, str) or not faq_id):
+        return None
+    return FaqAudioKey(faq_id=faq_id, workspace_id=row.workspace_id, revision=revision, publication_epoch=epoch,
+                       voice_profile_id=voice.id, provider_voice_id=voice.provider_voice_id, text=task.answer)
 
 
 def claim_generation(sessions, kind=None):
-    now = utc_now()
     with sessions.begin() as db:
+        reserve_sqlite_writer(db)
+        now = utc_now()
         task_ready = and_(PlaybackTask.expires_at > now, or_(PlaybackTask.status == "queued", and_(
             PlaybackTask.status == "generating", PlaybackTask.generation_expires_at <= now,
         )))
@@ -411,12 +434,13 @@ def claim_generation(sessions, kind=None):
         task.generation_worker = id_value()
         task.generation_expires_at = min(as_utc(task.expires_at), now + GENERATION_LEASE)
         return Generation(task.id, row.id, task.generation_worker, task.answer, voice.provider_voice_id,
-                          as_utc(task.generation_expires_at), task.kind, row.workspace_id)
+                          as_utc(task.generation_expires_at), task.kind, row.workspace_id, _faq_audio_key(db, row, task, voice))
 
 
 def finish_generation(sessions, generation, media, *, audio=None, error=None):
-    now = utc_now()
     with sessions.begin() as db:
+        reserve_sqlite_writer(db)
+        now = utc_now()
         row = db.get(LiveSession, generation.session_id, with_for_update=True)
         if not row:
             return
@@ -463,17 +487,26 @@ def finish_generation(sessions, generation, media, *, audio=None, error=None):
 
 async def synthesize(sessions, tts, media: Path, kind: str):
     cache = OrderedDict()
+    cache_profile = getattr(tts, "cache_profile", None) if kind == "reply" else None
     while True:
         generation = claim_generation(sessions, kind)
         if not generation:
             await asyncio.sleep(0.25)
             continue
-        remaining = (generation.expires_at - utc_now()).total_seconds()
         cache_key = (generation.workspace_id, generation.provider_voice_id, generation.text)
         try:
             audio = cache.get(cache_key)
+            if audio is None and cache_profile and generation.faq_audio_key and generation.expires_at > utc_now():
+                try:
+                    with sessions() as db:
+                        audio = read_faq_audio(db, generation.faq_audio_key, cache_profile)
+                except SQLAlchemyError:
+                    audio = None
             if audio is None:
-                async with asyncio.timeout(max(0, remaining)):
+                remaining = (generation.expires_at - utc_now()).total_seconds()
+                if remaining <= 0:
+                    raise TimeoutError
+                async with asyncio.timeout(remaining):
                     audio = await tts.synthesize(generation.text, generation.provider_voice_id)
             if kind == "narration" and audio.duration_ms <= MAX_NARRATION_MS:
                 cache[cache_key] = audio

@@ -65,6 +65,17 @@ $revokeApproval = '替换为撤权审批编号'
 
 重新获准后用 `room-grant` 加 `--restore-revoked` 录入新审批编号和有效期。恢复的房间默认只观察评论，确有相应许可时分别开启播报或外部模型。商户在 Android 重新开场。
 
+## 开播前准备常用问答音频
+
+平台管理员可在运维环境为已获准送音的房间准备音频。商户先发布常用问答并选好默认音色。沿用上面的 `$workspace`、`$actor` 和 `$roomKey`，先预览待生成数量，再按实际需要执行合成。预览只访问数据库。带 `--apply` 的命令会向已配置的 MiniMax 提交已发布的答复，可能产生用量费用。
+
+```powershell
+& $python -m app.launch --env-file .env run prewarm_faq --workspace $workspace --actor $actor --room-key $roomKey --limit 10
+& $python -m app.launch --env-file .env run prewarm_faq --workspace $workspace --actor $actor --room-key $roomKey --limit 10 --apply
+```
+
+每轮最多请求合成 20 条。预览的 `pending` 是这一批待处理的条数。执行后 `stored` 表示已保存，`stale` 表示期间内容或权限发生变化，`failed` 表示合成失败。音频须完整且不超过 12 秒，较长的答复可缩短后重新发布。命令会跳过已有有效音频，后续批次可继续准备剩余问答。发布新版或撤回、切换音色或合成配置后，新任务按当前设置读取缓存或实时合成。直播中的音频继续通过原有设备授权通道下发。
+
 ## 启动本地联调
 
 在单独的 PowerShell 窗口使用项目虚拟环境和本地 SQLite。测试数据库和音频放在本机忽略目录。

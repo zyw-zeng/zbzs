@@ -2,13 +2,14 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import Field
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, delete, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .accounts import Input, REDACT_HEADERS, ReasonInput, pack_cursor, unpack_cursor
 from .contracts import ApiError, success
 from .db import as_utc, get_db, iso, utc_now
+from .faq_audio import FaqAudio
 from .models import (AuditEvent, Faq, FaqVersion, Installation, Room, RoomGrant, VoiceProfile, WorkspaceSettings,
                      active_room_grant_filter, get_active_room_grant)
 from .mutations import idempotent, invalidate_live, require_etag
@@ -255,6 +256,7 @@ def publish_faq(faq_id: str, request: Request, principal: Principal = Depends(re
             if version is None:
                 db.add(FaqVersion(faq_id=faq.id, revision=faq.draft_revision, workspace_id=faq.workspace_id,
                                   room_id=faq.room_id, question=faq.question, answer=faq.answer, published_at=now))
+            db.execute(delete(FaqAudio).where(FaqAudio.faq_id == faq.id))
             faq.published_revision = faq.draft_revision
             faq.published_at = faq.updated_at = now
         return 200, faq_data(faq), {"ETag": faq_tag(faq), **REDACT_HEADERS}
@@ -269,6 +271,7 @@ def withdraw_faq(faq_id: str, request: Request, principal: Principal = Depends(r
         faq = owned_row(db, Faq, faq_id, principal.workspace_id, lock=True)
         require_etag(request, faq_tag(faq), {"current_revision": faq.draft_revision}, "faq_version_conflict")
         if faq.published_revision is not None:
+            db.execute(delete(FaqAudio).where(FaqAudio.faq_id == faq.id))
             faq.published_revision = None
             faq.published_at = None
             faq.publication_epoch += 1

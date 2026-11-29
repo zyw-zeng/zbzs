@@ -27,7 +27,7 @@ FAULT_GROUPS = {
     "tts_faults": (
         "voice_unavailable", "tts_unconfigured", "tts_timeout", "tts_http_error", "tts_transport_error",
         "tts_provider_error", "tts_invalid_input", "tts_invalid_response", "tts_invalid_audio",
-        "tts_response_too_large", "audio_storage_error", "audio_missing", "narration_audio_too_long",
+        "tts_response_too_large", "tts_audio_too_long", "audio_storage_error", "audio_missing", "narration_audio_too_long",
     ),
     "device_faults": (
         "device_disconnected", "device_route_unavailable", "device_heartbeat_timeout", "device_reconnected",

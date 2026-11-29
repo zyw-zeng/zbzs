@@ -27,7 +27,7 @@ const faultLabels = {
   platform_session_changed: '平台直播场次已变化', authorization_revoked: '授权已撤销',
   tts_timeout: '语音合成超时', tts_unconfigured: '语音服务未配置', tts_provider_error: '语音服务返回错误',
   tts_http_error: '语音服务请求失败', tts_transport_error: '语音服务连接异常', tts_invalid_audio: '音频校验失败',
-  audio_storage_error: '音频存储失败', voice_unavailable: '音色不可用',
+  tts_audio_too_long: '合成音频超过 12 秒', audio_storage_error: '音频存储失败', voice_unavailable: '音色不可用',
   device_disconnected: '设备已断开', device_heartbeat_timeout: '设备心跳超时', device_route_unavailable: '音频路由不可用',
   device_playback_failed: '设备播放失败', usb_unavailable: 'USB 路由不可用', lease_expired: '播报租约已过期',
   narration_changed: '讲解稿已撤回或变更', product_fact_changed: '商品资料已撤回或变更',

@@ -7,7 +7,7 @@ import sys
 from datetime import date
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -15,7 +15,8 @@ from .accounts import service_cutoff
 from .config import Settings
 from .contracts import ApiError
 from .db import create_engine_for, iso, new_id, reserve_sqlite_writer, utc_now
-from .models import AuditEvent, Membership, RoomGrant, User, VoiceProfile, Workspace
+from .faq_audio import FaqAudio
+from .models import AuditEvent, Faq, Membership, Room, RoomGrant, User, VoiceProfile, Workspace
 from .runtime import invalidate_live_access
 from .security import normalize_username
 
@@ -150,6 +151,11 @@ def revoke_room(db: Session, args: argparse.Namespace, workspace_id: str) -> tup
     beforehand = grant_snapshot(grant)
     grant.revoked_at = utc_now()
     invalidate_live_access(db, workspace_id, reason="authorization_revoked", room_key=grant.room_key)
+    faq_ids = select(Faq.id).join(Room, Room.id == Faq.room_id).where(
+        Faq.workspace_id == workspace_id, Room.workspace_id == workspace_id,
+        Room.platform == grant.platform, Room.room_key == grant.room_key,
+    )
+    db.execute(delete(FaqAudio).where(FaqAudio.faq_id.in_(faq_ids)))
     return grant.id, {"record_id": grant.id, "room_key": grant.room_key,
                       "authorization_ref": args.authorization_ref, "before": beforehand,
                       "after": grant_snapshot(grant)}

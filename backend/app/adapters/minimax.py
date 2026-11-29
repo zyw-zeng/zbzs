@@ -1,5 +1,6 @@
 import asyncio
 import binascii
+import hashlib
 import io
 import json
 import math
@@ -16,6 +17,11 @@ SAMPLE_RATE = 24_000
 SAMPLE_WIDTH = 2
 MAX_FRAMES = SAMPLE_RATE * 12
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+AUDIO_CHANNELS = 1
+VOICE_SPEED = 1
+PROVIDER_AUDIO_FORMAT = "pcm"
+PROVIDER_OUTPUT_FORMAT = "hex"
+WAV_RENDERER = "wave/pcm-v1"
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +59,16 @@ class MiniMaxTTS:
     def configured(self) -> bool:
         return bool(self._api_key.strip() and self._model.strip())
 
+    @property
+    def cache_profile(self) -> str:
+        try:
+            endpoint = str(httpx.URL(self._endpoint).copy_with(username=None, password=None, fragment=None))
+        except (httpx.InvalidURL, TypeError):
+            endpoint = ""
+        profile = ["minimax", endpoint, self._model, PROVIDER_OUTPUT_FORMAT, False, PROVIDER_AUDIO_FORMAT,
+                   WAV_RENDERER, VOICE_SPEED, SAMPLE_RATE, SAMPLE_WIDTH, AUDIO_CHANNELS, MAX_FRAMES]
+        return hashlib.sha256(json.dumps(profile, separators=(",", ":")).encode("utf-8")).hexdigest()
+
     async def synthesize(self, text: str, provider_voice_id: str) -> AudioResult:
         """Send only caller-approved speech text and the selected provider voice ID."""
         if (not text.strip() or len(text) >= 10_000 or not provider_voice_id.strip()):
@@ -71,9 +87,9 @@ class MiniMaxTTS:
             "model": self._model,
             "text": text,
             "stream": False,
-            "output_format": "hex",
-            "voice_setting": {"voice_id": provider_voice_id},
-            "audio_setting": {"sample_rate": SAMPLE_RATE, "channel": 1, "format": "pcm"},
+            "output_format": PROVIDER_OUTPUT_FORMAT,
+            "voice_setting": {"voice_id": provider_voice_id, "speed": VOICE_SPEED},
+            "audio_setting": {"sample_rate": SAMPLE_RATE, "channel": AUDIO_CHANNELS, "format": PROVIDER_AUDIO_FORMAT},
         }
         try:
             async with asyncio.timeout(self._timeout):
@@ -117,24 +133,26 @@ def _decode_audio(body: bytearray) -> AudioResult:
     audio = data.get("audio")
     if not isinstance(audio, str) or not audio or len(audio) % (2 * SAMPLE_WIDTH):
         raise TtsError("tts_invalid_audio")
-    expected_metadata = {"audio_sample_rate": SAMPLE_RATE, "audio_channel": 1, "audio_size": len(audio) // 2}
+    expected_metadata = {"audio_sample_rate": SAMPLE_RATE, "audio_channel": AUDIO_CHANNELS, "audio_size": len(audio) // 2}
     for key, expected in expected_metadata.items():
         if type(info.get(key)) is not int or info[key] != expected:
             raise TtsError("tts_invalid_audio")
-    if info.get("audio_format") != "pcm":
+    if info.get("audio_format") != PROVIDER_AUDIO_FORMAT:
         raise TtsError("tts_invalid_audio")
     frames = len(audio) // (2 * SAMPLE_WIDTH)
     duration = info.get("audio_length")
     if type(duration) is not int or duration < 0 or abs(duration * SAMPLE_RATE - frames * 1000) > SAMPLE_RATE:
         raise TtsError("tts_invalid_audio")
+    if frames > MAX_FRAMES:
+        raise TtsError("tts_audio_too_long")
     try:
-        pcm = binascii.unhexlify(audio)[:MAX_FRAMES * SAMPLE_WIDTH]
+        pcm = binascii.unhexlify(audio)
     except (binascii.Error, ValueError):
         raise TtsError("tts_invalid_audio") from None
 
     stream = io.BytesIO()
     with wave.open(stream, "wb") as output:
-        output.setparams((1, SAMPLE_WIDTH, SAMPLE_RATE, 0, "NONE", "not compressed"))
+        output.setparams((AUDIO_CHANNELS, SAMPLE_WIDTH, SAMPLE_RATE, 0, "NONE", "not compressed"))
         output.writeframes(pcm)
-    duration_ms = (min(frames, MAX_FRAMES) * 1000 + SAMPLE_RATE - 1) // SAMPLE_RATE
+    duration_ms = (frames * 1000 + SAMPLE_RATE - 1) // SAMPLE_RATE
     return AudioResult(stream.getvalue(), duration_ms)

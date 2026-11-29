@@ -3,6 +3,7 @@ import { deviceStatusPanel } from './device-status.js';
 
 const incidentLabels = {
   source_disconnect: '评论源断连', comment_disconnect: '评论源断连', tts_failed: '语音合成失败', tts_timeout: '语音合成超时',
+  tts_audio_too_long: '合成音频超过 12 秒',
   device_offline: '终端失联', device_disconnect: '终端断连', usb_disconnect: 'USB 音频断开', usb_route_lost: 'USB 路由中断',
   authorization_revoked: '授权撤销', authorization_expired: '授权到期', playback_failed: '播放失败', session_interrupted: '场次中断',
   installation_revoked: 'Android 设备已停用',

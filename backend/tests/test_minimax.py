@@ -44,7 +44,7 @@ def test_converts_valid_minimax_response_to_pcm_wav(monkeypatch):
         assert str(request.url) == ENDPOINT
         assert request.headers["authorization"] == f"Bearer {TEST_KEY}"
         assert json.loads(request.content) == {
-            "model": "custom-model", "text": APPROVED_TEXT, "voice_setting": {"voice_id": "test-voice"},
+            "model": "custom-model", "text": APPROVED_TEXT, "voice_setting": {"voice_id": "test-voice", "speed": 1},
             "output_format": "hex", "stream": False,
             "audio_setting": {"sample_rate": 24_000, "format": "pcm", "channel": 1},
         }
@@ -60,13 +60,19 @@ def test_converts_valid_minimax_response_to_pcm_wav(monkeypatch):
         assert audio.readframes(audio.getnframes()) == pcm
 
 
-def test_caps_complete_audio_at_twelve_seconds():
-    pcm = b"\x01\x02" * (24_000 * 12 + 96)
+def test_keeps_complete_audio_at_twelve_seconds():
+    pcm = b"\x01\x02" * (24_000 * 12)
     result = run_synthesis(lambda request: httpx.Response(200, json=audio_response(pcm)))
     assert result.duration_ms == 12_000
     with wave.open(io.BytesIO(result.wav), "rb") as audio:
         assert audio.getnframes() == 288_000
-        assert audio.readframes(audio.getnframes()) == pcm[:576_000]
+        assert audio.readframes(audio.getnframes()) == pcm
+
+
+def test_rejects_audio_that_would_cut_off_the_approved_reply():
+    pcm = b"\x01\x02" * (24_000 * 12 + 96)
+    with pytest.raises(TtsError, match="^tts_audio_too_long$"):
+        run_synthesis(lambda request: httpx.Response(200, json=audio_response(pcm)))
 
 
 @pytest.mark.parametrize("metadata", [{"audio_size": 2}, {"audio_sample_rate": 48_000}, {"audio_length": 250}])

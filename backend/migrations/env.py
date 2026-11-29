@@ -6,6 +6,7 @@ from app.db import Base
 from app import models  # noqa: F401 - register foundation tables
 from app import knowledge_models  # noqa: F401 - register product facts
 from app import narration_models  # noqa: F401 - register narration scripts
+from app import faq_audio  # noqa: F401 - register the private FAQ audio cache
 
 try:
     from app import runtime_models  # noqa: F401 - register runtime tables for comparison

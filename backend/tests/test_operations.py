@@ -125,7 +125,7 @@ def test_operations_keeps_source_health_independent_of_comments_and_redacts_deta
                 db.add(PlaybackReceipt(event_id=str(uuid4()), task_id=task.id, device_id=row.device_id,
                                        ack_seq=1, status="playing", received_at=now))
 
-        for code, age in (("device_playback_failed", 6), ("source_unavailable", 4), ("tts_provider_error", 1),
+        for code, age in (("device_playback_failed", 6), ("source_unavailable", 4), ("tts_audio_too_long", 1),
                           ("source_disconnected", 901), ("https://private.example/error", 0)):
             db.add(LiveIncident(id=str(uuid4()), session_id=row.id, code=code, occurred_at=now - timedelta(seconds=age)))
 
@@ -138,7 +138,7 @@ def test_operations_keeps_source_health_independent_of_comments_and_redacts_deta
     assert scene["source_lease_expires_at"] and scene["lease_expires_at"]
     assert scene["pending_tasks"] == 1 and scene["oldest_task_age_seconds"] >= 5
     assert scene["current_task_kind"] == "narration" and scene["current_task_status"] == "playing"
-    assert scene["last_receipt_at"] and scene["last_fault_at"] and scene["last_fault_code"] == "tts_provider_error"
+    assert scene["last_receipt_at"] and scene["last_fault_at"] and scene["last_fault_code"] == "tts_audio_too_long"
     assert {item["id"]: item["status"] for item in snapshot["workers"]} == {
         "fresh": "online", "stale": "stale", "stopped": "stopped",
     }
