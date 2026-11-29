@@ -18,6 +18,10 @@ fun main() {
     check(listOf("private-comment", "secret-token", "private-nickname", "raw-error", "malformed-private-error").none(full::contains))
     check(full.contains("设备起播回执") && !full.contains("本机起播回执"))
     check(!full.contains("设备完成回执"))
+    check(diagnosticDeviceStateLabel("revoked") == "设备已停用")
+    check(diagnosticDeviceStateLabel("unrecognized") == "设备状态未知")
+    val revoked = checkNotNull(diagnosticSummaryText(scene, field(snapshot + ("device_state" to "revoked")), null))
+    check(revoked.contains("设备已停用") && !revoked.contains("设备在线"))
 
     for (value in listOf("", "not-a-receipt-time")) {
         check(diagnosticTaskStateLabel("completed", value) == "已完成，完成回执待核对")

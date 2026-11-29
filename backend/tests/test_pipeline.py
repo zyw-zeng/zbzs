@@ -40,6 +40,56 @@ def test_empty_pipeline_requires_android_and_scopes_reports(real_source_client):
     assert send(client, "GET", f"/reports/sessions/{session_id}", web_other).status_code == 404
 
 
+def test_pipeline_reports_bound_installation_revocation_without_erasing_history(real_source_client):
+    client = real_source_client
+    android, _, scene_id = provision(client)
+    admin = admin_token(client)
+    scene = data(send(client, "GET", f"/app/sessions/{scene_id}", android))
+    original_id = scene["device_id"]
+    spare_id = data(send(client, "POST", "/app/installations", android, {
+        "installation_id": str(uuid4()), "label": "备用终端",
+    }), 201)["id"]
+    history_id = data(send(client, "POST", "/app/sessions", android, {
+        "room_id": scene["room_id"], "device_id": spare_id, "mode": "attended",
+    }), 201)["id"]
+    now = utc_now()
+    spare_at = now - timedelta(milliseconds=50)
+    with client.app.state.session_factory.begin() as db:
+        original = db.get(LiveSession, scene_id)
+        original.status, original.started_at = "active", now
+        original.lease_expires_at = now + timedelta(seconds=30)
+        history = db.get(LiveSession, history_id)
+        history.status, history.started_at, history.ended_at = "ended", now - timedelta(minutes=2), now
+        history.stop_confirmation = "device_ack"
+        for device_id, received_at in ((original_id, now), (spare_id, spare_at)):
+            db.add(DeviceSignal(device_id=device_id, workspace_id=original.workspace_id, connection_id=str(uuid4()),
+                                seen_at=received_at, usb_ready=True, route="private-device-route"))
+
+    assert data(send(client, "POST", f"/app/installations/{original_id}/revoke", android, {
+        "reason": "隔离设备停用",
+    }))["status"] == "revoked"
+    for prefix, token in (("/reports", android), ("/admin/analytics", admin)):
+        reply = send(client, "GET", f"{prefix}/sessions/{scene_id}", token)
+        detail = data(reply)
+        assert detail["status"] == "stopping" and detail["status_reason_code"] == "installation_revoked"
+        snapshot = detail["pipeline"]
+        assert snapshot["device_state"] == "revoked" and not snapshot["usb_ready"]
+        assert snapshot["last_device_at"] == now.isoformat()
+        assert not snapshot["playback"]["available"] and snapshot["playback"]["current_task_status"] is None
+        assert "private-device-route" not in reply.text
+
+        history = data(send(client, "GET", f"{prefix}/sessions/{history_id}", token))
+        assert history["stop_confirmation"] == "device_ack"
+        assert history["pipeline"]["device_state"] == "online" and history["pipeline"]["usb_ready"]
+        assert history["pipeline"]["last_device_at"] == spare_at.isoformat()
+
+    with client.app.state.session_factory.begin() as db:
+        db.delete(db.get(DeviceSignal, original_id))
+    diagnostics = data(send(client, "GET", f"/app/sessions/{scene_id}/diagnostics", android))
+    assert diagnostics["device_state"] == "revoked" and diagnostics["last_device_at"] is None
+    assert not diagnostics["usb_ready"]
+
+
 def test_pipeline_uses_only_observed_same_device_stages_and_excludes_text(real_source_client):
     client = real_source_client
     admin = admin_token(client)

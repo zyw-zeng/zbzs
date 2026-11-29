@@ -48,6 +48,7 @@ internal fun diagnosticDeviceStateLabel(state: String): String = when (state) {
     "online" -> "设备在线"
     "stale" -> "设备信号已过期"
     "missing" -> "未收到设备信号"
+    "revoked" -> "设备已停用"
     else -> "设备状态未知"
 }
 

@@ -89,7 +89,8 @@ const inactivePlayback = {
 const traceDecisions = { ...decisionLabels, queued: '允许入队', shadow: '影子观察', handoff: '转人工',
   model_pending: '等待模型筛选', duplicate_question: '重复问题，已跳过' };
 const pipelineSourceStates = { connected: ['active', '已连接'], starting: ['starting', '连接中'], expired: ['expired', '租约过期'], inactive: ['', '未连接'], fixture: ['', '联调来源'] };
-const pipelineDeviceStates = { online: ['active', '在线'], stale: ['expired', '心跳过期'], missing: ['', '暂无上报'] };
+const pipelineDeviceStates = { online: ['active', '在线'], stale: ['expired', '心跳过期'], missing: ['', '暂无上报'],
+  revoked: ['disabled', '设备已停用'] };
 const preciseTimeOptions = { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' };
 const preciseSeconds = new Intl.DateTimeFormat('zh-CN', preciseTimeOptions);
 const preciseMilliseconds = new Intl.DateTimeFormat('zh-CN', { ...preciseTimeOptions, fractionalSecondDigits: 3 });

@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from .comment_outcomes import scene_comment_outcomes
 from .contracts import success
 from .db import as_utc, get_read_snapshot, utc_now
+from .models import Installation
 from .narration_runtime import NARRATION_ORIGIN
 from .operations import source_state
 from .playback_latency import scene_reply_latency, valid_playing_receipt
@@ -53,13 +54,16 @@ def trace_view(event, stage_receipts, now):
 
 def pipeline_snapshot(db, scene, *, now=None):
     now = utc_now() if now is None else now
-    signal = db.execute(select(DeviceSignal.seen_at, DeviceSignal.usb_ready, DeviceSignal.is_fresh(now).label("fresh")).where(
-        DeviceSignal.device_id == scene.device_id, DeviceSignal.workspace_id == scene.workspace_id,
-        DeviceSignal.seen_at <= now,
-    )).one_or_none()
+    device = db.execute(select(Installation.revoked_at, DeviceSignal.seen_at, DeviceSignal.usb_ready,
+                               DeviceSignal.is_fresh(now).label("fresh")).select_from(Installation).outerjoin(
+        DeviceSignal, and_(DeviceSignal.device_id == Installation.id, DeviceSignal.workspace_id == Installation.workspace_id,
+                           DeviceSignal.seen_at <= now),
+    ).where(Installation.id == scene.device_id, Installation.workspace_id == scene.workspace_id)).one_or_none()
     device_state = "missing"
-    if signal:
-        device_state = "online" if signal.fresh else "stale"
+    if device and device.revoked_at is not None:
+        device_state = "revoked"
+    elif device and device.seen_at is not None:
+        device_state = "online" if device.fresh else "stale"
 
     events = db.execute(select(
         CommentEvent.id.label("event_id"), CommentEvent.source_at, CommentEvent.received_at,
@@ -91,8 +95,8 @@ def pipeline_snapshot(db, scene, *, now=None):
 
     return {
         "as_of": stamp(now), "source_state": source_state(scene, now), "device_state": device_state,
-        "usb_ready": bool(device_state == "online" and signal.usb_ready),
-        "last_device_at": stamp(signal.seen_at) if signal else None,
+        "usb_ready": bool(device_state == "online" and device.usb_ready),
+        "last_device_at": stamp(device.seen_at) if device else None,
         "last_comment_at": stamp(events[0].received_at) if events else None, "last_receipt_at": stamp(last_receipt_at),
         "playback": playback_snapshot(db, scene, now),
         "reply_latency": scene_reply_latency(db, scene, now),
