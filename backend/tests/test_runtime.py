@@ -79,6 +79,8 @@ def test_admin_to_android_playback_with_idempotent_reply_report(tmp_path, monkey
             task = stream.receive_json()
             assert task["type"] == "play"
             assert task["task_id"] == event["task_id"]
+            repeated = data(send(client, "POST", path + "/fixture-comments", android, {"text": "可以折叠吗"}))
+            assert repeated["decision"] == "duplicate_question" and repeated["task_id"] is None
             media = send(client, "GET", f"/devices/media/{task['task_id']}?task_id={task['task_id']}", bearer)
             assert media.status_code == 200
             assert hashlib.sha256(media.content).hexdigest() == task["payload"]["sha256"]

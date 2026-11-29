@@ -20,7 +20,8 @@ from .db import as_utc, create_engine_for, utc_now
 from .models import AuthSession, Entitlement, Installation, VoiceProfile, WorkspaceSettings
 from .narration_runtime import MAX_NARRATION_MS, current_task_content, disable_narration
 from .reply_decisions import ReplyDecision, current_product_evidence, determine_reply, model_question
-from .runtime import SIGNAL_TIMEOUT, expire_active, faq_revision, id_value, incident, invalidate, lease_deadline, media_directory, queue_has_room, reply_deadline, room_grant
+from .runtime import (SIGNAL_TIMEOUT, expire_active, faq_revision, id_value, incident, invalidate, lease_deadline,
+                      media_directory, reply_deadline, reply_queue_blocked, room_grant)
 from .runtime_models import CommentEvent, DeviceSignal, LiveSession, PlaybackTask
 from .runtime_source_config import SourceConfig
 from .worker_health import publish_heartbeats
@@ -175,9 +176,7 @@ def apply_reply(db, row, result, reply, now):
         result.decision = "voice_unavailable"
         ReplyDecision("ignore", "voice_unavailable", evidence=reply.evidence).record(result)
         return
-    if not queue_has_room(db, row, now):
-        result.decision = "queue_full"
-        ReplyDecision("ignore", "queue_full", evidence=reply.evidence).record(result)
+    if reply_queue_blocked(db, row, result, reply, voice.id, now):
         return
     result.decision = "queued"
     db.add(PlaybackTask(

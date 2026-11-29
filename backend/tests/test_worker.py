@@ -25,6 +25,7 @@ ROOM_KEY = "123456789"
 PLATFORM_SESSION_ID = "987654321"
 QUESTION = "可以折叠吗"
 APPROVED_ANSWER = "可以折叠后收纳。"
+SECOND_QUESTION = "可以放在哪里？"
 
 
 def sample_audio():
@@ -87,6 +88,10 @@ def test_real_source_worker_gates_and_cancels_playback(real_source_client, endin
     sessions = state.session_factory
     path = f"/app/sessions/{session_id}"
     audio = sample_audio()
+    room_id = data(send(client, "GET", path, android))["room_id"]
+    extra = send(client, "POST", "/faq", android, {"room_id": room_id, "question": SECOND_QUESTION, "answer": "请平放。"})
+    extra_id = data(extra, 201)["id"]
+    data(send(client, "POST", f"/faq/{extra_id}/publish", android, etag=extra.headers["ETag"]))
 
     with client.websocket_connect(PREFIX + "/devices/stream", headers={"Authorization": f"Bearer {device}"}) as stream:
         stream.send_json({"v": 1, "type": "hello", "payload": {"usb_ready": True, "route": "USB"}})
@@ -147,7 +152,7 @@ def test_real_source_worker_gates_and_cancels_playback(real_source_client, endin
             with sessions() as db:
                 assert db.get(PlaybackTask, task_id).status == "playing"
 
-        worker.record_comment(sessions, subscription, candidate("second", utc_now()))
+        worker.record_comment(sessions, subscription, candidate("second", utc_now(), SECOND_QUESTION))
         late = worker.claim_generation(sessions)
         assert late is not None and late.task_id != task_id
         if ending == "stop":

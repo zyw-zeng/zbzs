@@ -20,6 +20,7 @@ const decisionReasons = {
   ambiguous_faq: '常用回复有多条匹配', ambiguous_fact: '商品资料有多条匹配', fact_expired: '商品资料已过期',
   no_match: '没有可用的答复依据', source_unverified: '评论来源或时间未核实', shadow_mode: '影子模式',
   queue_full: '播报队列已满', voice_unavailable: '音色不可用', comment_too_long: '评论过长，已记录',
+  duplicate_question: '8 秒内已有相同问题的播报任务，本条仅记录。',
   model_pending: '等待模型筛选', model_selected: '模型选中已审核资料', model_observed: '模型候选已记录',
   model_abstained: '模型选择转人工', model_timeout: '模型请求超时', model_unavailable: '模型服务不可用',
   model_invalid_result: '模型结果校验失败', model_forbidden: '模型使用受授权限制', model_sensitive_input: '敏感信息触发保护',
@@ -35,7 +36,8 @@ const traceStates = {
   queued: '排队中', generating: '合成中', ready: '音频就绪', dispatched: '已下发', accepted: '设备已接收',
   playing: '设备送音中', completed: '设备已完成送音', expired: '任务已过期', stopped: '任务已停止', failed: '任务失败',
 };
-const traceDecisions = { ...decisionLabels, queued: '允许入队', shadow: '影子观察', handoff: '转人工', model_pending: '等待模型筛选' };
+const traceDecisions = { ...decisionLabels, queued: '允许入队', shadow: '影子观察', handoff: '转人工',
+  model_pending: '等待模型筛选', duplicate_question: '重复问题，已跳过' };
 const pipelineSourceStates = { connected: ['active', '已连接'], starting: ['starting', '连接中'], expired: ['expired', '租约过期'], inactive: ['', '未连接'], fixture: ['', '联调来源'] };
 const pipelineDeviceStates = { online: ['active', '在线'], stale: ['expired', '心跳过期'], missing: ['', '暂无上报'] };
 const preciseTimeOptions = { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' };
