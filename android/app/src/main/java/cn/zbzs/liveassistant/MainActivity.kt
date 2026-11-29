@@ -76,8 +76,10 @@ class MainActivity : Activity() {
     private var liveRoomSelector: Spinner? = null
     private var selectedMode = "shadow"
     private var selectedNarration = false
-    private var editingFaq = ""
-    private var draft: FaqDraft? = null
+    private var faqScope: LoginScope? = null
+    private var faqRoom: FaqRoomTarget? = null
+    private var faqView: LinearLayout? = null
+    private val faqEditors = mutableMapOf<String, FaqEditor>()
     private var factRoomId = ""
     private var knowledge: List<JSONObject>? = null
     private var factEditor: FactEditor? = null
@@ -90,8 +92,6 @@ class MainActivity : Activity() {
     private var currentActionKey: ActionKey? = null
     private var pendingTransfer: DeviceTransferRequest? = null
     private var transferInFlight = false
-    private var draftKey: String? = null
-    private var faqWithdrawKey: ActionKey? = null
     private var createSessionKey: ActionKey? = null
     private var deviceStatus: TextView? = null
     private var sessionStatus: TextView? = null
@@ -276,6 +276,7 @@ class MainActivity : Activity() {
     }
 
     private fun render() {
+        faqView = null
         temporaryLiveRoom?.let { (scope, roomId) ->
             if (!api.isCurrent(scope) || rooms.none { it.text("id") == roomId }) temporaryLiveRoom = null
         }
@@ -589,81 +590,7 @@ class MainActivity : Activity() {
         page.description("话术与声音")
         page.heading("常用回复")
         status(page)
-        val faqCard = page.card()
-        faqCard.heading("共享问答", 18)
-        val candidates = listOf("新建问答") + faqs.map { it.text("question") }
-        val found = faqs.indexOfFirst { it.text("id") == editingFaq }
-        val choice = faqCard.selector(candidates, if (found == -1) 0 else found + 1)
-        faqCard.action("打开所选问答", false) {
-            val id = faqs.getOrNull(choice.selectedItemPosition - 1)?.text("id").orEmpty()
-            if (id.isEmpty()) {
-                editingFaq = ""
-                draft = null
-                draftKey = null
-                faqWithdrawKey = null
-                render()
-            } else submit({ api.call("GET", "faq/$id") }) { item ->
-                editingFaq = id
-                draft = FaqDraft(item.data.text("question"), item.data.text("answer"), item.etag)
-                draftKey = null
-                faqWithdrawKey = null
-                updateFaqList(item.data)
-                render()
-            }
-        }
-        val activeFaq = faqs.firstOrNull { it.text("id") == editingFaq }
-        if (activeFaq != null) {
-            val published = activeFaq.optInt("published_revision")
-            faqCard.description(if (published > 0) "已发布版本 $published" else "尚无已发布版本")
-        }
-        val question = faqCard.field("问题", draft?.question.orEmpty(), "观众常问的问题")
-        val answer = faqCard.field("回复", draft?.answer.orEmpty(), "已确认可播报的答复", lines = 4)
-        val previous = draft
-        if (previous?.needsRefresh == true) {
-            faqCard.action("读取最新版本并保留我的填写", false) {
-                draft = previous.copy(question = question.text.toString(), answer = answer.text.toString())
-                submit({ api.call("GET", "faq/$editingFaq") }) { newest ->
-                    draft = draft?.copy(etag = newest.etag, needsRefresh = false)
-                    faqWithdrawKey = null
-                    updateFaqList(newest.data)
-                    notice = "已读取最新版本，保留了当前填写。请核对后再操作。"
-                    render()
-                }
-            }
-        }
-        faqCard.action("预览话术", false) {
-            val message = answer.text.toString().trim()
-            AlertDialog.Builder(this).setTitle("话术预览")
-                .setMessage(message.ifEmpty { "请先输入回复内容。" })
-                .setPositiveButton("关闭", null).show()
-        }
-        faqCard.action("保存并发布") {
-            val entered = FaqDraft(question.text.toString().trim(), answer.text.toString().trim(),
-                previous?.etag, previous?.needsRefresh ?: false)
-            draft = entered
-            if (entered.question.isEmpty() || entered.answer.isEmpty()) {
-                failure = "请输入问题和回复内容"
-                render()
-            } else if (entered.needsRefresh) {
-                failure = "请先读取最新版本，再确认发布。"
-                render()
-            } else if (editingFaq.isEmpty() && selectedRoom.isEmpty() && rooms.isEmpty()) {
-                failure = "需要先有一个授权直播间"
-                render()
-            } else {
-                saveFaq(entered)
-            }
-        }
-        if (activeFaq != null && activeFaq.optInt("published_revision") > 0 &&
-            previous?.etag != null && !previous.needsRefresh) {
-            faqCard.action("撤回已发布版本", false) {
-                val entered = previous.copy(question = question.text.toString(), answer = answer.text.toString())
-                val id = activeFaq.text("id")
-                confirm("撤回已发布问答", "撤回后，这个版本将停止用于播报。已保存的草稿和当前填写会保留。") {
-                    withdrawFaq(id, entered)
-                }
-            }
-        }
+        faqRoomCard(page)
 
         knowledgeCard(page)
         narrationCard(page)
@@ -716,6 +643,116 @@ class MainActivity : Activity() {
             description("新的回复任务使用已保存的音色。")
         }
         page.action("刷新已发布内容", false) { reload() }
+    }
+
+    private fun faqRoomCard(page: LinearLayout) {
+        val scope = api.loginScope?.takeIf(foregroundAuth::ownsLogin) ?: return
+        if (faqScope !== scope) {
+            faqScope = scope
+            faqRoom = null
+            faqEditors.clear()
+        }
+        val card = page.card()
+        faqView = card
+        card.heading("共享问答", 18)
+        val authorized = rooms.mapNotNull { room ->
+            val id = room.text("id")
+            if (id.isEmpty() || faqEditors[id]?.publishDenied == true) null
+            else FaqRoomTarget(id, room.text("label").ifEmpty { room.text("room_key").ifEmpty { id } })
+        }
+        val selection = faqRoomSelection(authorized, faqRoom, config?.data?.text("default_room_id").orEmpty())
+        val target = selection.target
+        faqRoom = target
+        if (authorized.isEmpty() && target == null) {
+            card.description("请先添加获准直播间。")
+            return
+        }
+        fun currentView() = faqView === card && card.isAttachedToWindow && currentPage == "回复" &&
+            api.isCurrent(scope) && foregroundAuth.ownsLogin(scope)
+        val choices = if (target != null && !selection.canPublish) authorized + target else authorized
+        val placeholder = if (target == null) listOf("选择问答直播间") else emptyList()
+        val chooseRoom = card.selector(placeholder + choices.map { room ->
+            if (room.id == target?.id && !selection.canPublish) "${room.label}（授权不可用）" else room.label
+        }, choices.indexOfFirst { it.id == target?.id } + placeholder.size).apply { isEnabled = !busy }
+        chooseRoom.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (busy || !currentView()) return
+                val chosen = choices.getOrNull(chooseRoom.selectedItemPosition - placeholder.size) ?: return
+                if (chosen.id == faqRoom?.id || authorized.none { it.id == chosen.id }) return
+                faqRoom = chosen
+                render()
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        }
+        if (target == null) return
+
+        val editor = faqEditors.getOrPut(target.id) { FaqEditor() }
+        card.description("问答直播间  ${target.label}")
+        if (!selection.canPublish) card.description("该房间授权当前不可用。已保留填写内容，刷新授权后可继续发布。")
+        val items = faqs.filter { faqRoomMatches(target.id, it.text("room_id")) }
+        val index = items.indexOfFirst { it.text("id") == editor.id }
+        val current = items.getOrNull(index)
+        val choice = card.selector(listOf("新建问答") + items.map { it.text("question") }, index + 1)
+        card.action("打开所选问答", false) {
+            if (!currentView() || busy) return@action
+            val id = items.getOrNull(choice.selectedItemPosition - 1)?.text("id").orEmpty()
+            if (id.isEmpty()) {
+                faqEditors[target.id] = FaqEditor(publishDenied = editor.publishDenied)
+                render()
+            } else readRoomFaq(scope, target, editor, id)
+        }
+        current?.let {
+            val published = it.optInt("published_revision")
+            val savedDraft = it.optInt("draft_revision")
+            card.description(if (published > 0) "已发布版本 $published" else "尚无已发布版本")
+            if (savedDraft > 0 && savedDraft != published) card.description("已保存草稿版本 $savedDraft")
+        }
+        val question = card.field("问题", editor.draft.question, "观众常问的问题").apply { isEnabled = !busy }
+        val answer = card.field("回复", editor.draft.answer, "已确认可播报的答复", lines = 4).apply { isEnabled = !busy }
+        fun enteredDraft() = editor.draft.copy(question = question.text.toString(), answer = answer.text.toString())
+        observeText(question, answer) { if (currentView() && !busy) editor.draft = enteredDraft() }
+        if (editor.draft.needsRefresh && editor.id.isNotEmpty()) {
+            card.action("读取最新版本并保留我的填写", false) {
+                if (!currentView() || busy) return@action
+                editor.draft = enteredDraft()
+                readRoomFaq(scope, target, editor, editor.id, keepInput = true)
+            }
+        }
+        card.action("预览话术", false) {
+            val message = answer.text.toString().trim()
+            AlertDialog.Builder(this).setTitle("话术预览")
+                .setMessage(message.ifEmpty { "请先输入回复内容。" })
+                .setPositiveButton("关闭", null).show()
+        }
+        fun save(publish: Boolean) {
+            if (!currentView() || busy) return
+            val entered = enteredDraft()
+            editor.draft = entered
+            when {
+                entered.question.isBlank() || entered.answer.isBlank() -> failure = "请输入问题和回复内容"
+                entered.needsRefresh -> failure = "请先读取最新版本，再确认保存。"
+                else -> {
+                    saveFaq(scope, target, editor, entered, publish)
+                    return
+                }
+            }
+            render()
+        }
+        card.action("保存草稿", false) { save(publish = false) }.isEnabled = !busy && selection.canPublish
+        card.action("保存并发布") { save(publish = true) }.isEnabled = !busy && selection.canPublish
+        if (current != null && current.optInt("published_revision") > 0 &&
+            editor.draft.etag != null && !editor.draft.needsRefresh) {
+            card.action("撤回已发布版本", false) {
+                if (!currentView() || busy) return@action
+                editor.draft = enteredDraft()
+                val id = editor.id
+                val etag = editor.draft.etag ?: return@action
+                confirm("撤回已发布问答", "撤回后，这个版本将停止用于播报。已保存的草稿和当前填写会保留。") {
+                    withdrawFaq(scope, target, editor, id, etag)
+                }
+            }
+        }
     }
 
     private fun choosePreviewVoice(voiceId: String) {
@@ -1419,23 +1456,28 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun reload() = submit({ loadConfig() }) {
-        if (selectedRoom.isEmpty() || rooms.none { it.text("id") == selectedRoom }) {
-            selectedRoom = config?.data?.text("default_room_id").orEmpty().ifEmpty { rooms.firstOrNull()?.text("id").orEmpty() }
+    private fun reload() {
+        val scope = api.loginScope ?: return
+        submit({
+            SharedConfigSnapshot(api.call("GET", "settings", expectedScope = scope),
+                collection("rooms", scope).filter { it.optBoolean("authorized") },
+                collection("voice-profiles", scope), collection("faq", scope))
+        }) { snapshot ->
+            if (!api.isCurrent(scope) || !foregroundAuth.ownsLogin(scope)) {
+                render()
+                return@submit
+            }
+            config = snapshot.settings
+            rooms = snapshot.rooms
+            voices = snapshot.voices
+            faqs = snapshot.faqs
+            if (faqScope === scope) faqEditors.values.forEach { it.publishDenied = false }
+            if (selectedRoom.isEmpty() || rooms.none { it.text("id") == selectedRoom }) {
+                selectedRoom = config?.data?.text("default_room_id").orEmpty().ifEmpty { rooms.firstOrNull()?.text("id").orEmpty() }
+            }
+            if (needsLocalSceneRestore()) restoreLocalScene()
+            else render()
         }
-        if (needsLocalSceneRestore()) restoreLocalScene()
-        else render()
-    }
-
-    private fun loadConfig() {
-        val loadedConfig = api.call("GET", "settings")
-        val loadedRooms = collection("rooms").filter { it.optBoolean("authorized") }
-        val loadedVoices = collection("voice-profiles")
-        val loadedFaqs = collection("faq")
-        config = loadedConfig
-        rooms = loadedRooms
-        voices = loadedVoices
-        faqs = loadedFaqs
     }
 
     private fun collection(path: String, scope: LoginScope? = null): List<JSONObject> {
@@ -1495,53 +1537,106 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun saveFaq(input: FaqDraft) {
-        val id = editingFaq
-        val room = selectedRoom.ifEmpty { rooms.firstOrNull()?.text("id").orEmpty() }
-        val key = draftKey ?: UUID.randomUUID().toString().also { draftKey = it }
+    private fun faqEditorIsCurrent(scope: LoginScope, target: FaqRoomTarget, editor: FaqEditor): Boolean =
+        api.isCurrent(scope) && foregroundAuth.ownsLogin(scope) && faqScope === scope &&
+            faqRoom?.id == target.id && faqEditors[target.id] === editor
+
+    private fun checkedRoomFaq(result: ApiReply, target: FaqRoomTarget, expectedId: String = ""): ApiReply {
+        val id = result.data.text("id")
+        if (!faqRoomMatches(target.id, result.data.text("room_id")) || id.isEmpty() ||
+            expectedId.isNotEmpty() && id != expectedId) throw IOException("服务器返回的问答与当前房间不一致。")
+        return result
+    }
+
+    private fun applyRoomFaq(editor: FaqEditor, reply: ApiReply, keepInput: Boolean) {
+        val id = reply.data.text("id")
+        editor.id = id
+        editor.draft = if (keepInput) editor.draft.copy(etag = reply.etag, needsRefresh = reply.etag == null)
+            else FaqDraft(reply.data.text("question"), reply.data.text("answer"), reply.etag, reply.etag == null)
+        editor.saveKey = null
+        editor.withdrawKey = null
+        faqs = faqs.filterNot { it.text("id") == id }.plus(reply.data).sortedBy { it.text("id") }
+    }
+
+    private fun readRoomFaq(scope: LoginScope, target: FaqRoomTarget, editor: FaqEditor, id: String,
+                            keepInput: Boolean = false) {
+        if (!faqEditorIsCurrent(scope, target, editor)) return
         submit({
-            val body = json("question" to input.question, "answer" to input.answer)
-            val result = if (id.isEmpty()) {
-                body.put("room_id", room)
-                api.call("POST", "faq", body, idempotencyKey = key)
-            } else {
-                api.call("PATCH", "faq/$id", body,
-                    etag = input.etag ?: throw IOException("请先打开问答以读取版本"))
+            try {
+                checkedRoomFaq(api.call("GET", "faq/$id", expectedScope = scope), target, id)
+            } catch (error: IOException) {
+                throw FaqRequestFailure(scope, target, editor, error)
             }
-            val savedId = result.data.text("id").ifEmpty { id }
-            if (savedId.isEmpty()) throw IOException("服务器未返回问答编号")
-            val current = result.etag?.let { result } ?: api.call("GET", "faq/$savedId")
-            editingFaq = savedId
-            draft = input.copy(etag = current.etag)
-            draftKey = null
-            val published = api.call("POST", "faq/$savedId/publish", json(), etag = current.etag
-                ?: throw IOException("服务器未返回问答版本"), idempotencyKey = key)
-            draft = input.copy(etag = published.etag, needsRefresh = published.etag == null)
-            faqs = collection("faq")
-        }) {
-            notice = "问答已发布并同步"
+        }) { reply ->
+            if (faqEditorIsCurrent(scope, target, editor)) {
+                applyRoomFaq(editor, reply, keepInput)
+                if (keepInput) notice = "已读取最新版本，保留了当前填写。请核对后再操作。"
+            }
             render()
         }
     }
 
-    private fun withdrawFaq(id: String, entered: FaqDraft) {
-        val etag = entered.etag ?: return
-        draft = entered
+    private fun saveFaq(scope: LoginScope, target: FaqRoomTarget, editor: FaqEditor, input: FaqDraft, publish: Boolean) {
+        if (!faqEditorIsCurrent(scope, target, editor)) return
+        if (editor.publishDenied || rooms.none { faqRoomMatches(target.id, it.text("id")) }) {
+            failure = "该直播间授权当前不可用，已保留填写内容。"
+            render()
+            return
+        }
+        val id = editor.id
+        val key = editor.saveKey ?: UUID.randomUUID().toString().also { editor.saveKey = it }
+        submit({
+            var saved: ApiReply? = null
+            try {
+                val body = json("question" to input.question.trim(), "answer" to input.answer.trim())
+                val result = if (id.isEmpty()) {
+                    body.put("room_id", target.id)
+                    api.call("POST", "faq", body, idempotencyKey = key, expectedScope = scope)
+                } else {
+                    api.call("PATCH", "faq/$id", body,
+                        etag = input.etag ?: throw IOException("请先打开问答以读取版本"), expectedScope = scope)
+                }
+                val recorded = checkedRoomFaq(result, target, id)
+                saved = recorded
+                val savedId = recorded.data.text("id")
+                val current = if (recorded.etag != null) recorded
+                    else checkedRoomFaq(api.call("GET", "faq/$savedId", expectedScope = scope), target, savedId)
+                saved = current
+                if (publish) {
+                    checkedRoomFaq(api.call("POST", "faq/$savedId/publish", json(), etag = current.etag
+                        ?: throw IOException("服务器未返回问答版本"), idempotencyKey = key, expectedScope = scope), target, savedId)
+                } else current
+            } catch (error: IOException) {
+                throw FaqRequestFailure(scope, target, editor, error, saved)
+            }
+        }) { reply ->
+            if (faqEditorIsCurrent(scope, target, editor)) {
+                applyRoomFaq(editor, reply, keepInput = true)
+                notice = if (publish) "问答已发布并同步" else "问答草稿已保存。现有发布版本继续使用。"
+            }
+            render()
+        }
+    }
+
+    private fun withdrawFaq(scope: LoginScope, target: FaqRoomTarget, editor: FaqEditor, id: String, etag: String) {
+        if (editor.id != id || editor.draft.etag != etag || !faqEditorIsCurrent(scope, target, editor)) return
         val signature = "$id:$etag"
-        val key = faqWithdrawKey?.takeIf { it.signature == signature }?.value
-            ?: UUID.randomUUID().toString().also { faqWithdrawKey = ActionKey(signature, it) }
-        submit({ api.call("POST", "faq/$id/withdraw", json(), etag = etag, idempotencyKey = key) }) { result ->
-            faqWithdrawKey = null
-            draft = entered.copy(etag = result.etag, needsRefresh = result.etag == null)
-            updateFaqList(result.data)
-            notice = "已撤回发布，草稿和当前填写已保留。"
+        val key = editor.withdrawKey?.takeIf { it.signature == signature }?.value
+            ?: UUID.randomUUID().toString().also { editor.withdrawKey = ActionKey(signature, it) }
+        submit({
+            try {
+                checkedRoomFaq(api.call("POST", "faq/$id/withdraw", json(), etag = etag,
+                    idempotencyKey = key, expectedScope = scope), target, id)
+            } catch (error: IOException) {
+                throw FaqRequestFailure(scope, target, editor, error)
+            }
+        }) { result ->
+            if (faqEditorIsCurrent(scope, target, editor)) {
+                applyRoomFaq(editor, result, keepInput = true)
+                notice = "已撤回发布，草稿和当前填写已保留。"
+            }
             render()
         }
-    }
-
-    private fun updateFaqList(item: JSONObject) {
-        val id = item.text("id")
-        faqs = faqs.map { if (it.text("id") == id) item else it }
     }
 
     private fun connectDevice() {
@@ -2853,6 +2948,27 @@ class MainActivity : Activity() {
     }
 
     private fun handleError(error: Throwable) {
+        if (error is FaqRequestFailure) {
+            val rejection = error.original as? ApiError
+            if (!faqEditorIsCurrent(error.scope, error.target, error.editor)) {
+                if (rejection?.status == 401 && foregroundAuth.ownsLogin(error.scope) &&
+                    api.loginScope == null && !api.hasCredentials) handleError(rejection)
+                return
+            }
+            error.saved?.let { applyRoomFaq(error.editor, it, keepInput = true) }
+            when {
+                rejection?.status == 412 -> {
+                    error.editor.draft = error.editor.draft.copy(needsRefresh = true)
+                    failure = "问答已从其他端更新。当前填写已保留，请读取最新版本后再保存。"
+                }
+                rejection?.status == 403 && rejection.code == "room_authorization_required" -> {
+                    error.editor.publishDenied = true
+                    failure = "该直播间授权当前不可用。已保留填写内容，请刷新共享配置。"
+                }
+                else -> handleError(error.original)
+            }
+            return
+        }
         if (error is ActivationOutcomeUnknown) {
             val current = session
             if (current != null && api.isCurrent(error.scope) && current.text("id") == error.sceneId) {
@@ -2918,7 +3034,6 @@ class MainActivity : Activity() {
             return
         }
         if (error is ApiError && error.status == 412) {
-            draft = draft?.copy(needsRefresh = editingFaq.isNotEmpty() && currentPage == "回复")
             failure = "共享内容已从其他端更新。请读取最新版本后确认。"
         } else {
             failure = error.message ?: "操作失败，请重试"
@@ -2951,8 +3066,10 @@ class MainActivity : Activity() {
         rooms = emptyList()
         faqs = emptyList()
         voices = emptyList()
-        draft = null
-        editingFaq = ""
+        faqScope = null
+        faqRoom = null
+        faqView = null
+        faqEditors.clear()
         factRoomId = ""
         knowledge = null
         factEditor = null
@@ -2962,8 +3079,6 @@ class MainActivity : Activity() {
         currentActionKey = null
         pendingTransfer = null
         transferInFlight = false
-        draftKey = null
-        faqWithdrawKey = null
         createSessionKey = null
         selectedRoom = ""
         temporaryLiveRoom = null
@@ -3071,7 +3186,17 @@ class MainActivity : Activity() {
         setOnClickListener { invoke() }
     }
 
+    private data class SharedConfigSnapshot(val settings: ApiReply, val rooms: List<JSONObject>,
+                                            val voices: List<JSONObject>, val faqs: List<JSONObject>)
+    private class FaqEditor(var publishDenied: Boolean = false) {
+        var id = ""
+        var draft = FaqDraft("", "", null)
+        var saveKey: String? = null
+        var withdrawKey: ActionKey? = null
+    }
     private data class FaqDraft(val question: String, val answer: String, val etag: String?, val needsRefresh: Boolean = false)
+    private class FaqRequestFailure(val scope: LoginScope, val target: FaqRoomTarget, val editor: FaqEditor,
+                                    val original: IOException, val saved: ApiReply? = null) : IOException(original.message, original)
     private data class RecentComment(val id: String, val text: String, val receivedAt: String, val decision: String,
                                      val action: String, val reasonCode: String, val evidence: CommentEvidence?)
     private data class CommentEvidence(val type: String, val id: String, val revision: String, val product: String,
