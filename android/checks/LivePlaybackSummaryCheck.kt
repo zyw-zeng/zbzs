@@ -25,6 +25,26 @@ fun main() {
     check(status(armed = false) == LivePlaybackText("本机未启用送音"))
     check(status(phase = "starting", armed = false).current == "开场确认中 · 本机未启用送音")
     check(status(phase = "starting", armed = true).current == "开场确认中")
+
+    val approved = PlaybackScene("fixture-scene", 3)
+    PlaybackStatus.sceneApproval = ApprovedScenePlayback(approved, PlaybackStatus.captureApproval(attended = true))
+    try {
+        check(PlaybackStatus.armed)
+        val matching = PlaybackStatus.allowsPlayback(approved)
+        check(status(armed = matching) == status())
+        check(status(phase = "starting", armed = matching).current == "开场确认中")
+        check(localPlaybackRecovery("attended", "active", matching) == null)
+        for (other in listOf(approved.copy(generation = 4), approved.copy(id = "different-scene"))) {
+            val locallyArmed = PlaybackStatus.allowsPlayback(other)
+            check(status(armed = locallyArmed) == LivePlaybackText("本机未启用送音"))
+            check(localPlaybackRecovery("attended", "active", locallyArmed)?.contains("暂停助播") == true)
+        }
+        check(status(phase = "", armed = false) == LivePlaybackText("尚未创建场次"))
+        check(status(mode = "shadow", armed = false) == LivePlaybackText("影子观察不送音"))
+    } finally {
+        PlaybackStatus.sceneApproval = null
+    }
+
     val earlierSnapshot = now.minusSeconds(60)
     check(status(playing.copy(asOf = earlierSnapshot), age = 5_000L) == status().copy(asOf = earlierSnapshot))
     for (unavailable in listOf(status(age = null), status(age = -1L), status(age = 5_001L), status(snapshot = null),

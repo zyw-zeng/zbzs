@@ -3979,6 +3979,10 @@ class MainActivity : Activity() {
         refreshDeviceActions?.invoke(usbVerified)
         val active = session
         val phase = active?.text("status").orEmpty()
+        val armedForCurrentScene = active?.let {
+            val scene = PlaybackScene(it.text("id"), it.optLong("generation", -1L))
+            scene.id.isNotEmpty() && scene.generation >= 0 && PlaybackStatus.allowsPlayback(scene)
+        } == true
         val now = SystemClock.elapsedRealtime()
         val currentScene = active != null && phase !in terminalStates
         val sceneStatusCurrent = !currentScene || currentSceneStatus.isRecent(now)
@@ -3986,7 +3990,7 @@ class MainActivity : Activity() {
             val snapshot = livePlayback
             val age = playbackRequestedAt?.let { now - it }
             val presentation = livePlaybackText(snapshot, active?.text("mode").orEmpty(), phase,
-                PlaybackStatus.connected, PlaybackStatus.armed, age, sceneStatusCurrent)
+                PlaybackStatus.connected, armedForCurrentScene, age, sceneStatusCurrent)
             status.text = presentation.current
             playbackWaiting?.apply {
                 visibility = if (presentation.waiting == null) View.GONE else View.VISIBLE
@@ -4027,7 +4031,7 @@ class MainActivity : Activity() {
         } else phaseLabel
         sessionStatus?.let { if (it.text != statusText) it.text = statusText }
         val recovery = active?.takeIf { sceneStatusCurrent }?.let {
-            val guidanceText = localPlaybackRecovery(it.text("mode"), phase, PlaybackStatus.armed)
+            val guidanceText = localPlaybackRecovery(it.text("mode"), phase, armedForCurrentScene)
                 ?: sceneRecoveryGuidance(phase, it.text("status_reason_code"))?.let { guidance ->
                     "原因  ${guidance.reason}\n核对  ${guidance.check}"
                 }
