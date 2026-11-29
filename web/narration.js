@@ -99,12 +99,14 @@ export function narrationPanel(api, getRooms, getDefaultRoom, onPublicationChang
     const save = el('button', { type: 'submit', class: 'btn btn-primary' }, '保存讲解草稿');
     const publish = button('发布已保存的脚本', () => submit(publish, () => setPublication('publish')));
     const withdraw = button('撤回脚本', () => submit(withdraw, () => setPublication('withdraw')), 'btn-danger');
+    const verify = button('核对发布状态', () => submit(verify, verifyPublication));
     const form = el('form', { class: 'form' }, el('p', { class: 'muted' }, roomLabel), status,
       field('脚本名称', name), field('讲解短句', lines, '每行一条，按从上到下播放。共 1 至 30 条短句，每条最多 28 字。'),
       review, field('轮间等待（秒）', interval, '0 至 3600 秒。0 表示一轮播完后无需等待。'), playback, success, error,
-      el('div', { class: 'actions' }, save, publish, withdraw));
+      el('div', { class: 'actions' }, save, publish, withdraw, verify));
     view.replaceChildren(form);
     let busy = false;
+    let pendingPublication;
     const requestKeys = new Map();
 
     function shortLines() { return lines.value.split('\n').map((line) => line.trim()).filter(Boolean); }
@@ -116,14 +118,24 @@ export function narrationPanel(api, getRooms, getDefaultRoom, onPublicationChang
     }
 
     function drawStatus() {
+      const verifying = Boolean(pendingPublication);
+      verify.hidden = !verifying;
+      verify.disabled = !verifying;
+      save.disabled = verifying;
+      publish.hidden = !current;
+      publish.disabled = verifying || Boolean(current && !hasNewDraft(current));
+      withdraw.hidden = current?.published_revision == null;
+      withdraw.disabled = verifying;
+      if (pendingPublication) {
+        const action = pendingPublication.action === 'publish' ? '发布' : '撤回';
+        verify.textContent = pendingPublication.receipt ? '重读当前发布状态' : `确认${action}结果`;
+        status.replaceChildren(pendingPublication.receipt ? '当前发布状态待核对。' : `上次${action}结果待确认。`);
+        return;
+      }
       status.replaceChildren(current ? versions(current) : '新脚本 · 草稿尚未保存');
       if (current?.published_revision != null) status.append(el('p', { class: 'small' },
         `${current.published_label} · ${current.published_line_count} 条 · ${cadence(current.published_interval_seconds)} · 发布于 ${datetime(current.published_at)}`),
       el('p', { class: 'small' }, `发布播报时段 ${windowText(current.published_playback_window)}（北京时间）`));
-      publish.hidden = !current;
-      publish.disabled = Boolean(current && !hasNewDraft(current));
-      withdraw.hidden = current?.published_revision == null;
-      withdraw.disabled = false;
     }
 
     function readDraft() {
@@ -162,26 +174,41 @@ export function narrationPanel(api, getRooms, getDefaultRoom, onPublicationChang
       return requestKeys.get(fingerprint);
     }
 
+    async function readLatest() {
+      const previous = current;
+      const response = await api(`/narration/${encodeURIComponent(previous.id)}`);
+      if (!view.closest('dialog')?.open) return false;
+      if (!response.etag || response.data?.id !== previous.id || response.data.room_id !== roomId) {
+        throw new Error('服务返回了无效的讲解脚本状态。');
+      }
+      ({ data: current, etag } = response);
+      syncUntouchedFields(previous);
+      return true;
+    }
+
     async function submit(control, perform) {
-      if (busy) return;
+      if (busy || control.disabled) return;
       busy = true;
-      for (const action of [save, publish, withdraw]) if (action !== control) action.disabled = true;
+      for (const action of [save, publish, withdraw, verify]) if (action !== control) action.disabled = true;
       success.hidden = true;
       try {
         await run(control, error, async () => {
           try { await perform(); }
           catch (failure) {
             if (failure.status !== 412 || !current) throw failure;
-            const previous = current;
-            ({ data: current, etag } = await api(`/narration/${encodeURIComponent(current.id)}`));
-            if (!view.closest('dialog')?.open) return;
-            syncUntouchedFields(previous);
+            if (!await readLatest()) return;
             onPublicationChange(roomId);
             await load();
             throw new Error(`服务器草稿已更新为 v${current.draft_revision}，名称为「${current.label}」，共 ${current.lines.length} 条短句，${cadence(current.interval_seconds)}，播报时段 ${windowText(current.playback_window)}（北京时间）。本次修改已保留，其余字段已同步。请核对后再操作。`);
           }
         });
-      } finally { busy = false; save.disabled = false; drawStatus(); }
+      } finally {
+        busy = false;
+        drawStatus();
+        if (view.closest('dialog')?.open && document.activeElement === control && (control.disabled || control.hidden)) {
+          (pendingPublication ? verify : save).focus();
+        }
+      }
     }
 
     async function accept(response, confirmation) {
@@ -194,12 +221,49 @@ export function narrationPanel(api, getRooms, getDefaultRoom, onPublicationChang
     async function setPublication(action) {
       if (action === 'publish' && Object.keys(draftChanges(current, draftValues())).length) throw new Error('请先保存当前修改，再发布脚本。');
       if (!etag) throw new Error('缺少脚本版本，请重新打开后再操作。');
-      const path = `/narration/${encodeURIComponent(current.id)}/${action}`;
-      const fingerprint = `${path}:${etag}`;
-      const response = await api(path, { method: 'POST', headers: { 'If-Match': etag, 'Idempotency-Key': getKey(fingerprint) } });
-      requestKeys.delete(fingerprint);
-      onPublicationChange(roomId);
-      await accept(response, action === 'publish' ? `脚本 v${response.data.published_revision} 已发布。` : '已撤回脚本，草稿仍可编辑。');
+      pendingPublication = { action, path: `/narration/${encodeURIComponent(current.id)}/${action}`,
+        headers: { 'If-Match': etag, 'Idempotency-Key': idempotencyKey() } };
+      await verifyPublication();
+    }
+
+    async function verifyPublication() {
+      const operation = pendingPublication;
+      if (!operation) return;
+      if (!operation.receipt) {
+        try {
+          operation.receipt = await api(operation.path, { method: 'POST', headers: operation.headers });
+        } catch (failure) {
+          if (failure.name === 'AbortError') throw failure;
+          if (!failure.status || [408, 429].includes(failure.status) || failure.status >= 500) {
+            throw new Error('暂时无法确认上次操作。可按原请求确认结果。');
+          }
+          pendingPublication = undefined;
+          throw failure;
+        }
+        onPublicationChange(roomId);
+      }
+
+      void load();
+      if (!view.closest('dialog')?.open) return;
+      status.replaceChildren('正在读取当前发布状态…');
+      try {
+        if (!await readLatest()) return;
+      } catch (failure) {
+        if (failure.name === 'AbortError') throw failure;
+        throw new Error('操作已确认，暂时无法读取当前发布状态。请重试读取。');
+      }
+
+      pendingPublication = undefined;
+      const revision = current.published_revision;
+      if (operation.action === 'withdraw') {
+        success.textContent = revision == null ? '已撤回脚本，草稿仍可编辑。' : `已确认撤回请求。当前已发布 v${revision}。`;
+      } else if (revision == null) {
+        success.textContent = '已确认发布请求。当前未发布。';
+      } else {
+        success.textContent = revision === operation.receipt.data?.published_revision
+          ? `脚本 v${revision} 已发布。` : `已确认发布请求。当前已发布 v${revision}。`;
+      }
+      success.hidden = false;
     }
 
     lines.addEventListener('input', drawPreview);
