@@ -6,7 +6,7 @@ from sqlalchemy import and_, func, or_, select, true
 from sqlalchemy.orm import Session
 
 from .models import AuthSession, Entitlement, Installation, RoomGrant, active_room_grant_filter
-from .runtime_contracts import IN_FLIGHT_TASKS, RECEIPT_STATUSES, SIGNAL_TIMEOUT, WAITING_TASKS, utc
+from .runtime_contracts import IN_FLIGHT_TASKS, RECEIPT_STATUSES, WAITING_TASKS, utc
 from .runtime_models import DeviceSignal, LiveSession, PlaybackReceipt, PlaybackTask
 
 
@@ -29,7 +29,7 @@ def eligible_playback(now: datetime):
             LiveSession.source_owner.is_not(None), LiveSession.platform_session_id.is_not(None),
         )),
         Installation.revoked_at.is_(None), DeviceSignal.usb_ready.is_(True),
-        DeviceSignal.seen_at > now - SIGNAL_TIMEOUT, DeviceSignal.seen_at <= now,
+        DeviceSignal.is_fresh(now),
         Entitlement.disabled_at.is_(None), Entitlement.valid_until > now,
         AuthSession.revoked_at.is_(None), AuthSession.expires_at > now,
         active_room_grant_filter(now), RoomGrant.allow_playback.is_(True),

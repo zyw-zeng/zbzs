@@ -11,7 +11,7 @@ from .db import reserve_sqlite_writer
 from .models import Installation
 from .narration_runtime import current_task_content, disable_narration, finish_sentence, prepare_sentence, task_voice_available
 from .reply_decisions import protected_comment_reason
-from .runtime import (OCCUPIED, SIGNAL_TIMEOUT, controller_valid_until, expire_active, fixture_audio, id_value, incident, invalidate,
+from .runtime import (OCCUPIED, controller_valid_until, expire_active, fixture_audio, id_value, incident, invalidate,
                       lease_deadline, room_grant, stamp, transfer_protection_active)
 from .runtime_contracts import (AUDIO_FOCUS_INTERRUPTION_CODES, TERMINAL_RECEIPT_STATUSES, VOICE_DISABLED,
                                 allows_receipt, playback_dispatch_deadline, safe_receipt_error_code,
@@ -153,8 +153,12 @@ def tick(app, token, connection_id, incoming, marker, previous_auth_until=None):
             raise ApiError(401, "device_token_required", "需要设备令牌。")
         device_id = actor.installation_id
         kind = incoming.get("type") if incoming else None
+        payload = incoming.get("payload") if incoming else None
+        fresh = kind in {"hello", "heartbeat", "route_status"} and isinstance(payload, dict) and type(payload.get("usb_ready")) is bool
         replaced = False
         if kind == "hello" and marker is None:
+            if not fresh:
+                raise ApiError(400, "device_hello_invalid", "设备未报告 USB 状态。")
             installation = db.get(Installation, device_id, with_for_update=True, populate_existing=True)
             if installation is None or installation.revoked_at is not None:
                 raise ApiError(401, "installation_revoked", "此安装实例已停用")
@@ -164,14 +168,12 @@ def tick(app, token, connection_id, incoming, marker, previous_auth_until=None):
                                       connection_id=connection_id, seen_at=received_at)
                 db.add(signal)
             else:
-                replaced = signal.connection_id != connection_id
+                replaced = bool(signal.connection_id and signal.connection_id != connection_id)
             signal.connection_id = connection_id
         else:
             signal = db.get(DeviceSignal, device_id, with_for_update=True)
             if signal is None or signal.connection_id != connection_id:
                 raise ApiError(409, "device_connection_replaced", "设备连接已更新。")
-        payload = incoming.get("payload") if incoming else None
-        fresh = kind in {"hello", "heartbeat", "route_status"} and isinstance(payload, dict) and type(payload.get("usb_ready")) is bool
         if fresh:
             signal.seen_at = received_at
             signal.usb_ready = payload["usb_ready"]
@@ -199,7 +201,7 @@ def tick(app, token, connection_id, incoming, marker, previous_auth_until=None):
                 reason = "device_reconnected"
             elif not signal.usb_ready:
                 reason = "usb_unavailable"
-            elif not now - SIGNAL_TIMEOUT < utc(signal.seen_at) <= now:
+            elif not signal.is_fresh(now):
                 reason = "device_heartbeat_timeout"
             else:
                 running = db.scalar(select(PlaybackTask).where(
@@ -279,18 +281,22 @@ def tick(app, token, connection_id, incoming, marker, previous_auth_until=None):
 
 
 def close_connection(app, connection_id):
+    if not connection_id:
+        return
     with app.state.session_factory() as db:
         reserve_sqlite_writer(db)
-        now = datetime.now(UTC)
         signal = db.scalar(select(DeviceSignal).where(DeviceSignal.connection_id == connection_id).with_for_update())
         if not signal:
             return
+        # Keep the last observed heartbeat. Only the connection that still owns this row can close it.
+        signal.connection_id = ""
         signal.usb_ready = False
-        signal.seen_at = now - SIGNAL_TIMEOUT
         row = db.scalar(select(LiveSession).where(
-            LiveSession.device_id == signal.device_id, LiveSession.status == "active", LiveSession.mode == "attended",
+            LiveSession.device_id == signal.device_id, LiveSession.workspace_id == signal.workspace_id,
+            LiveSession.status == "active", LiveSession.mode == "attended",
         ).with_for_update())
         if row:
+            now = datetime.now(UTC)
             expire_active(db, row, now)
             if row.status == "active":
                 invalidate(db, row, "paused", reason="device_disconnected")
@@ -355,7 +361,7 @@ async def device_stream(socket: WebSocket):
     except (WebSocketDisconnect, RuntimeError):
         pass
     except ApiError as error:
-        await socket.close(4409 if error.status == 409 else 4401)
+        await socket.close({400: 4400, 409: 4409}.get(error.status, 4401))
     except (json.JSONDecodeError, UnicodeError):
         await socket.close(4400)
     finally:

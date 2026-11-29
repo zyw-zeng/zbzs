@@ -1,9 +1,11 @@
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint, false, text
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint, and_, false, text
+from sqlalchemy.ext.hybrid import hybrid_method
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .db import Base
+from .runtime_contracts import SIGNAL_TIMEOUT, utc
 
 
 class LiveSession(Base):
@@ -52,6 +54,14 @@ class DeviceSignal(Base):
     route: Mapped[str | None] = mapped_column(String(100))
     seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     send_sequence: Mapped[int] = mapped_column(Integer, default=0)
+
+    @hybrid_method
+    def is_fresh(self, now: datetime) -> bool:
+        return bool(self.connection_id) and now - SIGNAL_TIMEOUT < utc(self.seen_at) <= now
+
+    @is_fresh.expression
+    def is_fresh(cls, now: datetime):
+        return and_(cls.connection_id != "", cls.seen_at > now - SIGNAL_TIMEOUT, cls.seen_at <= now)
 
 
 class RuntimeRequest(Base):

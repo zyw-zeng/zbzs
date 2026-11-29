@@ -14,7 +14,7 @@ from .ops_alert_config import delivery_status, load_renewal_time
 from .ops_alert_state import count_due_renewals, delivery_snapshot
 from .playback_latency import recent_slow_replies
 from .playback_snapshot import current_playback_rows, eligible_playback
-from .runtime import Db, OCCUPIED, SIGNAL_TIMEOUT, stamp
+from .runtime import Db, OCCUPIED, stamp
 from .runtime_contracts import AUDIO_FOCUS_INTERRUPTION_CODES, WAITING_TASKS, safe_status_reason_code
 from .runtime_models import CommentEvent, DeviceSignal, LiveIncident, LiveSession, PlaybackReceipt, PlaybackTask, RuntimeWorker
 from .security import Principal, require_admin
@@ -77,7 +77,7 @@ def recent_faults(now, codes=FAULT_CODES):
 def summary_snapshot(db, now, fault_alerts):
     active = select(func.count()).select_from(LiveSession).where(LiveSession.status == "active")
     devices = select(func.count()).select_from(DeviceSignal).join(Installation, UNREVOKED_SIGNAL_INSTALLATION).where(
-        DeviceSignal.seen_at > now - SIGNAL_TIMEOUT, DeviceSignal.seen_at <= now,
+        DeviceSignal.is_fresh(now),
     )
     waiting = select(func.count()).select_from(PlaybackTask).join(LiveSession, LiveSession.id == PlaybackTask.session_id).where(
         LiveSession.status == "active", matching_tasks(now), PlaybackTask.status.in_(WAITING_TASKS),
@@ -225,7 +225,7 @@ def session_snapshot(db, now, limit, queues, operational_findings):
     scope = eligible_playback(now).join(visible, visible.c.id == LiveSession.id).cte("playback_scope")
     playback = current_playback_rows(scope, now).subquery()
     rows = db.execute(select(
-        LiveSession, Workspace.name, DeviceSignal.seen_at, DeviceSignal.usb_ready,
+        LiveSession, Workspace.name, DeviceSignal.seen_at, DeviceSignal.usb_ready, DeviceSignal.is_fresh(now),
         Installation.id.is_not(None), Installation.revoked_at,
         playback.c.scene_id.is_not(None), playback.c.kind, playback.c.status,
     ).select_from(visible).join(LiveSession, LiveSession.id == visible.c.id)
@@ -250,14 +250,13 @@ def session_snapshot(db, now, limit, queues, operational_findings):
 
     result = []
     second = timedelta(seconds=1)
-    for row, workspace_name, seen_at, usb_ready, installed, revoked_at, available, current_kind, current_status in rows:
-        seen = as_utc(seen_at) if seen_at is not None else None
+    for row, workspace_name, seen_at, usb_ready, fresh, installed, revoked_at, available, current_kind, current_status in rows:
         if revoked_at is not None:
             device_state = "revoked"
-        elif seen is None:
+        elif seen_at is None:
             device_state = "missing"
         else:
-            device_state = "online" if installed and now - SIGNAL_TIMEOUT < seen <= now else "stale"
+            device_state = "online" if installed and fresh else "stale"
         task = tasks.get(row.id)
         fault = faults.get(row.id)
         waiting, oldest = queues.get(row.id, (0, None))

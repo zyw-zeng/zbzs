@@ -13,7 +13,7 @@ from .narration_runtime import NARRATION_ORIGIN
 from .operations import source_state
 from .playback_latency import scene_reply_latency, valid_playing_receipt
 from .playback_snapshot import playback_snapshot
-from .runtime import SIGNAL_TIMEOUT, session_for, stamp
+from .runtime import session_for, stamp
 from .runtime_models import CommentEvent, DeviceSignal, PlaybackReceipt, PlaybackTask
 from .security import get_principal, require_android, require_merchant
 
@@ -53,13 +53,13 @@ def trace_view(event, stage_receipts, now):
 
 def pipeline_snapshot(db, scene, *, now=None):
     now = utc_now() if now is None else now
-    signal = db.execute(select(DeviceSignal.seen_at, DeviceSignal.usb_ready).where(
+    signal = db.execute(select(DeviceSignal.seen_at, DeviceSignal.usb_ready, DeviceSignal.is_fresh(now).label("fresh")).where(
         DeviceSignal.device_id == scene.device_id, DeviceSignal.workspace_id == scene.workspace_id,
         DeviceSignal.seen_at <= now,
     )).one_or_none()
     device_state = "missing"
     if signal:
-        device_state = "online" if as_utc(signal.seen_at) > now - SIGNAL_TIMEOUT else "stale"
+        device_state = "online" if signal.fresh else "stale"
 
     events = db.execute(select(
         CommentEvent.id.label("event_id"), CommentEvent.source_at, CommentEvent.received_at,

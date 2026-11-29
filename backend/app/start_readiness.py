@@ -14,7 +14,6 @@ from .db import get_read_snapshot, utc_now
 from .models import Installation, Room, get_active_room_grant
 from .narration_runtime import default_voice_is_enabled, published_script
 from .runtime import stamp, stop_can_expire
-from .runtime_contracts import SIGNAL_TIMEOUT
 from .runtime_models import DeviceSignal, LiveSession, occupied
 from .security import Principal, get_principal, require_android, require_merchant
 from .worker_health import fresh_worker_capabilities
@@ -65,7 +64,7 @@ def device_check(db: Session, actor: Principal, mode: StartMode, device_id: str 
         .select_from(Installation)
         .outerjoin(DeviceSignal, and_(
             DeviceSignal.device_id == Installation.id, DeviceSignal.workspace_id == Installation.workspace_id,
-            DeviceSignal.seen_at > now - SIGNAL_TIMEOUT, DeviceSignal.seen_at <= now,
+            DeviceSignal.is_fresh(now),
         ))
         .where(Installation.id == device_id, Installation.workspace_id == actor.workspace_id,
                Installation.user_id == actor.user_id)

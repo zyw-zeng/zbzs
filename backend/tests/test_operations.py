@@ -2,10 +2,12 @@ from datetime import datetime, timedelta
 from threading import Event
 from uuid import uuid4
 
+import pytest
 from sqlalchemy import select
+from starlette.websockets import WebSocketDisconnect
 
-from app import operations, runtime_reports, runtime_stream, worker
-from app.db import utc_now
+from app import merchant, operations, pipeline, runtime, runtime_reports, runtime_stream, start_readiness, worker
+from app.db import as_utc, utc_now
 from app.models import Installation, RoomGrant
 from app.runtime_models import CommentEvent, DeviceSignal, LiveIncident, LiveSession, PlaybackReceipt, PlaybackTask
 from test_audio_readiness import open_room
@@ -88,6 +90,135 @@ def test_merchant_device_snapshot_uses_current_workspace_and_fresh_signal(real_s
         assert "no-store" in response.headers["Cache-Control"]
     assert data(send(client, "GET", path, other_web))["online_devices"] == 1
     assert data(send(client, "GET", "/reports/summary?range_days=30", web))["online_devices"] == 2
+
+
+def test_disconnecting_device_records_offline_without_overwriting_its_last_heartbeat(real_source_client, monkeypatch):
+    client = real_source_client
+    admin = admin_token(client)
+    android, device, scene_id = provision(client)
+    scene_path = f"/app/sessions/{scene_id}"
+    room_id = data(send(client, "GET", scene_path, android))["room_id"]
+    device_id = data(send(client, "GET", scene_path, android))["device_id"]
+    sessions = client.app.state.session_factory
+    clock = utc_now()
+    reported = clock
+
+    class SnapshotClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(clock.timestamp(), tz)
+
+    for module in (runtime, runtime_stream, runtime_reports):
+        monkeypatch.setattr(module, "datetime", SnapshotClock)
+    for module in (pipeline, operations, merchant, start_readiness, worker):
+        monkeypatch.setattr(module, "utc_now", lambda: clock)
+
+    closed = Event()
+    close_connection = runtime_stream.close_connection
+
+    def track_close(*args):
+        close_connection(*args)
+        closed.set()
+
+    monkeypatch.setattr(runtime_stream, "close_connection", track_close)
+
+    def ops():
+        snapshot = data(send(client, "GET", PATH, admin))
+        return snapshot["summary"], next(item for item in snapshot["sessions"] if item["id"] == scene_id)
+
+    def diagnostics():
+        return data(send(client, "GET", scene_path + "/diagnostics", android))
+
+    def installations():
+        return data(send(client, "GET", "/app/installations", android))["items"][0]
+
+    with client.websocket_connect(PREFIX + "/devices/stream", headers={"Authorization": f"Bearer {device}"}) as stream:
+        stream.send_json({"v": 1, "type": "hello", "payload": {"usb_ready": True, "route": "USB"}})
+        assert stream.receive_json()["payload"]["status"] == "idle"
+        data(send(client, "POST", scene_path + "/controls", android, {"action": "start", "expected_generation": 0}), 202)
+        assert stream.receive_json()["payload"]["status"] == "starting"
+        source = worker.claim_source(sessions)
+        assert worker.maintain_source(sessions, source, PLATFORM_SESSION_ID)
+        assert stream.receive_json()["payload"]["status"] == "active"
+        summary, online = ops()
+        assert summary["online_devices"] == 1 and online["device_state"] == "online"
+        assert online["device_seen_at"] == diagnostics()["last_device_at"] == reported.isoformat()
+        assert installations()["status"] == "online"
+        clock += timedelta(seconds=1)
+        stream.close()
+        assert closed.wait(5)
+
+    summary, offline = ops()
+    assert summary["online_devices"] == 0 and offline["device_state"] == "stale" and not offline["usb_ready"]
+    assert offline["status_reason_code"] == "device_disconnected"
+    assert offline["device_seen_at"] == diagnostics()["last_device_at"] == reported.isoformat()
+    merchant_scene = data(send(client, "GET", f"/reports/sessions/{scene_id}", android))
+    assert merchant_scene["pipeline"]["last_device_at"] == reported.isoformat() and not merchant_scene["pipeline"]["usb_ready"]
+    assert not merchant_scene["pipeline"]["playback"]["available"]
+    assert installations()["status"] == "offline"
+    assert data(send(client, "GET", "/reports/device-status", android))["online_devices"] == 0
+    readiness = f"/app/rooms/{room_id}/start-readiness?mode=attended&device_id={device_id}"
+    assert data(send(client, "GET", readiness, android))["checks"]["device"] == "offline"
+    with sessions() as db:
+        assert as_utc(db.get(DeviceSignal, device_id).seen_at) == reported
+
+    with client.websocket_connect(PREFIX + "/devices/stream", headers={"Authorization": f"Bearer {device}"}) as stream:
+        stream.send_json({"v": 1, "type": "hello", "payload": {}})
+        with pytest.raises(WebSocketDisconnect) as refused:
+            stream.receive_json()
+        assert refused.value.code == 4400
+    assert installations()["status"] == "offline"
+    with sessions() as db:
+        assert as_utc(db.get(DeviceSignal, device_id).seen_at) == reported
+
+
+def test_late_socket_cleanup_keeps_replacement_device_online(real_source_client, monkeypatch):
+    client = real_source_client
+    android, device, scene_id = provision(client)
+    device_id = data(send(client, "GET", f"/app/sessions/{scene_id}", android))["device_id"]
+    sessions = client.app.state.session_factory
+    original_closing = Event()
+    allow_cleanup = Event()
+    original_finished = Event()
+    close_connection = runtime_stream.close_connection
+
+    def hold_original_cleanup(app, connection_id):
+        if connection_id != original_id:
+            return close_connection(app, connection_id)
+        original_closing.set()
+        assert allow_cleanup.wait(8)
+        close_connection(app, connection_id)
+        original_finished.set()
+
+    monkeypatch.setattr(runtime_stream, "close_connection", hold_original_cleanup)
+    headers = {"Authorization": f"Bearer {device}"}
+    hello = {"v": 1, "type": "hello", "payload": {"usb_ready": True, "route": "USB"}}
+    with client.websocket_connect(PREFIX + "/devices/stream", headers=headers) as original:
+        original.send_json(hello)
+        assert original.receive_json()["payload"]["status"] == "idle"
+        with sessions() as db:
+            original_id = db.get(DeviceSignal, device_id).connection_id
+        original.close()
+        try:
+            assert original_closing.wait(5)
+            with client.websocket_connect(PREFIX + "/devices/stream", headers=headers) as replacement:
+                replacement.send_json(hello)
+                assert replacement.receive_json()["payload"]["status"] == "idle"
+                with sessions() as db:
+                    signal = db.get(DeviceSignal, device_id)
+                    replacement_id, replacement_seen_at = signal.connection_id, signal.seen_at
+                    assert replacement_id and replacement_id != original_id
+                allow_cleanup.set()
+                assert original_finished.wait(5)
+                with sessions() as db:
+                    signal = db.get(DeviceSignal, device_id)
+                    assert (signal.connection_id, signal.seen_at, signal.usb_ready) == (replacement_id, replacement_seen_at, True)
+                replacement.send_json({**hello, "type": "heartbeat"})
+                assert replacement.receive_json()["type"] == "heartbeat_ack"
+                row = data(send(client, "GET", "/app/installations", android))["items"][0]
+                assert row["status"] == "online" and row["usb_ready"]
+        finally:
+            allow_cleanup.set()
 
 
 def test_operations_excludes_revoked_installation_before_old_socket_cleanup(real_source_client, monkeypatch):
@@ -233,7 +364,7 @@ def test_operations_keeps_source_health_independent_of_comments_and_redacts_deta
     for token in ("private-", "private.example", "test-only-source-key", "platform_session_id", "connection_id"):
         assert token not in response.text
 
-    for gate in ("eligible", "usb", "source", "grant", "future"):
+    for gate in ("eligible", "usb", "source", "grant", "future", "disconnected"):
         with sessions.begin() as db:
             row = db.get(LiveSession, session_id)
             signal = db.get(DeviceSignal, row.device_id)
@@ -241,6 +372,8 @@ def test_operations_keeps_source_health_independent_of_comments_and_redacts_deta
             row.source_expires_at = now if gate == "source" else now + timedelta(minutes=1)
             signal.usb_ready = gate != "usb"
             signal.seen_at = now + timedelta(seconds=(1 if gate == "future" else 0))
+            if gate == "disconnected":
+                signal.connection_id = ""
             grant.allow_playback = gate != "grant"
             device_code = row.device_id[-8:]
         snapshot = data(send(client, "GET", PATH, admin))
@@ -255,7 +388,7 @@ def test_operations_keeps_source_health_independent_of_comments_and_redacts_deta
             assert scene["device_state"] == "online" and not scene["usb_ready"]
         if gate == "source":
             assert scene["source_state"] == "expired"
-        if gate == "future":
+        if gate in {"future", "disconnected"}:
             assert scene["device_state"] == "stale" and not scene["usb_ready"]
             assert snapshot["summary"]["online_devices"] == 0
 

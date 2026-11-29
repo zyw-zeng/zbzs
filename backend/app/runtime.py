@@ -131,8 +131,7 @@ def controller_valid_until(db: Session, row: LiveSession, now: datetime) -> date
 
 def device_route_ready(db: Session, workspace_id: str, device_id: str, now: datetime) -> bool:
     signal = db.get(DeviceSignal, device_id)
-    return bool(signal and signal.workspace_id == workspace_id and signal.usb_ready
-                and now - SIGNAL_TIMEOUT < utc(signal.seen_at) <= now)
+    return bool(signal and signal.workspace_id == workspace_id and signal.usb_ready and signal.is_fresh(now))
 
 
 def prior_request(db: Session, actor: Principal, operation: str, key: str, payload: BaseModel):

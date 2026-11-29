@@ -15,7 +15,7 @@ from .db import get_read_snapshot
 from .models import Entitlement, Installation, Room, User, Workspace
 from .pipeline import pipeline_snapshot
 from .playback_latency import has_device_completion, playback_latency_report
-from .runtime import Db, SIGNAL_TIMEOUT, recent_comments, session_view, stamp
+from .runtime import Db, recent_comments, session_view, stamp
 from .runtime_contracts import DEVICE_TRANSFER_EVENT, report_window, safe_status_reason_code, utc
 from .runtime_models import CommentEvent, DeviceSignal, LiveIncident, LiveSession, PlaybackTask
 from .security import Principal, get_principal, require_admin, require_merchant
@@ -118,7 +118,7 @@ def device_status(db, now, workspace_id):
                    func.max(DeviceSignal.seen_at)).select_from(DeviceSignal).join(
         Installation, Installation.id == DeviceSignal.device_id,
     ).where(Installation.revoked_at.is_(None), Installation.workspace_id == DeviceSignal.workspace_id,
-            DeviceSignal.seen_at > now - SIGNAL_TIMEOUT, DeviceSignal.seen_at <= now)
+            DeviceSignal.is_fresh(now))
     if workspace_id is not None:
         query = query.where(DeviceSignal.workspace_id == workspace_id)
     online, ready, latest = db.execute(query).one()
