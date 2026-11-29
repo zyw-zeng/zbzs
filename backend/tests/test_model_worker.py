@@ -1,0 +1,133 @@
+import asyncio
+import json
+from dataclasses import replace
+from datetime import timedelta
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from sqlalchemy import select
+
+from app import worker
+from app.adapters.deepseek import DeepSeekSelector
+from app.db import utc_now
+from app.models import RoomGrant
+from app.runtime_models import CommentEvent, DeviceSignal, LiveSession, PlaybackTask
+from test_runtime import data, send
+from test_worker import PLATFORM_SESSION_ID, candidate, provision, real_source_client
+
+
+def model_scene(client, mode, *, scene_mode="attended", grants_model=True):
+    android, _, session_id = provision(client, mode=scene_mode)
+    path = f"/app/sessions/{session_id}"
+    settings = send(client, "GET", "/settings", android)
+    assert data(settings)["reply_model_mode"] == "off"
+    data(send(client, "PATCH", "/settings", android, {"reply_model_mode": mode}, etag=settings.headers["ETag"]))
+    sessions = client.app.state.session_factory
+    with sessions.begin() as db:
+        live = db.get(LiveSession, session_id)
+        grant = db.scalar(select(RoomGrant).where(RoomGrant.workspace_id == live.workspace_id))
+        grant.allow_model = grants_model
+        db.add(DeviceSignal(device_id=live.device_id, workspace_id=live.workspace_id, connection_id="local-test",
+                            seen_at=utc_now(), usb_ready=True))
+    payload = {"room_id": data(send(client, "GET", path, android))["room_id"], "product": "轻行椅",
+               "topic": "包装", "keywords": ["收纳袋"], "answer": "轻行椅随箱附一只收纳袋。"}
+    draft = send(client, "POST", "/knowledge", android, payload)
+    fact_id = data(draft, 201)["id"]
+    published = send(client, "POST", f"/knowledge/{fact_id}/publish", android, etag=draft.headers["ETag"])
+    data(published)
+    data(send(client, "POST", path + "/controls", android, {"action": "start", "expected_generation": 0}), 202)
+    subscription = worker.claim_source(sessions)
+    assert worker.maintain_source(sessions, subscription, PLATFORM_SESSION_ID)
+    return SimpleNamespace(android=android, path=path, sessions=sessions, subscription=subscription,
+                           fact_id=fact_id, fact_tag=published.headers["ETag"])
+
+
+def test_model_selects_only_published_copy_and_off_fences_pending_audio(real_source_client):
+    client = real_source_client
+    scene = model_scene(client, "assist")
+    worker.record_comment(scene.sessions, scene.subscription, candidate("model", utc_now(), "轻行椅附袋子吗"), model_available=True)
+    worker.record_comment(scene.sessions, scene.subscription, candidate("second", utc_now(), "轻行椅带袋子吗"), model_available=True)
+    job = worker.claim_model_decision(scene.sessions)
+    assert job.question == "附袋子吗"
+    assert job.choices == [{"id": 1, "topic": "包装", "keywords": ["收纳袋"]}]
+    worker.finish_model_decision(scene.sessions, job, candidate_id=1)
+    decisions = {item["text"]: item for item in data(send(client, "GET", scene.path + "/comments", scene.android))["items"]}
+    assert decisions["轻行椅带袋子吗"]["reason_code"] == "model_rate_limited"
+    decision = decisions["轻行椅附袋子吗"]
+    assert decision["reason_code"] == "model_selected"
+    assert decision["evidence"]["id"] == scene.fact_id and decision["evidence"]["selector"] == "deepseek"
+    settings = send(client, "GET", "/settings", scene.android)
+    off = send(client, "PATCH", "/settings", scene.android, {"reply_model_mode": "off"}, etag=settings.headers["ETag"])
+    data(off)
+    data(send(client, "PATCH", "/settings", scene.android, {"reply_model_mode": "assist"}, etag=off.headers["ETag"]))
+    assert worker.claim_generation(scene.sessions) is None
+    with scene.sessions() as db:
+        task = db.scalars(select(PlaybackTask)).one()
+        assert task.answer == "轻行椅随箱附一只收纳袋。" and task.status == "stopped"
+
+
+def test_model_worker_http_observes_without_persisting_audio(real_source_client):
+    client = real_source_client
+    scene = model_scene(client, "assist", scene_mode="shadow")
+    recorded = []
+
+    def complete(request):
+        posted = json.loads(request.content)
+        recorded.append(json.loads(posted["messages"][1]["content"]))
+        return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {
+            "role": "assistant", "content": '{"candidate_id":1}',
+        }}]})
+
+    worker.record_comment(scene.sessions, scene.subscription,
+                          candidate("observe", utc_now(), "你好轻行椅附袋子吗"), model_available=True)
+    selector = DeepSeekSelector("test-only", http_transport=httpx.MockTransport(complete))
+
+    async def run_observation():
+        task = asyncio.create_task(worker.classify_comments(scene.sessions, selector))
+        try:
+            for _ in range(30):
+                with scene.sessions() as db:
+                    if db.scalar(select(CommentEvent.reason_code)) == "model_observed":
+                        return
+                await asyncio.sleep(0.02)
+            pytest.fail("影子决策未写回")
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run_observation())
+    assert recorded == [{"question": "附袋子吗", "candidates": [{"id": 1, "topic": "包装", "keywords": ["收纳袋"]}]}]
+    with scene.sessions() as db:
+        assert db.scalar(select(PlaybackTask.id)) is None
+    assert data(send(client, "GET", scene.path + "/comments", scene.android))["items"][0]["reason_code"] == "model_observed"
+
+
+@pytest.mark.parametrize("allowed,text,outcome", [
+    (False, "轻行椅附袋子吗", "model_forbidden"),
+    (True, "轻行椅订单编号是多少", "model_sensitive_input"),
+])
+def test_rejects_unapproved_or_private_content_before_model_queue(real_source_client, allowed, text, outcome):
+    client = real_source_client
+    scene = model_scene(client, "assist", grants_model=allowed)
+    worker.record_comment(scene.sessions, scene.subscription, candidate("rejected", utc_now(), text), model_available=True)
+    assert worker.claim_model_decision(scene.sessions) is None
+    assert data(send(client, "GET", scene.path + "/comments", scene.android))["items"][0]["reason_code"] == outcome
+
+
+@pytest.mark.parametrize("outcome", ["model_evidence_changed", "model_timeout"])
+def test_model_result_degrades_if_late_or_fact_withdrawn(real_source_client, outcome):
+    client = real_source_client
+    scene = model_scene(client, "assist")
+    worker.record_comment(scene.sessions, scene.subscription, candidate("model", utc_now(), "轻行椅附袋子吗"), model_available=True)
+    job = worker.claim_model_decision(scene.sessions)
+    if outcome == "model_evidence_changed":
+        data(send(client, "POST", f"/knowledge/{scene.fact_id}/withdraw", scene.android, etag=scene.fact_tag))
+        worker.finish_model_decision(scene.sessions, job, candidate_id=1)
+    else:
+        worker.finish_model_decision(scene.sessions, replace(job, deadline=utc_now() - timedelta(milliseconds=1)), candidate_id=1)
+    assert worker.claim_generation(scene.sessions) is None
+    comment = data(send(client, "GET", scene.path + "/comments", scene.android))["items"][0]
+    assert comment["action"] == "handoff" and comment["reason_code"] == outcome
+    worker.record_comment(scene.sessions, scene.subscription, candidate("next-faq", utc_now()), model_available=True)
+    assert worker.claim_generation(scene.sessions).text == "可以折叠后收纳。"

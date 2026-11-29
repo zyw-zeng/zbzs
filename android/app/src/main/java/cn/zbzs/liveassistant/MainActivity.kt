@@ -55,6 +55,7 @@ class MainActivity : Activity() {
     private var notice = ""
     private var deviceId = ""
     private var config: ApiReply? = null
+    private var pendingModelMode: String? = null
     private var rooms = listOf<JSONObject>()
     private var voices = listOf<JSONObject>()
     private var faqs = listOf<JSONObject>()
@@ -430,6 +431,7 @@ class MainActivity : Activity() {
 
         knowledgeCard(page)
         narrationCard(page)
+        modelModeCard(page)
         page.card().apply {
             heading("当前音色", 18)
             val selected = config?.data?.text("voice_profile_id")
@@ -445,6 +447,29 @@ class MainActivity : Activity() {
             description("新的回复任务使用已保存的音色。")
         }
         page.action("刷新已发布内容", false) { reload() }
+    }
+
+    private fun modelModeCard(page: LinearLayout) {
+        val card = page.card()
+        card.heading("模型辅助", 18)
+        val saved = config?.data?.text("reply_model_mode")
+        val savedIndex = MODEL_MODES.indexOfFirst { it.first == saved }.coerceAtLeast(0)
+        val selected = pendingModelMode?.let { mode -> MODEL_MODES.indexOfFirst { it.first == mode } } ?: savedIndex
+        val picker = card.selector(MODEL_MODES.map { it.second }, selected)
+        if (pendingModelMode != null && selected != savedIndex) {
+            card.description("当前已保存  ${MODEL_MODES[savedIndex].second}")
+        }
+        card.description("此设置由工作区共享。模型按获准房间选择已审回复，影子观察只记录。")
+        card.action("保存模型模式", false) {
+            val mode = MODEL_MODES.getOrNull(picker.selectedItemPosition)?.first ?: return@action
+            pendingModelMode = mode
+            if (mode != "off" && rooms.isEmpty()) {
+                failure = "请先添加获准直播间"
+                render()
+            } else {
+                updateSettings("reply_model_mode", mode)
+            }
+        }
     }
 
     private fun knowledgeCard(page: LinearLayout) {
@@ -928,11 +953,15 @@ class MainActivity : Activity() {
             try {
                 api.call("PATCH", "settings", json(key to value), etag = etag)
             } catch (error: ApiError) {
-                if (error.status == 412) config = api.call("GET", "settings")
+                if (error.status == 412) {
+                    config = api.call("GET", "settings")
+                    if (key == "reply_model_mode") throw ModelModeConflict()
+                }
                 throw error
             }
         }) {
             config = it
+            if (key == "reply_model_mode") pendingModelMode = null
             notice = "共享配置已保存"
             render()
         }
@@ -1115,7 +1144,7 @@ class MainActivity : Activity() {
                 (0 until items.length()).mapNotNull(items::optJSONObject).map { item ->
                     val evidence = item.optJSONObject("evidence")?.let {
                         CommentEvidence(it.text("type"), it.text("id"), it.text("revision"),
-                            it.text("product"), it.text("topic"))
+                            it.text("product"), it.text("topic"), it.text("selector"))
                     }
                     RecentComment(item.text("id"), item.text("text"), item.text("received_at"),
                         item.text("decision"), item.text("action"), item.text("reason_code"), evidence)
@@ -1161,6 +1190,8 @@ class MainActivity : Activity() {
                 "queued" -> "已排队"
                 "queue_full" -> "播报队列已满"
                 "voice_unavailable" -> "暂时无法生成语音"
+                "model_pending" -> "等待模型处理"
+                "model_running" -> "模型处理中"
                 else -> ""
             }
             val details = listOfNotNull(time, decision.ifEmpty { null }).joinToString(" · ")
@@ -1188,6 +1219,17 @@ class MainActivity : Activity() {
                 "shadow_mode" -> "影子观察"
                 "queue_full" -> "播报队列已满"
                 "voice_unavailable" -> "语音不可用"
+                "model_selected" -> "模型选中已审回复"
+                "model_observed" -> "模型建议已记录"
+                "model_abstained" -> "模型未选出可用回复"
+                "model_timeout" -> "模型处理超时"
+                "model_unavailable" -> "模型服务不可用"
+                "model_invalid_result" -> "模型结果无法验证"
+                "model_forbidden" -> "房间未获模型处理授权"
+                "model_sensitive_input" -> "评论含敏感内容，已跳过模型处理"
+                "model_rate_limited" -> "达到模型处理频率限制"
+                "model_evidence_changed" -> "回复依据已更新"
+                "model_cancelled" -> "模型处理已取消"
                 else -> comment.reasonCode
             }
             val outcome = listOf(action, reason).filter(String::isNotEmpty).joinToString(" · ")
@@ -1199,7 +1241,8 @@ class MainActivity : Activity() {
                     else -> evidence.type
                 }
                 val reference = listOf(type, evidence.product, evidence.topic, evidence.id,
-                    if (evidence.revision.isEmpty()) "" else "版本 ${evidence.revision}")
+                    if (evidence.revision.isEmpty()) "" else "版本 ${evidence.revision}",
+                    if (evidence.selector == "deepseek") "DeepSeek 选择" else "")
                     .filter(String::isNotEmpty).joinToString(" · ")
                 if (reference.isNotEmpty()) panel.description("依据  $reference").apply {
                     textSize = 12f
@@ -1288,6 +1331,10 @@ class MainActivity : Activity() {
             failure = "讲解稿已从其他端更新。读取最新版本后可继续编辑。"
             return
         }
+        if (error is ModelModeConflict) {
+            failure = "共享设置已更新。请核对当前模式，再保存你的选择。"
+            return
+        }
         if (error is ApiError && error.status == 412) {
             draft = draft?.copy(needsRefresh = editingFaq.isNotEmpty() && currentPage == "回复")
             failure = "共享内容已从其他端更新。请读取最新版本后确认。"
@@ -1303,6 +1350,7 @@ class MainActivity : Activity() {
         session = null
         clearComments()
         config = null
+        pendingModelMode = null
         rooms = emptyList()
         faqs = emptyList()
         voices = emptyList()
@@ -1425,7 +1473,7 @@ class MainActivity : Activity() {
     private data class RecentComment(val id: String, val text: String, val receivedAt: String, val decision: String,
                                      val action: String, val reasonCode: String, val evidence: CommentEvidence?)
     private data class CommentEvidence(val type: String, val id: String, val revision: String, val product: String,
-                                       val topic: String)
+                                       val topic: String, val selector: String)
     private data class FactEditor(val form: FactForm, val saved: ApiReply? = null, val needsRefresh: Boolean = false)
     private data class FactForm(val product: String = "", val topic: String = "", val keywords: String = "",
                                 val answer: String = "", val expiry: String = "") {
@@ -1443,11 +1491,13 @@ class MainActivity : Activity() {
     private class SessionConflict(val latest: JSONObject, message: String) : IOException(message)
     private class FactConflict : IOException()
     private class NarrationConflict : IOException()
+    private class ModelModeConflict : IOException()
 
     companion object {
         private const val NOTIFICATION_PERMISSION = 41
         private const val RECORD_PERMISSION = 42
         private val COMMENT_TIME = DateTimeFormatter.ofPattern("HH:mm:ss")
+        private val MODEL_MODES = listOf("off" to "关闭", "observe" to "仅记录", "assist" to "播报已审回复")
         private val FACT_LOCAL_TIME = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm")
             .withResolverStyle(ResolverStyle.STRICT)
         private val terminalStates = setOf("ended", "interrupted", "failed")

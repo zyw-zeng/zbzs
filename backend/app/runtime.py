@@ -128,6 +128,9 @@ def invalidate(db: Session, row: LiveSession, next_status: str, *, retain_lease:
     db.execute(update(PlaybackTask).where(
         PlaybackTask.session_id == row.id, PlaybackTask.status.in_(OPEN_TASKS),
     ).values(status="stopped"))
+    db.execute(update(CommentEvent).where(
+        CommentEvent.session_id == row.id, CommentEvent.decision.in_(("model_pending", "model_running")),
+    ).values(decision="handoff", reply_action="handoff", reason_code="model_cancelled"))
 
 
 def finish_stop(row: LiveSession, now: datetime) -> bool:

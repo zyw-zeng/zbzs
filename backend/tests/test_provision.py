@@ -38,7 +38,7 @@ def test_grant_keeps_identity_and_audits_explicit_authorization(operator_databas
     assert main(grant_args(), settings=settings) == 0
     with Session(engine) as db:
         grant = db.scalar(select(RoomGrant))
-        assert grant.workspace_id == ids["workspace"] and grant.allow_playback is False
+        assert grant.workspace_id == ids["workspace"] and grant.allow_playback is False and grant.allow_model is False
         first_id = grant.id
         first_cutoff = as_utc(grant.valid_until)
         event = db.scalar(select(AuditEvent))
@@ -46,15 +46,19 @@ def test_grant_keeps_identity_and_audits_explicit_authorization(operator_databas
         assert event.changes["authorization_ref"] == "APPROVAL-100"
         assert event.changes["record_id"] == first_id
 
-    assert main(grant_args(30, ids["workspace"], "APPROVAL-101") + ["--allow-playback"], settings=settings) == 0
+    assert main(grant_args(30, ids["workspace"], "APPROVAL-101") + ["--allow-playback", "--allow-model"], settings=settings) == 0
     assert main(grant_args(35, reference="APPROVAL-102"), settings=settings) == 0
     with Session(engine) as db:
         rows = list(db.scalars(select(RoomGrant)))
         assert len(rows) == 1 and rows[0].id == first_id
-        assert rows[0].allow_playback is True and as_utc(rows[0].valid_until) > first_cutoff
+        assert rows[0].allow_playback is True and rows[0].allow_model is True and as_utc(rows[0].valid_until) > first_cutoff
         assert {event.changes["authorization_ref"] for event in db.scalars(select(AuditEvent))} == {
             "APPROVAL-100", "APPROVAL-101", "APPROVAL-102",
         }
+    assert main(grant_args(35, reference="APPROVAL-103") + ["--deny-model"], settings=settings) == 0
+    with Session(engine) as db:
+        grant = db.scalar(select(RoomGrant))
+        assert grant.allow_playback is True and grant.allow_model is False
     emitted = capsys.readouterr()
     assert first_id in emitted.out
     assert not any(value in emitted.out + emitted.err for value in ("APPROVAL-", "ops-admin", "tenant-shop", "123456789"))

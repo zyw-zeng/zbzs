@@ -68,3 +68,9 @@ Remove-Item Env:ZBZS_FIXTURE_SOURCE, Env:ZBZS_DEMO_GRANTS -ErrorAction SilentlyC
 ```
 
 Android 工程位于 [android](android/)。线下真机验收需准备目标机型、UAC 回送固件及独立观众设备。
+
+## 启用模型辅助回复
+
+商户在 Web「直播配置」或 Android「回复」选择关闭、仅记录或播报已审回复。房间的审批允许外部模型处理相关内容后，用 `app.provision room-grant --allow-model` 录入权限，参数见命令的 `--help`。关闭模型用途时使用 `--deny-model`。只修改模型用途时沿用原有效期，保持其他授权范围。
+
+将 `ZBZS_DEEPSEEK_API_KEY` 注入 worker，可用 `ZBZS_DEEPSEEK_MODEL` 设置模型。优先在影子场次核对结果。已有 FAQ 和关键词规则优先执行。模型按候选编号选择主题，服务器按已发布的原文和当前授权决定是否派发。选择仅记录或运行影子场次时，结果显示在最近评论中。[DeepSeek JSON 输出](https://api-docs.deepseek.com/guides/json_mode/)

@@ -66,7 +66,10 @@ class RuntimeRequest(Base):
 
 class CommentEvent(Base):
     __tablename__ = "comment_events"
-    __table_args__ = (UniqueConstraint("session_id", "source", "source_message_id", name="uq_comment_source_message"),)
+    __table_args__ = (
+        UniqueConstraint("session_id", "source", "source_message_id", name="uq_comment_source_message"),
+        Index("ix_comment_model_pending", "decision", "model_deadline"),
+    )
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     session_id: Mapped[str] = mapped_column(ForeignKey("live_sessions.id"), index=True)
     text: Mapped[str] = mapped_column(String(400))
@@ -79,6 +82,10 @@ class CommentEvent(Base):
     reason_code: Mapped[str | None] = mapped_column(String(40))
     evidence: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
     reply_policy_version: Mapped[int | None] = mapped_column(Integer)
+    model_generation: Mapped[int | None] = mapped_column(Integer)
+    model_deadline: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    model_owner: Mapped[str | None] = mapped_column(String(36))
+    model_epoch: Mapped[int | None] = mapped_column(Integer)
 
 
 class PlaybackTask(Base):

@@ -5,6 +5,7 @@ const incidentLabels = {
   device_offline: '终端失联', device_disconnect: '终端断连', usb_disconnect: 'USB 音频断开', usb_route_lost: 'USB 路由中断',
   authorization_revoked: '授权撤销', authorization_expired: '授权到期', playback_failed: '播放失败', session_interrupted: '场次中断',
   product_fact_changed: '播报中的商品资料已撤回或变更',
+  model_reply_invalidated: '模型回复的授权或资料已变更',
   narration_changed: '播放中的讲解稿已撤回或变更', narration_audio_too_long: '讲解音频超过单句时长',
 };
 const counts = new Intl.NumberFormat('zh-CN');
@@ -16,6 +17,10 @@ const decisionReasons = {
   ambiguous_faq: '常用回复有多条匹配', ambiguous_fact: '商品资料有多条匹配', fact_expired: '商品资料已过期',
   no_match: '没有可用的答复依据', source_unverified: '评论来源或时间未核实', shadow_mode: '影子模式',
   queue_full: '播报队列已满', voice_unavailable: '音色不可用', comment_too_long: '评论过长，已记录',
+  model_pending: '等待模型筛选', model_selected: '模型选中已审核资料', model_observed: '模型候选已记录',
+  model_abstained: '模型选择转人工', model_timeout: '模型请求超时', model_unavailable: '模型服务不可用',
+  model_invalid_result: '模型结果校验失败', model_forbidden: '模型使用受授权限制', model_sensitive_input: '敏感信息触发保护',
+  model_rate_limited: '模型调用达到频率上限', model_evidence_changed: '候选资料已变化', model_cancelled: '模型任务已取消',
 };
 
 function decisionSection(decisions) {
@@ -28,6 +33,7 @@ function decisionSection(decisions) {
           row.reason_code && el('div', { class: 'muted small' }, decisionReasons[row.reason_code] || row.reason_code)),
         label && el('div', { class: 'decision-text' }, `${label}${evidence.revision != null ? ` v${evidence.revision}` : ''}`,
           (evidence.product || evidence.topic) && el('div', { class: 'muted small' }, [evidence.product, evidence.topic].filter(Boolean).join(' · ')),
+          evidence.selector === 'deepseek' && el('div', { class: 'muted small' }, 'DeepSeek 筛选'),
           evidence.id && el('div', { class: 'muted small' }, evidence.id)),
       ];
     })) : empty('本场暂无评论决策记录。'));

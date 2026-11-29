@@ -42,6 +42,11 @@ def parser_for_provisioning() -> argparse.ArgumentParser:
                           help="审批明确允许直播出声")
     playback.add_argument("--shadow-only", dest="playback", action="store_const", const=False,
                           help="限制为影子模式")
+    model = room.add_mutually_exclusive_group()
+    model.add_argument("--allow-model", dest="allow_model", action="store_const", const=True,
+                       help="审批明确允许将筛选后的问题及主题交给外部模型")
+    model.add_argument("--deny-model", dest="allow_model", action="store_const", const=False,
+                       help="撤销此房间的外部模型用途")
     room.add_argument("--restore-revoked", action="store_true", help="凭新审批编号恢复已撤销记录")
     voice.add_argument("--provider-voice-id", required=True, help="MiniMax 控制台已获准使用的音色 ID")
     voice.add_argument("--label", required=True, help="商户端展示名称")
@@ -97,7 +102,7 @@ def provision_room(db: Session, args: argparse.Namespace, workspace_id: str) -> 
                           allow_playback=False)
         db.add(grant)
     else:
-        beforehand = {"valid_until": iso(grant.valid_until), "allow_playback": grant.allow_playback,
+        beforehand = {"valid_until": iso(grant.valid_until), "allow_playback": grant.allow_playback, "allow_model": grant.allow_model,
                       "revoked": grant.revoked_at is not None}
         if grant.revoked_at is not None:
             if not args.restore_revoked:
@@ -109,13 +114,18 @@ def provision_room(db: Session, args: argparse.Namespace, workspace_id: str) -> 
                 raise ProvisionError("恢复已撤销授权须使用未用于该房间的新审批编号")
             if args.playback is None:
                 grant.allow_playback = False
+            if args.allow_model is None:
+                grant.allow_model = False
             grant.revoked_at = None
     if args.playback is not None:
         grant.allow_playback = args.playback
+    if args.allow_model is not None:
+        grant.allow_model = args.allow_model
     grant.valid_until = cutoff
     db.flush()
     return grant.id, {"record_id": grant.id, "authorization_ref": args.authorization_ref, "before": beforehand,
-                      "after": {"valid_until": iso(cutoff), "allow_playback": grant.allow_playback, "revoked": False}}
+                      "after": {"valid_until": iso(cutoff), "allow_playback": grant.allow_playback,
+                                "allow_model": grant.allow_model, "revoked": False}}
 
 
 def provision_voice(db: Session, args: argparse.Namespace, workspace_id: str) -> tuple[str, dict]:

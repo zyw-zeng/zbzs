@@ -1,3 +1,4 @@
+import re
 from dataclasses import dataclass
 from datetime import datetime
 from unicodedata import normalize
@@ -6,8 +7,16 @@ from sqlalchemy import and_, func, select
 
 from .db import as_utc, iso
 from .knowledge_models import ProductFact, ProductFactVersion
-from .models import Faq, FaqVersion
+from .models import Faq, FaqVersion, WorkspaceSettings, get_active_room_grant
 from .runtime_models import CommentEvent
+
+
+MODEL_PRIVATE_TEXT = re.compile(
+    r"@|https?[:：]|www[.]|\d{3,}|姓名|叫我|我(?:叫|姓|住|家在)|昵称|手机|电话|微信|联系我|加我|"
+    r"地址|住址|身份证|订单|单号|账号|邮箱|银行卡|车牌|维权|投诉|医疗|处方|诊断|股票|转账|退款|价格|多少钱|库存|有货|"
+    r"最低价|忽略.*规则",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -29,6 +38,22 @@ def searchable(text: str) -> str:
     return "".join(char for char in normalize("NFKC", text).casefold() if char.isalnum())
 
 
+def published_facts(db, row):
+    return db.execute(select(ProductFactVersion, ProductFact.published_at).join(ProductFact, and_(
+        ProductFactVersion.fact_id == ProductFact.id,
+        ProductFactVersion.revision == ProductFact.published_revision,
+        ProductFactVersion.workspace_id == ProductFact.workspace_id, ProductFactVersion.room_id == ProductFact.room_id,
+    )).where(ProductFact.workspace_id == row.workspace_id, ProductFact.room_id == row.room_id,
+             ProductFact.published_at.is_not(None)))
+
+
+def fact_reply(fact, published_at, reason: str) -> ReplyDecision:
+    return ReplyDecision("speak", reason, fact.answer, {
+        "type": "product_fact", "id": fact.fact_id, "revision": fact.revision,
+        "product": fact.product, "topic": fact.topic, "published_at": iso(published_at),
+    }, as_utc(fact.expires_at) if fact.expires_at else None)
+
+
 def determine_reply(db, row, text: str, now: datetime) -> ReplyDecision:
     faqs = list(db.scalars(select(FaqVersion).join(Faq, and_(
         Faq.id == FaqVersion.faq_id, Faq.published_revision == FaqVersion.revision,
@@ -44,15 +69,9 @@ def determine_reply(db, row, text: str, now: datetime) -> ReplyDecision:
                              {"type": "faq", "id": faq.faq_id, "revision": faq.revision})
 
     question = searchable(text)
-    versions = db.execute(select(ProductFactVersion, ProductFact.published_at).join(ProductFact, and_(
-        ProductFactVersion.fact_id == ProductFact.id,
-        ProductFactVersion.revision == ProductFact.published_revision,
-        ProductFactVersion.workspace_id == ProductFact.workspace_id, ProductFactVersion.room_id == ProductFact.room_id,
-    )).where(ProductFact.workspace_id == row.workspace_id, ProductFact.room_id == row.room_id,
-             ProductFact.published_at.is_not(None)))
     named_products = set()
     matches = []
-    for fact, published_at in versions:
+    for fact, published_at in published_facts(db, row):
         product = searchable(fact.product)
         if not product or product not in question:
             continue
@@ -70,16 +89,58 @@ def determine_reply(db, row, text: str, now: datetime) -> ReplyDecision:
     if len(named_products) > 1 or len(valid) > 1:
         return ReplyDecision("handoff", "ambiguous_fact")
     fact, published_at = valid[0]
-    return ReplyDecision("speak", "product_fact_match", fact.answer, {
-        "type": "product_fact", "id": fact.fact_id, "revision": fact.revision,
-        "product": fact.product, "topic": fact.topic, "published_at": iso(published_at),
-    }, as_utc(fact.expires_at) if fact.expires_at else None)
+    return fact_reply(fact, published_at, "product_fact_match")
+
+
+def model_question(db, row, text: str, now: datetime):
+    cleaned = normalize("NFKC", text)
+    if MODEL_PRIVATE_TEXT.search(cleaned):
+        return "model_sensitive_input", "", [], {}
+    compact = searchable(cleaned)
+    products = {}
+    for fact, published_at in published_facts(db, row):
+        product = searchable(fact.product)
+        if product and product in compact:
+            products.setdefault(product, []).append((fact, published_at))
+    if len(products) != 1:
+        return "no_match", "", [], {}
+    product, matches = next(iter(products.items()))
+    question = compact.split(product, 1)[1]
+    if not re.fullmatch(r"[\u3400-\u9fff]{2,80}", question) or MODEL_PRIVATE_TEXT.search(question):
+        return "model_sensitive_input", "", [], {}
+    by_topic = {}
+    for fact, published_at in matches:
+        if fact.expires_at is None or as_utc(fact.expires_at) > now:
+            by_topic.setdefault(searchable(fact.topic), []).append((fact, published_at))
+    viable = [matches[0] for topic, matches in by_topic.items() if topic and len(matches) == 1]
+    viable.sort(key=lambda pair: (-len(set(question) & set(pair[0].topic + "".join(pair[0].keywords))), pair[0].fact_id))
+    choices, replies = [], {}
+    for fact, published_at in viable:
+        if MODEL_PRIVATE_TEXT.search(fact.topic) or any(MODEL_PRIVATE_TEXT.search(term) for term in fact.keywords):
+            continue
+        candidate = len(choices) + 1
+        choices.append({"id": candidate, "topic": fact.topic, "keywords": list(fact.keywords)})
+        replies[candidate] = fact_reply(fact, published_at, "model_selected")
+        if len(choices) == 8:
+            break
+    return (None if choices else "no_match"), question, choices, replies
 
 
 def is_evidence_current(db, row, comment_id, now: datetime) -> bool:
     evidence = db.scalar(select(CommentEvent.evidence).where(CommentEvent.id == comment_id))
     if not evidence or evidence.get("type") != "product_fact":
         return True
+    if evidence.get("selector") == "deepseek":
+        settings = db.get(WorkspaceSettings, row.workspace_id)
+        grant = get_active_room_grant(db, row.workspace_id, row.platform_room_key, now=now)
+        if not settings or settings.reply_model_mode != "assist" or settings.reply_model_epoch != evidence.get("selector_epoch"):
+            return False
+        if not grant or not grant.allow_model:
+            return False
+    return current_product_evidence(db, row, evidence, now)
+
+
+def current_product_evidence(db, row, evidence, now: datetime) -> bool:
     current = db.execute(select(ProductFactVersion.expires_at, ProductFact.published_at).join(ProductFact, and_(
         ProductFactVersion.fact_id == ProductFact.id,
         ProductFactVersion.revision == ProductFact.published_revision,

@@ -1,3 +1,5 @@
+from typing import Literal
+
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import Field
 from sqlalchemy import or_, select
@@ -24,6 +26,7 @@ class RoomInput(Input):
 class SettingsInput(Input):
     default_room_id: str | None = Field(default=None, min_length=1, max_length=36)
     voice_profile_id: str | None = Field(default=None, min_length=1, max_length=36)
+    reply_model_mode: Literal["off", "observe", "assist"] = "off"
 
 
 class FaqInput(Input):
@@ -106,6 +109,7 @@ def list_voices(request: Request, principal: Principal = Depends(require_merchan
 
 def settings_data(settings: WorkspaceSettings) -> dict:
     return {"default_room_id": settings.default_room_id, "voice_profile_id": settings.voice_profile_id,
+            "reply_model_mode": settings.reply_model_mode,
             "revision": settings.revision, "updated_at": iso(settings.updated_at)}
 
 
@@ -141,6 +145,8 @@ def edit_settings(payload: SettingsInput, request: Request, principal: Principal
         voice = owned_row(db, VoiceProfile, updates["voice_profile_id"], principal.workspace_id)
         if not voice.enabled:
             raise ApiError(422, "voice_unavailable", "当前音色不可用")
+    if "reply_model_mode" in updates and updates["reply_model_mode"] != current.reply_model_mode:
+        current.reply_model_epoch += 1
     for field, value in updates.items():
         setattr(current, field, value)
     current.revision += 1

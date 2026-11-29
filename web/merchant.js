@@ -5,6 +5,12 @@ import { el, button, field, options, heading, panel, table, facts, empty, notice
 
 function saveButton(label) { return el('button', { type: 'submit', class: 'btn btn-primary' }, label); }
 
+const modelModes = [['off', '关闭'], ['observe', '观察（仅记录候选）'], ['assist', '辅助（可采用一条已审核资料）']];
+
+function settingsValue(data, key) {
+  return data[key] ?? (key === 'reply_model_mode' ? 'off' : '');
+}
+
 function showRoomForm(api, onCreated) {
   const identifier = el('input', { required: true, maxlength: '100', spellcheck: 'false' });
   const label = el('input', { required: true, maxlength: '100' });
@@ -41,7 +47,8 @@ export async function renderSettings(container, api, user) {
   const roomFeedback = errorArea();
   const settingRoom = el('select', { name: 'default_room_id' });
   const settingVoice = el('select', { name: 'voice_profile_id' });
-  const settingSubmitters = [];
+  const modelMode = el('select', { name: 'reply_model_mode' }, options(modelModes, settingsValue(settings, 'reply_model_mode')));
+  const settingsFields = [];
   const chooseRoom = el('select', { 'aria-label': '按直播间筛选常用回复' });
   const roomOptions = () => rooms.filter((room) => room.authorized).map((room) => [room.id, room.label || room.room_key]);
   const knowledge = knowledgePanel(api, () => rooms, () => settings.default_room_id);
@@ -49,6 +56,21 @@ export async function renderSettings(container, api, user) {
 
   function updateVersion() {
     version.replaceChildren(el('strong', {}, `配置版本 ${settings.revision}`), ' · 最近更新 ', datetime(settings.updated_at));
+  }
+
+  function applySettings({ data, etag: nextTag }) {
+    const previous = settings;
+    settings = data;
+    etag = nextTag;
+    for (const { key, control } of settingsFields) {
+      if (control.value !== settingsValue(previous, key)) continue;
+      const value = settingsValue(settings, key);
+      if (value && !Array.from(control.options).some((option) => option.value === value)) {
+        control.append(el('option', { value, disabled: true }, '生效选项已变更，请刷新列表'));
+      }
+      control.value = value;
+    }
+    updateVersion();
   }
 
   function refreshRoomControls(selectedRoom = settings.default_room_id) {
@@ -65,36 +87,28 @@ export async function renderSettings(container, api, user) {
     settingVoice.replaceChildren(...options([['', '未设置'], ...voices.map((voice) => [voice.id, voice.label])], selected ?? ''));
   }
 
-  function saveSetting(label, control, key) {
-    const submit = saveButton(label);
-    settingSubmitters.push(submit);
-    const form = el('form', { class: 'form' }, field(key === 'default_room_id' ? '默认直播间' : '默认音色', control), submit);
+  function saveSetting(label, buttonLabel, control, key) {
+    const submit = saveButton(buttonLabel);
+    settingsFields.push({ key, control, submit });
+    const form = el('form', { class: 'form' }, field(label, control), submit);
     form.addEventListener('submit', (event) => {
       event.preventDefault();
       if (submit.disabled) return;
-      const other = settingSubmitters.find((button) => button !== submit);
-      other.disabled = true;
+      const others = settingsFields.filter((entry) => entry.submit !== submit);
+      for (const entry of others) entry.submit.disabled = true;
       run(submit, settingsError, async () => {
-        const value = control.value || null;
-        if (settings[key] === value) { settingsError.hidden = true; return; }
+        const value = control.value;
+        if (settingsValue(settings, key) === value) return;
         if (!etag) throw new Error('缺少配置版本，请重新加载页面。');
         try {
-          const { data, etag: next } = await api('/settings', { method: 'PATCH', body: { [key]: value }, headers: { 'If-Match': etag } });
-          settings = data;
-          etag = next;
-          updateVersion();
+          applySettings(await api('/settings', { method: 'PATCH', body: { [key]: value || null }, headers: { 'If-Match': etag } }));
         } catch (error) {
           if (error.status !== 412) throw error;
-          const latest = await api('/settings');
-          settings = latest.data;
-          etag = latest.etag;
-          updateVersion();
-          const published = key === 'default_room_id'
-            ? rooms.find((room) => room.id === settings[key])?.label
-            : voices.find((voice) => voice.id === settings[key])?.label;
-          throw new Error(`配置已在另一端更新。当前生效值为${published ? `「${published}」` : '未设置'}，本次选择已保留。核对后可再次保存。`);
+          applySettings(await api('/settings'));
+          const published = Array.from(control.options).find((option) => option.value === settingsValue(settings, key))?.text;
+          throw new Error(`配置已在另一端更新。${published ? `当前${label}为「${published}」。` : `请刷新列表查看当前${label}。`}本次选择已保留。核对后可再次保存。`);
         }
-      }).finally(() => { other.disabled = false; });
+      }).finally(() => { for (const entry of others) entry.submit.disabled = false; });
     });
     return form;
   }
@@ -249,15 +263,17 @@ export async function renderSettings(container, api, user) {
   refreshRoomControls();
   refreshVoiceControl();
   const roomPanel = panel('授权直播间', '默认房间用于下一场。', el('div', { class: 'stack' },
-    el('div', { class: 'surface-body stack' }, saveSetting('保存默认房间', settingRoom, 'default_room_id'), roomFeedback), roomList),
+    el('div', { class: 'surface-body stack' }, saveSetting('默认直播间', '保存默认房间', settingRoom, 'default_room_id'), roomFeedback), roomList),
     button('添加直播间', () => showRoomForm(api, reloadRooms), 'btn-small'));
-  const voicePanel = panel('声音', '保存的音色用于随后生成的回复。', el('div', { class: 'surface-body' }, saveSetting('保存音色', settingVoice, 'voice_profile_id')));
+  const voicePanel = panel('声音', '保存的音色用于随后生成的回复。', el('div', { class: 'surface-body' }, saveSetting('默认音色', '保存音色', settingVoice, 'voice_profile_id')));
+  const modelPanel = panel('模型辅助', '模式仅在获准使用模型的直播间生效。',
+    el('div', { class: 'surface-body' }, saveSetting('模型模式', '保存模型模式', modelMode, 'reply_model_mode')));
   const faqPanel = panel('常用回复', '按直播间保存草稿和发布固定问答。', el('div', { class: 'stack' },
     el('div', { class: 'surface-body' }, field('筛选直播间', chooseRoom)), faqArea), button('新增回复', () => faqEditor(), 'btn-small'));
   const devicePanel = panel('Android 现场操作', '', el('div', { class: 'surface-body' }, facts([
     ['开场', '在 Android 确认房间并启动助播'], ['USB 音频', '连接设备后在 Android 自检'], ['直播中', '在 Android 暂停、接管或结束助播'],
   ])));
   container.replaceChildren(heading('直播配置', `${user.workspace_name || '商户工作区'} · Web 和 Android 共享已保存的配置`), version, settingsError,
-    el('div', { class: 'settings-grid' }, el('div', { class: 'stack' }, roomPanel, voicePanel, narration.element), el('div', { class: 'stack' }, faqPanel, knowledge.element, devicePanel)));
+    el('div', { class: 'settings-grid' }, el('div', { class: 'stack' }, roomPanel, voicePanel, modelPanel, narration.element), el('div', { class: 'stack' }, faqPanel, knowledge.element, devicePanel)));
   await Promise.all([loadFaq(), knowledge.load(), narration.load()]);
 }

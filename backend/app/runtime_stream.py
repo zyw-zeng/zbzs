@@ -11,7 +11,7 @@ from .models import Installation
 from .narration_runtime import current_task_content, disable_narration, finish_sentence, prepare_sentence
 from .runtime import OCCUPIED, SIGNAL_TIMEOUT, expire_active, fixture_audio, id_value, incident, invalidate, lease_deadline, room_grant, stamp
 from .runtime_contracts import allows_receipt, utc
-from .runtime_models import DeviceSignal, LiveSession, PlaybackReceipt, PlaybackTask
+from .runtime_models import CommentEvent, DeviceSignal, LiveSession, PlaybackReceipt, PlaybackTask
 from .security import authenticate_token
 
 stream_router = APIRouter()
@@ -152,7 +152,9 @@ def tick(app, token, connection_id, incoming, marker):
                         disable_narration(db, row)
                         reason = "narration_changed"
                     else:
-                        reason = "product_fact_changed"
+                        event = db.get(CommentEvent, running.comment_id)
+                        model_chosen = event and event.evidence and event.evidence.get("selector") == "deepseek"
+                        reason = "model_reply_invalidated" if model_chosen else "product_fact_changed"
             if reason:
                 invalidate(db, row, "paused")
                 incident(db, row, reason, now)

@@ -67,6 +67,7 @@ class RoomGrant(Base):
     valid_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     allow_playback: Mapped[bool] = mapped_column(default=False)
+    allow_model: Mapped[bool] = mapped_column(default=False, server_default="0")
 
 
 class Room(Base):
@@ -108,6 +109,8 @@ class WorkspaceSettings(Base):
     workspace_id: Mapped[str] = mapped_column(ForeignKey("workspaces.id"), primary_key=True)
     default_room_id: Mapped[str | None] = mapped_column(ForeignKey("live_rooms.id"))
     voice_profile_id: Mapped[str | None] = mapped_column(ForeignKey("voice_profiles.id"))
+    reply_model_mode: Mapped[str] = mapped_column(String(12), default="off", server_default="off")
+    reply_model_epoch: Mapped[int] = mapped_column(default=0, server_default="0")
     revision: Mapped[int] = mapped_column(default=1)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
