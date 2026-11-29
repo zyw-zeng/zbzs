@@ -70,6 +70,7 @@ class MainActivity : Activity() {
     private var config: ApiReply? = null
     private var pendingModelMode: String? = null
     private var rooms = listOf<JSONObject>()
+    private var firstRoomAvailable: Boolean? = null
     private var voices = listOf<JSONObject>()
     private var faqs = listOf<JSONObject>()
     private var session: JSONObject? = null
@@ -339,6 +340,7 @@ class MainActivity : Activity() {
                             diagnosticDialog?.dismiss()
                             audioReadinessDialog?.dismiss()
                             startReadinessDialog?.dismiss()
+                            roomDialog?.dismiss()
                             replyPreviewDialog?.dismiss()
                             playbackRequestedAt = null
                         }
@@ -442,7 +444,13 @@ class MainActivity : Activity() {
                 card.action("开播检查", false) { checkSceneStart(live) }
             }
         } else if (rooms.isEmpty()) {
-            card.description("工作区还没有可用的授权房间。管理员完成授权后，刷新共享配置。")
+            card.description(when (firstRoomAvailable) {
+                true -> "已有获准直播间可添加。添加后即可选择用于本场助播。"
+                false -> "暂无获准直播间。请联系管理员授权，再刷新直播间。"
+                null -> if (busy) "正在读取直播间…" else "暂时无法确认直播间授权。请刷新后重试。"
+            })
+            if (firstRoomAvailable != false) card.action("添加获准直播间") { addRoom() }
+            card.action("刷新直播间", false) { reload() }
         } else {
             val scope = api.loginScope
             val shownRooms = rooms
@@ -594,8 +602,10 @@ class MainActivity : Activity() {
             commentPanel = linear().also { addView(it) }
             renderComments()
         }
-        page.action("添加获准直播间", false) { addRoom() }
-        page.action("刷新共享配置", false) { reload() }
+        if (active || rooms.isNotEmpty()) {
+            page.action("添加获准直播间", false) { addRoom() }
+            page.action("刷新共享配置", false) { reload() }
+        }
     }
 
     private fun repliesPage(page: LinearLayout) {
@@ -1583,25 +1593,47 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun reload() {
+    private fun readRoomConfiguration(scope: LoginScope): RoomConfiguration = RoomConfiguration(
+        api.call("GET", "settings", expectedScope = scope), collection("rooms", scope).filter { it.optBoolean("authorized") })
+
+    private fun applyRoomConfiguration(snapshot: RoomConfiguration, hasUnboundRoom: Boolean?) {
+        config = snapshot.settings
+        rooms = snapshot.rooms
+        firstRoomAvailable = hasUnboundRoom.takeIf { rooms.isEmpty() }
+        if (selectedRoom.isEmpty() || rooms.none { it.text("id") == selectedRoom }) {
+            selectedRoom = config?.data?.text("default_room_id").orEmpty().ifEmpty { rooms.firstOrNull()?.text("id").orEmpty() }
+        }
+    }
+
+    private fun readFirstRoomAvailability(scope: LoginScope): Boolean? = try {
+        val rooms = api.call("GET", "rooms/eligible?limit=1", expectedScope = scope).data.optJSONArray("items")
+            ?: throw IOException("获准直播间响应格式有误")
+        when {
+            rooms.length() == 0 -> false
+            rooms.optJSONObject(0)?.text("room_key").orEmpty().isNotEmpty() -> true
+            else -> null
+        }
+    } catch (error: IOException) {
+        if (error is ApiError && error.status == 401) throw error
+        null
+    }
+
+    private fun reload(expectedScope: LoginScope? = null) {
         val scope = api.loginScope ?: return
+        if (expectedScope != null && expectedScope !== scope) return
         submit({
-            SharedConfigSnapshot(api.call("GET", "settings", expectedScope = scope),
-                collection("rooms", scope).filter { it.optBoolean("authorized") },
+            val roomSetup = readRoomConfiguration(scope)
+            SharedConfigSnapshot(roomSetup, if (roomSetup.rooms.isEmpty()) readFirstRoomAvailability(scope) else null,
                 collection("voice-profiles", scope), collection("faq", scope))
         }) { snapshot ->
             if (!api.isCurrent(scope) || !foregroundAuth.ownsLogin(scope)) {
                 render()
                 return@submit
             }
-            config = snapshot.settings
-            rooms = snapshot.rooms
+            applyRoomConfiguration(snapshot.roomSetup, snapshot.hasUnboundRoom)
             voices = snapshot.voices
             faqs = snapshot.faqs
             if (faqScope === scope) faqEditors.values.forEach { it.publishDenied = false }
-            if (selectedRoom.isEmpty() || rooms.none { it.text("id") == selectedRoom }) {
-                selectedRoom = config?.data?.text("default_room_id").orEmpty().ifEmpty { rooms.firstOrNull()?.text("id").orEmpty() }
-            }
             if (needsLocalSceneRestore()) restoreLocalScene()
             else render()
         }
@@ -1784,6 +1816,9 @@ class MainActivity : Activity() {
     }
 
     private fun addRoom() {
+        val scope = api.loginScope?.takeIf(foregroundAuth::ownsLogin) ?: return
+        if (busy || currentPage != "直播" || foregroundAuth.foregroundVisit == null) return
+        roomDialog?.dismiss()
         val form = linear().apply { setPadding(dp(24), dp(6), dp(24), dp(12)) }
         val state = form.description("")
         val picker = form.selector(emptyList(), 0)
@@ -1793,9 +1828,14 @@ class MainActivity : Activity() {
             .setNegativeButton("返回", null).setNeutralButton("刷新授权", null)
             .setPositiveButton("添加", null).create()
         var eligible = emptyList<JSONObject>()
+        var pickerOffset = 0
+        var previousChoice: String? = null
+        var addAsDefault = false
         var pending = false
         var requestKey: ActionKey? = null
-        fun chosenRoom() = eligible.getOrNull(picker.selectedItemPosition)
+        fun chosenRoom() = eligible.getOrNull(picker.selectedItemPosition - pickerOffset)
+        fun showingCurrentDialog() = roomDialog === dialog && dialog.isShowing && !isDestroyed && loggedIn &&
+            currentPage == "直播" && foregroundAuth.ownsLogin(scope)
 
         fun showSelection() {
             val room = chosenRoom()
@@ -1809,14 +1849,18 @@ class MainActivity : Activity() {
                 "$capability · 授权有效至 $localExpiry"
             }.orEmpty()
             picker.visibility = if (eligible.isEmpty()) View.GONE else View.VISIBLE
-            picker.isEnabled = !pending && room != null
+            picker.isEnabled = !pending && eligible.isNotEmpty()
             alias.isEnabled = !pending && room != null
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = !pending && room != null
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).apply {
+                text = if (addAsDefault) "添加并设为默认" else "添加"
+                isEnabled = !pending && room != null
+            }
             dialog.getButton(AlertDialog.BUTTON_NEUTRAL).isEnabled = !pending
         }
 
         fun showRoomError(error: Throwable): Boolean {
-            if (error is ApiError && (error.status == 401 || error.status == 403 && !api.hasCredentials)) {
+            if ((api.isCurrent(scope) || api.loginScope == null) && error is ApiError &&
+                (error.status == 401 || error.status == 403 && !api.hasCredentials)) {
                 dialog.dismiss()
                 handleError(error)
                 render()
@@ -1826,38 +1870,49 @@ class MainActivity : Activity() {
         }
 
         fun loadEligible(staleMessage: String = "") {
-            val previous = chosenRoom()?.text("room_key")
+            if (!showingCurrentDialog() || !api.isCurrent(scope)) return
+            val previous = chosenRoom()?.text("room_key") ?: previousChoice
+            previousChoice = previous
             pending = true
             state.text = "正在读取获准直播间…"
             showSelection()
             jobs.execute {
-                val result = runCatching {
-                    val bound = if (staleMessage.isEmpty()) null else collection("rooms").filter { it.optBoolean("authorized") }
-                    collection("rooms/eligible").filter { it.text("room_key").isNotEmpty() } to bound
-                }
+                val shared = runCatching { readRoomConfiguration(scope) }
+                val result = runCatching { collection("rooms/eligible", scope).filter { it.text("room_key").isNotEmpty() } }
                 main.post {
-                    if (isDestroyed || !dialog.isShowing) return@post
+                    if (!showingCurrentDialog()) return@post
+                    val error = shared.exceptionOrNull() ?: result.exceptionOrNull()
+                    if (error != null && showRoomError(error)) return@post
+                    if (!api.isCurrent(scope)) {
+                        dialog.dismiss()
+                        return@post
+                    }
                     pending = false
-                    result.onSuccess { (available, bound) ->
-                        bound?.let {
-                            rooms = it
-                            render()
-                        }
+                    val hasUnbound = result.getOrNull()?.isNotEmpty()
+                    val settings = shared.getOrNull()
+                    if (settings != null) applyRoomConfiguration(settings, hasUnbound)
+                    else if (rooms.isEmpty()) firstRoomAvailable = hasUnbound
+                    addAsDefault = settings?.settings?.data?.let {
+                        it.has("default_room_id") && it.isNull("default_room_id")
+                    } == true
+                    result.onSuccess { available ->
                         eligible = available
+                        val keys = available.map { it.text("room_key") }
+                        val selected = eligibleRoomChoice(keys, previous)
+                        pickerOffset = if (keys.size > 1 || keys.isNotEmpty() && selected == null) 1 else 0
+                        val shown = if (pickerOffset == 1) listOf("请选择直播间") + keys else keys
                         picker.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item,
-                            available.map { it.text("room_key") })
-                        if (available.isNotEmpty()) {
-                            picker.setSelection(available.indexOfFirst { it.text("room_key") == previous }.coerceAtLeast(0))
-                        }
+                            shown)
+                        if (shown.isNotEmpty()) picker.setSelection(((selected ?: -1) + pickerOffset).coerceAtLeast(0))
                         val hint = if (available.isEmpty()) "暂无待添加的获准直播间。需新增时请联系管理员授权。" else "选择一个获准的直播间。"
                         state.text = listOf(staleMessage, hint).filter(String::isNotEmpty).joinToString("\n")
-                    }.onFailure { error ->
-                        if (showRoomError(error)) return@post
+                    }.onFailure {
                         eligible = emptyList()
                         picker.adapter = null
-                        state.text = "无法读取获准直播间，请点击刷新授权。"
+                        state.text = listOf(staleMessage, "无法读取获准直播间，请点击刷新授权。").filter(String::isNotEmpty).joinToString("\n")
                     }
                     showSelection()
+                    render()
                 }
             }
         }
@@ -1869,13 +1924,17 @@ class MainActivity : Activity() {
             }
             dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener { loadEligible() }
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                if (pending || !showingCurrentDialog() || !api.isCurrent(scope)) return@setOnClickListener
                 val roomKey = chosenRoom()?.text("room_key") ?: return@setOnClickListener
                 val label = alias.text.toString().trim().ifEmpty { roomKey }
                 if (label.codePointCount(0, label.length) > 100) {
                     alias.error = "直播间名称最多 100 字"
                     return@setOnClickListener
                 }
-                val signature = "$roomKey:$label"
+                val payload = json("room_key" to roomKey, "label" to label).apply {
+                    if (addAsDefault) put("prefer_as_default", true)
+                }
+                val signature = payload.toString()
                 val key = requestKey?.takeIf { it.signature == signature }?.value
                     ?: UUID.randomUUID().toString().also { requestKey = ActionKey(signature, it) }
                 pending = true
@@ -1885,16 +1944,21 @@ class MainActivity : Activity() {
                 showSelection()
                 jobs.execute {
                     val result = runCatching {
-                        api.call("POST", "rooms", json("room_key" to roomKey, "label" to label), idempotencyKey = key)
+                        api.call("POST", "rooms", payload, idempotencyKey = key, expectedScope = scope)
                     }
                     main.post {
-                        if (isDestroyed || !dialog.isShowing) return@post
+                        if (!showingCurrentDialog()) return@post
+                        val error = result.exceptionOrNull()
+                        if (error != null && showRoomError(error)) return@post
+                        if (!api.isCurrent(scope)) {
+                            dialog.dismiss()
+                            return@post
+                        }
                         pending = false
                         result.onSuccess {
                             dialog.dismiss()
-                            reload()
+                            reload(scope)
                         }.onFailure { error ->
-                            if (showRoomError(error)) return@post
                             dialog.setCancelable(true)
                             dialog.getButton(AlertDialog.BUTTON_NEGATIVE).isEnabled = true
                             if (error is ApiError && error.status in listOf(403, 409)) {
@@ -3243,6 +3307,7 @@ class MainActivity : Activity() {
         config = null
         pendingModelMode = null
         rooms = emptyList()
+        firstRoomAvailable = null
         faqs = emptyList()
         voices = emptyList()
         faqScope = null
@@ -3365,7 +3430,8 @@ class MainActivity : Activity() {
         setOnClickListener { invoke() }
     }
 
-    private data class SharedConfigSnapshot(val settings: ApiReply, val rooms: List<JSONObject>,
+    private data class RoomConfiguration(val settings: ApiReply, val rooms: List<JSONObject>)
+    private data class SharedConfigSnapshot(val roomSetup: RoomConfiguration, val hasUnboundRoom: Boolean?,
                                             val voices: List<JSONObject>, val faqs: List<JSONObject>)
     private class FaqEditor(var publishDenied: Boolean = false) {
         var id = ""

@@ -12,12 +12,12 @@ from .authorization_window import authorization_window
 from .contracts import ApiError, success
 from .db import as_utc, get_db, iso, utc_now
 from .faq_audio import FaqAudio
-from .models import (AuditEvent, Faq, FaqVersion, Installation, Room, RoomGrant, VoiceProfile, WorkspaceSettings,
+from .models import (AuditEvent, Faq, FaqVersion, Installation, Room, RoomGrant, VoiceProfile, Workspace, WorkspaceSettings,
                      active_room_grant_filter, get_active_room_grant)
 from .mutations import idempotent, invalidate_live, require_etag
 from .runtime import SIGNAL_TIMEOUT, lock_installation
 from .runtime_models import DeviceSignal
-from .security import Principal, issue_access, require_android, require_merchant
+from .security import Principal, get_principal, issue_access, require_android, require_merchant
 
 
 router = APIRouter()
@@ -28,6 +28,7 @@ class RoomInput(Input):
     room_key: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_.-]+$")
     label: str = Field(min_length=1, max_length=100)
     authorization_ref: str | None = Field(default=None, max_length=36)
+    prefer_as_default: bool = Field(default=False, strict=True)
 
 
 class SettingsInput(Input):
@@ -115,20 +116,34 @@ def eligible_rooms(request: Request, limit: int = Query(default=50, ge=1, le=100
 def add_room(payload: RoomInput, request: Request, principal: Principal = Depends(require_merchant),
              db: Session = Depends(get_db)):
     def mutate():
-        grant = get_active_room_grant(db, principal.workspace_id, payload.room_key)
+        workspace_id = principal.workspace_id
+        # Match the grant writer's lock order: the idempotency row references the user before the workspace lock.
+        db.scalar(select(Workspace.id).where(Workspace.id == workspace_id).with_for_update(read=True))
+        settings = get_shared(db, workspace_id, lock=True) if payload.prefer_as_default else None
+        db.expire_all()
+        current_actor = require_merchant(get_principal(request, db))
+        grant = get_active_room_grant(db, workspace_id, payload.room_key)
         if not grant or (payload.authorization_ref and grant.id != payload.authorization_ref):
             raise ApiError(403, "room_authorization_required", "房间没有经过该工作区的授权")
-        room = Room(workspace_id=principal.workspace_id, room_key=grant.room_key,
-                    label=payload.label, platform=grant.platform)
+        room = Room(workspace_id=workspace_id, room_key=grant.room_key, label=payload.label, platform=grant.platform)
         try:
             with db.begin_nested():
                 db.add(room)
                 db.flush()
         except IntegrityError as exc:
             raise ApiError(409, "room_already_added", "本工作区已添加此房间") from exc
-        return 201, room_data(room, grant, principal.valid_until), PRIVATE_ROOM_HEADERS
+        now = utc_now()
+        if grant.valid_until is not None and as_utc(grant.valid_until) <= now:
+            raise ApiError(403, "room_authorization_required", "房间没有经过该工作区的授权")
+        if settings is not None and settings.default_room_id is None:
+            settings.default_room_id = room.id
+            settings.revision += 1
+            settings.updated_at = now
+        return 201, room_data(room, grant, current_actor.valid_until), PRIVATE_ROOM_HEADERS
 
-    response = idempotent(request, db, principal, "merchant.add_room", payload.model_dump(), mutate)
+    # A missing or false preference has the same digest as clients before this field existed.
+    excluded = None if payload.prefer_as_default else {"prefer_as_default"}
+    response = idempotent(request, db, principal, "merchant.add_room", payload.model_dump(exclude=excluded), mutate)
     response.headers.update(PRIVATE_ROOM_HEADERS)
     return response
 

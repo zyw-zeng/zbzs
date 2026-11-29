@@ -472,7 +472,7 @@ P50、P95 采用最近秩法。把有效时延从小到大排序，分别读取�
 | `GET/PATCH /settings` | Web 与 Android 商户读取默认房间、默认音色、配置版本及 `reply_model_mode`。模型模式为 `off`、`observe` 或 `assist`。更新只提交修改字段，带 `If-Match`，不匹配返回 `412` 与当前版本 |
 | `GET /rooms/eligible` | Web 与 Android 商户读取当前工作区获准但尚未添加的抖音房间。每项包含 `room_key`、`allow_playback` 和 `valid_until`，有效期为 UTC 截止时刻或空值。用 `limit` 和 `cursor` 分页，响应含 `next_cursor`，审批编号保存在管理员审计中 |
 | `GET /rooms/{room_id}/audio-readiness` | Web 与 Android 商户读取本工作区房间的准备快照。返回 `room_id`、UTC `as_of`、`voice_label` 和 `faq` 与 `narration` 的 `published`／`prepared` 计数。状态为 `available`、`playback_not_authorized` 或 `voice_unavailable`，状态不可用时计数为零占位。响应不可缓存 |
-| `GET/POST /rooms` | 查看当前工作区已添加的房间及授权状态，或按 `room_key` 和 `label` 加入房间。有效授权附带 `allow_playback` 和 `authorization_window`。无有效授权时这两个字段为空。添加时再次查询有效授权。旧客户端可传已有授权记录的内部 ID `authorization_ref` |
+| `GET/POST /rooms` | 查看当前工作区已添加的房间及授权状态，或按 `room_key` 和 `label` 加入房间。有效授权附带 `allow_playback` 和 `authorization_window`。无有效授权时这两个字段为空。添加请求可以传 `prefer_as_default: true`，共享默认房间为空时在同一事务保存默认并更新配置版本。旧客户端可传已有授权记录的内部 ID `authorization_ref` |
 | `POST /rooms/{room_id}/source-check` | Web 和 Android 商户显式检查本工作区已授权房间。请求体为空或 `{}`。授权仅允许观察时也可调用。响应包含 `room_id`、检查结束时间 `as_of`、`observation_seconds`、`source_probe`、`source_observation`，以及可空的 `observation`。响应不可缓存 |
 | `POST /rooms/{room_id}/reply-preview` | Web 和 Android 商户提交 `{text}`，在本工作区且仍获准的房间试算。返回 `room_id`、UTC `as_of`、`allow_playback`、规则结果 `rule` 及模型候选状态 `model`。响应为 `private, no-store` |
 | `POST /rooms/{room_id}/reply-evaluation` | 商户提交 `{cases}`，同一工作区和获准房间。返回 `room_id`、UTC `as_of`、`allow_playback`、`summary` 以及按提交顺序排列的 `results`。响应为 `private, no-store` |
@@ -504,6 +504,8 @@ P50、P95 采用最近秩法。把有效时延从小到大排序，分别读取�
 | `GET /devices/media/{id}?task_id=…` | 设备凭令牌下载任务对应的私有音频。下载前核对设备、工作区、有效租约、任务代次和期限 |
 
 Android 场次读取和控制响应、商户与管理员的单场详情、管理员运行诊断提供可空的 `status_reason_code`。存量场次或没有已知原因时为 `null`，界面使用通用提示。响应只发送已定义的原因码。
+
+商户首次添加房间的操作使用现有幂等键。房间绑定时重新核验工作区的有效授权，设置默认和创建房间一并提交。两端同时添加不同的房间时，先保存的默认值保留，另一个房间仍可以加入。`prefer_as_default` 为 `false` 或省略时仅添加房间，并沿用旧请求的幂等行为。已提交的重试返回原绑定结果。两端随后读取 `/settings` 同步当前默认值及版本。
 
 观众听音的 `result` 为 `audible`、`partial` 或 `not_audible`。可选 `observed_at` 接受带时区且不晚于登记时间的 RFC 3339，缺省时使用服务端 `recorded_at`。`delay_ms` 为实际测得的非负整数毫秒，填写「未听到」时留空。`device_label` 和 `note` 是商户可读字段。历史任务缺派发时间时，可用同一送达设备的有效回执证明曾派发。服务端读取排序以观察时间、登记时间和记录 ID 确定最近一条。
 
