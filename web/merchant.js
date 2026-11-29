@@ -3,6 +3,7 @@ import { audioReadinessPanel } from './audio-readiness.js';
 import { deviceStatusPanel } from './device-status.js';
 import { knowledgePanel } from './knowledge.js';
 import { narrationPanel } from './narration.js';
+import { showReplyPreview } from './reply-preview.js';
 import { showSourceCheck } from './source-check.js';
 import { voicePreview } from './voice-preview.js';
 import { el, button, field, options, heading, panel, table, facts, empty, notice, errorArea, run, datetime, validityDay, pill, showDialog, closeDialog, message, query } from './ui.js';
@@ -155,6 +156,8 @@ export async function renderSettings(container, api, user, signal, faqId) {
   const modelMode = el('select', { name: 'reply_model_mode' }, options(modelModes, settingsValue(settings, 'reply_model_mode')));
   const settingsFields = [];
   const chooseRoom = el('select', { 'aria-label': '按直播间筛选常用回复' });
+  const replyPreview = button('回复试算', () =>
+    showReplyPreview(api, rooms, chooseRoom.value || settings.default_room_id, signal), 'btn-small');
   const roomOptions = () => rooms.filter((room) => room.authorized).map((room) => [room.id, room.label || room.room_key]);
   const knowledge = knowledgePanel(api, () => rooms, () => settings.default_room_id);
   const readiness = audioReadinessPanel(api,
@@ -206,6 +209,7 @@ export async function renderSettings(container, api, user, signal, faqId) {
     const filtered = chooseRoom.value;
     settingRoom.replaceChildren(...options([['', '未设置'], ...roomOptions()], selectedRoom ?? ''));
     chooseRoom.replaceChildren(...options([['', '全部房间'], ...roomOptions()], filtered));
+    replyPreview.disabled = !rooms.some((room) => room.authorized);
     if (rooms.length) {
       roomList.replaceChildren(table(['直播间', '授权', '操作'], rooms.map((room) => [room.label || room.room_key,
         roomAuthorization(room),
@@ -499,7 +503,8 @@ export async function renderSettings(container, api, user, signal, faqId) {
   const modelPanel = panel('模型辅助', '模式仅在获准使用模型的直播间生效。',
     el('div', { class: 'surface-body' }, saveSetting('模型模式', '保存模型模式', modelMode, 'reply_model_mode')));
   const faqPanel = panel('常用回复', '按直播间保存草稿和发布固定问答。', el('div', { class: 'stack' },
-    el('div', { class: 'surface-body' }, field('筛选直播间', chooseRoom)), faqArea), button('新增回复', () => faqEditor(), 'btn-small'));
+    el('div', { class: 'surface-body' }, field('筛选直播间', chooseRoom)), faqArea),
+    el('div', { class: 'actions' }, replyPreview, button('新增回复', () => faqEditor(), 'btn-small')));
   const devicePanel = panel('Android 现场操作', '', el('div', { class: 'surface-body' }, facts([
     ['开场', '在 Android 确认房间并启动助播'], ['USB 音频', '连接设备后在 Android 自检'], ['直播中', '在 Android 暂停、接管或结束助播'],
   ])));

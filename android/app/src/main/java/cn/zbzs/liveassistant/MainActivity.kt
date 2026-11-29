@@ -26,6 +26,7 @@ import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
@@ -50,6 +51,7 @@ import java.time.format.ResolverStyle
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : Activity() {
     private val main = Handler(Looper.getMainLooper())
@@ -116,6 +118,7 @@ class MainActivity : Activity() {
     private var roomDialog: AlertDialog? = null
     private var transferDialog: AlertDialog? = null
     private var passwordDialog: AlertDialog? = null
+    private var replyPreviewDialog: AlertDialog? = null
     @Volatile private var trialAllowed = false
     @Volatile private var voicePreview: VoicePreviewRequest? = null
     private var voicePreviewRoute: AudioDeviceCallback? = null
@@ -253,6 +256,7 @@ class MainActivity : Activity() {
         audioReadinessDialog?.dismiss()
         startReadinessDialog?.dismiss()
         passwordDialog?.dismiss()
+        replyPreviewDialog?.dismiss()
         playbackRequestedAt = null
         cancelVoicePreview("已停止试听。")
         trialAllowed = false
@@ -268,6 +272,7 @@ class MainActivity : Activity() {
         roomDialog?.dismiss()
         transferDialog?.dismiss()
         passwordDialog?.dismiss()
+        replyPreviewDialog?.dismiss()
         cancelVoicePreview()
         jobs.shutdown()
         commentJobs.shutdownNow()
@@ -330,6 +335,7 @@ class MainActivity : Activity() {
                             diagnosticDialog?.dismiss()
                             audioReadinessDialog?.dismiss()
                             startReadinessDialog?.dismiss()
+                            replyPreviewDialog?.dismiss()
                             playbackRequestedAt = null
                         }
                         currentPage = tab
@@ -679,6 +685,7 @@ class MainActivity : Activity() {
                 if (busy || !currentView()) return
                 val chosen = choices.getOrNull(chooseRoom.selectedItemPosition - placeholder.size) ?: return
                 if (chosen.id == faqRoom?.id || authorized.none { it.id == chosen.id }) return
+                replyPreviewDialog?.dismiss()
                 faqRoom = chosen
                 render()
             }
@@ -689,6 +696,9 @@ class MainActivity : Activity() {
 
         val editor = faqEditors.getOrPut(target.id) { FaqEditor() }
         card.description("问答直播间  ${target.label}")
+        if (selection.canPublish) card.action("试算已审回复", false) {
+            if (currentView() && !busy) showReplyPreview(scope, target)
+        }
         if (!selection.canPublish) card.description("该房间授权当前不可用。已保留填写内容，刷新授权后可继续发布。")
         val items = faqs.filter { faqRoomMatches(target.id, it.text("room_id")) }
         val index = items.indexOfFirst { it.text("id") == editor.id }
@@ -1235,6 +1245,116 @@ class MainActivity : Activity() {
             override fun afterTextChanged(value: Editable?) { changed() }
         }
         fields.forEach { it.addTextChangedListener(observer) }
+    }
+
+    private fun showReplyPreview(scope: LoginScope, target: FaqRoomTarget) {
+        val visit = foregroundAuth.foregroundVisit ?: return
+        replyPreviewDialog?.dismiss()
+        val content = linear().apply { setPadding(dp(22), dp(6), dp(22), dp(10)) }
+        content.description("问答直播间  ${target.label}")
+        content.description("按已发布内容试算。此操作不调用模型，也不播放语音。")
+        val question = content.field("测试问题", "", "输入观众可能会问的问题", lines = 3).apply {
+            isSaveEnabled = false
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+            imeOptions = imeOptions or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+        }
+        val outcome = content.description("").apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+        val dialog = AlertDialog.Builder(this).setTitle("试算已审回复")
+            .setView(ScrollView(this).apply { addView(content) })
+            .setPositiveButton("试算", null).setNegativeButton("关闭", null).create()
+        val open = AtomicBoolean(true)
+        val path = "rooms/${URLEncoder.encode(target.id, "UTF-8")}/reply-preview"
+        fun showingTarget() = replyPreviewDialog === dialog && dialog.isShowing && !isDestroyed && loggedIn &&
+            foregroundAuth.foregroundVisit == visit && foregroundAuth.ownsLogin(scope) && currentPage == "回复" &&
+            faqScope === scope && faqRoom?.id == target.id && faqEditors[target.id]?.publishDenied != true &&
+            rooms.any { it.text("id") == target.id }
+
+        observeText(question) { outcome.text = "" }
+        dialog.setOnDismissListener {
+            open.set(false)
+            if (replyPreviewDialog === dialog) replyPreviewDialog = null
+        }
+        dialog.setOnShowListener {
+            val run = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            run.setOnClickListener {
+                if (!showingTarget() || !api.isCurrent(scope)) {
+                    dialog.dismiss()
+                    return@setOnClickListener
+                }
+                val text = replyPreviewQuestion(question.text.toString())
+                if (text == null) {
+                    outcome.setTextColor(ERROR)
+                    outcome.text = "请输入 1 至 400 个有效字符的测试问题。"
+                    return@setOnClickListener
+                }
+                getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(question.windowToken, 0)
+                run.isEnabled = false
+                question.isEnabled = false
+                outcome.setTextColor(MUTED)
+                outcome.text = "正在试算…"
+                commentJobs.execute {
+                    val result = runCatching {
+                        api.call("POST", path, json("text" to text), expectedScope = scope,
+                            canSend = { open.get() && foregroundAuth.foregroundVisit == visit }).data
+                    }
+                    main.post {
+                        if (!showingTarget()) {
+                            if (dialog.isShowing) dialog.dismiss()
+                            return@post
+                        }
+                        val error = result.exceptionOrNull() as? ApiError
+                        if (foregroundAuth.confirmRevocation(scope, error?.status, api.loginScope) && applyForegroundRevocation()) {
+                            return@post
+                        }
+                        if (!api.isCurrent(scope)) {
+                            dialog.dismiss()
+                            return@post
+                        }
+                        run.isEnabled = true
+                        question.isEnabled = true
+                        val preview = result.getOrNull()?.let { replyPreviewText(target.id, it) }
+                        outcome.setTextColor(if (preview == null) ERROR else INK)
+                        outcome.text = preview ?: when {
+                            error?.code == "room_authorization_required" -> "房间授权当前不可用。请核对授权并同步配置后重试。"
+                            error?.status == 404 || error?.status == 405 -> "当前房间或服务端暂不提供试算。请核对房间和服务端版本。"
+                            error?.status == 429 -> "试算较频繁，请稍后重试。"
+                            else -> "暂时无法读取试算结果，请重试。"
+                        }
+                    }
+                }
+            }
+        }
+        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
+        replyPreviewDialog = dialog
+        dialog.show()
+    }
+
+    private fun replyPreviewText(roomId: String, data: JSONObject): String? {
+        val snapshot = replyPreviewSnapshotTime(roomId, data.text("room_id"), data.text("as_of")) ?: return null
+        val allowPlayback = data.opt("allow_playback") as? Boolean ?: return null
+        val rule = data.optJSONObject("rule") ?: return null
+        val action = rule.text("action")
+        val decision = replyPreviewRuleLabel(action, rule.text("reason_code")) ?: return null
+        val answer = if (action == "speak") rule.text("answer").takeIf(String::isNotBlank) ?: return null else null
+        val evidence = if (answer == null) null else {
+            val source = rule.optJSONObject("evidence") ?: return null
+            replyPreviewEvidenceLabel(source.text("type"), source.optInt("revision"),
+                source.text("product"), source.text("topic")) ?: return null
+        }
+        val model = data.optJSONObject("model") ?: return null
+        val offered = model.optJSONArray("candidate_topics") ?: return null
+        if (offered.length() > 8) return null
+        val topics = (0 until offered.length()).map { offered.opt(it) as? String ?: return null }
+        val modelLines = replyPreviewModelLines(model.text("mode"), model.text("status"), topics) ?: return null
+        return buildList {
+            add(decision)
+            if (answer != null) add("已审回复 · $answer")
+            if (evidence != null) add(evidence)
+            diagnosticTime(rule.text("expires_at"))?.let { add("依据到期 · $it") }
+            if (!allowPlayback) add("当前房间授权 · 仅影子观察")
+            addAll(modelLines)
+            diagnosticTime(snapshot.toString())?.let { add("试算时间 · $it") }
+        }.joinToString("\n")
     }
 
     private fun devicePage(page: LinearLayout) {
@@ -3055,6 +3175,7 @@ class MainActivity : Activity() {
 
     private fun signOut() {
         passwordDialog?.dismiss()
+        replyPreviewDialog?.dismiss()
         cancelVoicePreview()
         selectedPreviewVoice = ""
         previousDefaultVoice = ""
