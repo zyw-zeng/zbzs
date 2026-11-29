@@ -113,6 +113,7 @@ class MainActivity : Activity() {
     private var commentsFailed = false
     private var diagnosticDialog: AlertDialog? = null
     private var refreshDiagnosticControls: (() -> Unit)? = null
+    private val listenerWrites = ListenerRegistrationWrites<LoginScope>()
     private var audioReadinessDialog: AlertDialog? = null
     private var providerUsageDialog: AlertDialog? = null
     private var startReadinessDialog: AlertDialog? = null
@@ -2928,7 +2929,7 @@ class MainActivity : Activity() {
         var snapshotScene: DiagnosticSummaryScene? = null
         var selectedEventId = ""
         var selectedTrace: JSONObject? = null
-        var listenerDialog: AlertDialog? = null
+        var listenerDialog: ListenerCheckDialog? = null
         var listenerScene: DiagnosticSummaryScene? = null
         fun scopedScene(): JSONObject? = session?.takeIf {
             diagnosticDialog === dialog && dialog.isShowing && !isDestroyed && loggedIn && currentPage == "直播" &&
@@ -2950,7 +2951,7 @@ class MainActivity : Activity() {
             copyHint.visibility = if (snapshotScene != null && !enabled) View.VISIBLE else View.GONE
             webReport.isEnabled = current != null && foregroundAuth.ownsLogin(scope)
             webReport.text = if (reportTaskId(current) != null) "在网页查看所选任务" else "在网页查看此场次"
-            if (listenerDialog?.isShowing == true && listenerScene != current) listenerDialog?.dismiss()
+            if (listenerDialog?.dialog?.isShowing == true && listenerScene != current) listenerDialog?.close?.invoke()
         }
         copy.setOnClickListener {
             val accepted = snapshotScene ?: return@setOnClickListener
@@ -2971,13 +2972,13 @@ class MainActivity : Activity() {
         }
         listenerChecks.setOnClickListener {
             val scene = currentSummaryScene() ?: return@setOnClickListener
-            val taskId = selectedTrace?.text("task_id")?.let(::diagnosticId).orEmpty()
-            listenerDialog?.dismiss()
+            val taskId = reportTaskId(scene)
+            listenerDialog?.close?.invoke()
             listenerScene = scene
             listenerDialog = showListenerChecks(scene, scope, taskId, ::localDiagnosticScene)
         }
         dialog.setOnDismissListener {
-            listenerDialog?.dismiss()
+            listenerDialog?.close?.invoke()
             if (diagnosticDialog === dialog) {
                 diagnosticDialog = null
                 refreshDiagnosticControls = null
@@ -3051,11 +3052,16 @@ class MainActivity : Activity() {
         dialog.show()
     }
 
-    private fun showListenerChecks(scene: DiagnosticSummaryScene, scope: LoginScope, selectedTaskId: String,
-                                   currentScene: () -> DiagnosticSummaryScene?): AlertDialog {
+    private fun showListenerChecks(scene: DiagnosticSummaryScene, scope: LoginScope, selectedTaskId: String?,
+                                   currentScene: () -> DiagnosticSummaryScene?): ListenerCheckDialog? {
+        val visit = foregroundAuth.foregroundVisit ?: return null
+        val open = AtomicBoolean(true)
+        val path = "reports/sessions/${URLEncoder.encode(scene.id, "UTF-8")}/listener-checks"
+        var registration: AlertDialog? = null
+        var displayedTasks: List<ListenerTaskText>? = null
         val panel = linear().apply { setPadding(dp(22), dp(6), dp(22), dp(10)) }
-        panel.description("设备回执记录终端送音状态。独立观众听音由现场人员核对，商户在网页登记。")
-        val number = panel.field("任务编号", selectedTaskId, "输入本场的任务编号",
+        panel.description("设备回执记录终端送音状态。独立观众听音由现场人员核对后登记。")
+        val number = panel.field("任务编号", selectedTaskId.orEmpty(), "输入本场的任务编号",
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS)
         val specific = panel.action("按编号查询", false) { }
         val recent = panel.action("查看最近任务", false) { }
@@ -3065,33 +3071,44 @@ class MainActivity : Activity() {
             .setView(ScrollView(this).apply { addView(panel) })
             .setPositiveButton("关闭", null).create()
 
-        fun sameScene() = dialog.isShowing && !isDestroyed && currentScene() == scene
-        fun isCurrent() = sameScene() && api.isCurrent(scope) && !api.installationRevoked
-        fun load(taskId: String?) {
+        fun deactivate() {
+            open.set(false)
+            registration?.dismiss()
+        }
+        fun close() {
+            deactivate()
+            dialog.dismiss()
+        }
+        fun canSend() = open.get() && foregroundAuth.foregroundVisit == visit
+        fun sameScene() = canSend() && dialog.isShowing && !isDestroyed && currentScene() == scene
+        fun isCurrent() = sameScene() && foregroundAuth.ownsLogin(scope) && api.isCurrent(scope) && !api.installationRevoked
+        fun load(taskId: String?, afterSave: Boolean = false) {
             if (!isCurrent()) {
-                dialog.dismiss()
+                close()
                 return
             }
+            displayedTasks = null
             specific.isEnabled = false
             recent.isEnabled = false
             number.isEnabled = false
             body.removeAllViews()
-            body.description("正在读取听音记录…")
+            body.description(if (afterSave) "听音已登记，正在刷新此任务…" else "正在读取听音记录…")
             val filter = taskId?.let { "?task_id=${URLEncoder.encode(it, "UTF-8")}" }.orEmpty()
-            val path = "reports/sessions/${URLEncoder.encode(scene.id, "UTF-8")}/listener-checks$filter"
             commentJobs.execute {
-                val result = runCatching { api.call("GET", path, expectedScope = scope).data }
+                val result = runCatching {
+                    api.call("GET", path + filter, expectedScope = scope, canSend = ::canSend).data
+                }
                 main.post {
                     val error = result.exceptionOrNull() as? ApiError
                     if (sameScene() && (api.isCurrent(scope) || api.user == null) && error != null &&
                         (error.status == 401 || error.status == 403 && !api.hasCredentials)) {
-                        dialog.dismiss()
+                        close()
                         handleError(ApiError(error.status, listenerCheckReadError(401, "")))
                         render()
                         return@post
                     }
                     if (!isCurrent()) {
-                        if (dialog.isShowing) dialog.dismiss()
+                        if (dialog.isShowing) close()
                         return@post
                     }
                     specific.isEnabled = true
@@ -3103,9 +3120,12 @@ class MainActivity : Activity() {
                     val tasks = snapshot?.optJSONArray("items")?.let(::listenerTasks)
                         ?.takeIf { taskId == null || it.singleOrNull()?.taskId == taskId }
                     if (asOf == null || tasks == null) {
+                        if (afterSave) body.description("听音已登记。此任务暂未刷新，请按编号重新查询。")
                         body.description(listenerCheckReadError(error?.status, error?.code.orEmpty())).setTextColor(ERROR)
                         return@post
                     }
+                    displayedTasks = tasks
+                    if (afterSave) body.description("听音已登记。")
                     val source = if (scene.source == "fixture") "本地联调" else "抖音评论源"
                     body.description("$source · 快照时间 $asOf")
                     if (tasks.isEmpty()) body.description("本场暂无可查询的已派发任务。")
@@ -3113,6 +3133,15 @@ class MainActivity : Activity() {
                         body.heading(task.heading, 16)
                         body.description("任务编号  ${task.taskId}").setTextIsSelectable(true)
                         task.lines.forEach { body.description(it) }
+                        body.action("登记听音", false) {
+                            if (!isCurrent() || displayedTasks !== tasks || registration?.isShowing == true) return@action
+                            registration = showListenerRegistration(scene.id, task.taskId, scope, path, ::canSend,
+                                { sameScene() && displayedTasks === tasks }) {
+                                if (!isCurrent()) return@showListenerRegistration
+                                number.setText(task.taskId)
+                                load(task.taskId, afterSave = true)
+                            }
+                        }
                     }
                 }
             }
@@ -3126,7 +3155,117 @@ class MainActivity : Activity() {
             } else load(id)
         }
         recent.setOnClickListener { load(null) }
-        dialog.setOnShowListener { load(null) }
+        dialog.setOnDismissListener { deactivate() }
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { close() }
+            load(selectedTaskId)
+        }
+        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
+        dialog.show()
+        return ListenerCheckDialog(dialog, ::close)
+    }
+
+    private fun showListenerRegistration(
+        sceneId: String, taskId: String, scope: LoginScope, path: String, parentOpen: () -> Boolean,
+        parentShowing: () -> Boolean, onSaved: () -> Unit,
+    ): AlertDialog {
+        val open = AtomicBoolean(true)
+        val zone = ZoneId.systemDefault()
+        val panel = linear().apply { setPadding(dp(22), dp(6), dp(22), dp(10)) }
+        panel.description("任务编号  $taskId").setTextIsSelectable(true)
+        val status = panel.description("").apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+        val resultCodes = listOf("") + listenerResults.keys
+        val result = panel.selector(listOf("请选择听音结果") + listenerResults.values, 0)
+        val time = panel.field("观察时间（选填 · 手机时区 ${zone.id}）", "", "YYYY-MM-DD HH:mm · 留空用服务端时间")
+        val delay = panel.field("实测延迟（选填 · 毫秒）", "", "仅在听到时填写", InputType.TYPE_CLASS_NUMBER)
+        val label = panel.field("收听设备说明（选填）", "", "最多 64 字")
+        val note = panel.field("备注（选填）", "", "最多 240 字", lines = 2)
+        val fields = listOf(time, delay, label, note)
+        fields.forEach {
+            it.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+            it.isSaveEnabled = false
+        }
+        val dialog = AlertDialog.Builder(this).setTitle("登记独立观众听音")
+            .setView(ScrollView(this).apply { addView(panel) })
+            .setNegativeButton("取消", null).setPositiveButton("保存登记", null).create()
+        fun canSend() = open.get() && parentOpen()
+        fun showing() = canSend() && dialog.isShowing && parentShowing()
+        fun current() = showing() && api.isCurrent(scope) && foregroundAuth.ownsLogin(scope) && !api.installationRevoked
+        fun feedback(message: String, error: Boolean = true) {
+            status.text = message
+            status.setTextColor(if (error) ERROR else MUTED)
+        }
+        var sending = false
+        fun selectedResult() = resultCodes.getOrNull(result.selectedItemPosition).orEmpty()
+        fun updateDelay() {
+            delay.isEnabled = !sending && selectedResult() in listOf("audible", "partial")
+        }
+        result.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) = updateDelay()
+            override fun onNothingSelected(parent: AdapterView<*>?) = updateDelay()
+        }
+        dialog.setOnDismissListener { open.set(false) }
+        dialog.setOnShowListener {
+            val save = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
+                open.set(false)
+                dialog.dismiss()
+            }
+            updateDelay()
+            fun setSending(value: Boolean) {
+                sending = value
+                save.isEnabled = !value
+                result.isEnabled = !value
+                fields.forEach { it.isEnabled = !value }
+                updateDelay()
+            }
+            save.setOnClickListener {
+                if (sending || !current()) return@setOnClickListener
+                val payload = try {
+                    normalizeListenerRegistration(taskId, selectedResult(), time.text.toString(), delay.text.toString(),
+                        label.text.toString(), note.text.toString(), zone)
+                } catch (error: IllegalArgumentException) {
+                    feedback(error.message ?: "请核对听音登记内容。")
+                    return@setOnClickListener
+                }
+                val attempt = listenerWrites.begin(scope, sceneId, payload) ?: run {
+                    feedback("上一笔听音登记正在提交，请稍后保存。")
+                    return@setOnClickListener
+                }
+                setSending(true)
+                feedback("正在保存听音登记…", error = false)
+                commentJobs.execute {
+                    val response = runCatching {
+                        api.call("POST", path, json("task_id" to payload.taskId, "result" to payload.result,
+                            "observed_at" to payload.observedAt, "delay_ms" to payload.delayMs,
+                            "device_label" to payload.deviceLabel, "note" to payload.note),
+                            idempotencyKey = attempt.key, expectedScope = scope, canSend = ::canSend).data
+                    }
+                    main.post {
+                        val error = response.exceptionOrNull() as? ApiError
+                        val visible = current()
+                        val confirmed = visible && response.getOrNull()?.let {
+                            it.has("delay_ms") && listenerRegistrationConfirmed(payload,
+                                it.opt("delay_ms").takeUnless { value -> value === JSONObject.NULL }, it::text)
+                        } == true
+                        listenerWrites.finish(attempt, confirmed, error?.status == 409 && error.code == "idempotency_conflict")
+                        if (showing() && foregroundAuth.confirmRevocation(scope, error?.status, api.loginScope)) {
+                            applyForegroundRevocation()
+                            return@post
+                        }
+                        if (!visible) return@post
+                        if (confirmed) {
+                            open.set(false)
+                            dialog.dismiss()
+                            onSaved()
+                        } else {
+                            setSending(false)
+                            feedback(listenerCheckWriteError(error?.status, error?.code.orEmpty()))
+                        }
+                    }
+                }
+            }
+        }
         dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
         dialog.show()
         return dialog
@@ -3137,7 +3276,7 @@ class MainActivity : Activity() {
         val observed = when (val unloaded = item.opt("latest_check")) {
             null, JSONObject.NULL -> null
             is JSONObject -> ListenerObservation(unloaded.text("result"), unloaded.text("observed_at"),
-                unloaded.optInt("delay_ms", -1).takeIf { it >= 0 })
+                unloaded.optInt("delay_ms", -1).takeIf { it >= 0 }, unloaded.text("device_label"), unloaded.text("note"))
             else -> return null
         }
         val terminal = item.optJSONObject("device_terminal_receipt")?.let {
@@ -3637,6 +3776,7 @@ class MainActivity : Activity() {
         transferDialog?.dismiss()
         loggedIn = false
         foregroundAuth.useLogin(null)
+        listenerWrites.clear()
         checkedQualification = null
         passwordValue = ""
         deviceId = ""
@@ -3806,6 +3946,7 @@ class MainActivity : Activity() {
         }
     }
     private data class ActionKey(val signature: String, val value: String)
+    private data class ListenerCheckDialog(val dialog: AlertDialog, val close: () -> Unit)
     private data class PasswordChangeAttempt(val failure: PasswordChangeFailure?, val loginEnded: Boolean)
     private data class VoicePreviewRequest(val voiceId: String, val userId: String, val workspaceId: String, val origin: String,
                                            val output: Int, val input: Int?, val stopVersion: Int) {

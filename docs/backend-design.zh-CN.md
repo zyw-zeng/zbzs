@@ -460,7 +460,7 @@ Android 在有效 USB 路由上检查 `AudioTrack` 播放头。播放头走过�
 
 P50、P95 采用最近秩法。把有效时延从小到大排序，分别读取从 1 开始的第 `ceil(0.50 × n)`、`ceil(0.95 × n)` 项。零样本的分位数为空，实际零毫秒可作为样本。单场诊断和 Web 总览使用同一口径，整场统计覆盖所有符合条件的任务。独立观众端听音单独在现场登记。
 
-商户在 Web 单场明细的「独立观众听音」登记实际听音结果。每次登记关联一个已下发的回复或讲解任务，允许补录观察时间、实测延迟、收听设备说明和备注。同一任务可追加记录，显示最近观察和记录数。设备完成回执属于设备消息，已播答复和设备时延继续以设备回执计算。管理员查看任务、结论、时间和记录数。Android 场次诊断可读取本工作区记录，并按选中的任务编号查找。
+商户可在 Web 单场明细的「独立观众听音」或 Android 场次诊断的「观众端听音记录」登记实际结果。每次登记关联本工作区已下发的回复或讲解任务，允许补录观察时间、实测延迟、收听设备说明和备注。同一任务可追加记录，两端显示最近观察和记录数。管理员查看任务、结论、时间和记录数。已播答复和设备时延来自设备回执。
 
 看板通过一次聚合请求读取汇总、趋势、异常、时延、评论处理结果与首批场次。服务端生成同一个 `as_of` 和业务日区间，在一致读事务内完成权限校验及聚合。场次开场时间、有效完成回执和异常事件都受此时点限制。跨午夜完成的回复沿用场次开场日。刷新重新取时点并纳入迟到回执，设备在线等当前状态按快照时间标注。
 
@@ -554,7 +554,7 @@ P50、P95 采用最近秩法。把有效时延从小到大排序，分别读取�
 | `GET /reports/sessions/{id}/comment-review` | 本工作区的商户读取本场漏答，默认 20 条，每页最多 50 条。返回场次和房间 ID、`items` 与 `next_cursor`，正文清理后为 `null`。按接收时间和事件 ID 倒序，签名游标绑定账号、工作区、场次和来源，并保留首次查询的接收时间上界。响应为 `private, no-store` |
 | `GET /reports/dashboard` | 商户读取本工作区一致时点的看板，支持 `room_id`、`range_days` 和 `limit`。用原筛选条件和 `cursor` 读取下一批场次 |
 | `GET /reports/diagnostic-sessions` | 商户读取本工作区的观察与未开场记录，按 `room_id` 和 `range_days` 筛选。响应包含 `as_of`、业务日期范围、`items` 和 `next_cursor`，不可缓存。单场列表项提供 `comment_count`、`last_comment_at` 及当前场次状态，评论正文通过商户单场详情读取 |
-| `GET/POST /reports/sessions/{id}/listener-checks` | 商户读取或登记本场独立观众听音。GET 默认返回最近 20 个已下发任务，可用 `task_id` 定位旧任务，包含 `device_terminal_receipt`、`device_completed_at`、`latest_check` 和 `check_count`。POST 携带 `Idempotency-Key`，提交任务和实际听音结论，重复发送同一请求返回原记录 |
+| `GET/POST /reports/sessions/{id}/listener-checks` | 商户 Web 和 Android 读取或登记本场独立观众听音。GET 默认返回最近 20 个已下发任务，可用 `task_id` 定位旧任务，包含 `device_terminal_receipt`、`device_completed_at`、`latest_check` 和 `check_count`。POST 携带 `Idempotency-Key`，提交任务和实际听音结论，重复发送同一请求返回原记录 |
 | `GET /reports/sessions/{id}/tasks/{task_id}/evidence` | 商户按编号读取本工作区单个已下发回复或讲解任务的验收快照。未知、跨场次、跨工作区及尚未下发的任务返回 `404` |
 | `GET /reports/device-status` | 商户读取当前工作区 `online_devices`、`usb_ready_devices`、`latest_online_at` 和 `as_of`。快照独立于日期和房间筛选。没有在线设备时 `latest_online_at` 为空 |
 | `POST /app/installations` | Android 登录后按工作区和安装标识幂等登记并获取独立设备身份。登记设备后仍须取得场次短期播放租约 |
@@ -579,6 +579,8 @@ Android 场次读取和控制响应、商户与管理员的单场详情、管理
 商户首次添加房间的操作使用现有幂等键。房间绑定时重新核验工作区的有效授权，设置默认和创建房间一并提交。两端同时添加不同的房间时，先保存的默认值保留，另一个房间仍可以加入。`prefer_as_default` 为 `false` 或省略时仅添加房间，并沿用旧请求的幂等行为。已提交的重试返回原绑定结果。两端随后读取 `/settings` 同步当前默认值及版本。
 
 观众听音的 `result` 为 `audible`、`partial` 或 `not_audible`。可选 `observed_at` 接受带时区且不晚于登记时间的 RFC 3339，缺省时使用服务端 `recorded_at`。`delay_ms` 为实际测得的非负整数毫秒，填写「未听到」时留空。`device_label` 和 `note` 是商户可读字段。历史任务缺派发时间时，可用同一送达设备的有效回执证明曾派发。服务端读取排序以观察时间、登记时间和记录 ID 确定最近一条。
+
+Android 使用商户登录会话提交登记。观察时间表单按手机时区转换为带时区的时间戳。提交前后的作用域包含登录、场次和当前页面。提交结果不明确时，同一 Activity 和登录内用同一请求编号重试原内容。确认保存后按原任务编号刷新听音列表，刷新失败可重新查询。
 
 单任务证据使用 `Cache-Control: private, no-store`。两类账号从同一套只读查询获得版本 `schema_version=1` 及 UTC `as_of`。任务按精确编号查找，包括已经离开最近列表和设备交接前的历史任务。Web 在用户主动点击时将响应保存为 JSON，服务端按请求生成快照。
 

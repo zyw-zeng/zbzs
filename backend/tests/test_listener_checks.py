@@ -17,7 +17,7 @@ def test_listener_checks_preserve_independent_observations_and_device_receipts(r
     client = real_source_client
     admin = login(client, "platform-admin", "local-worker-admin-only", "web")
     _, web, android, room = open_room(client, admin, "listener-merchant")
-    _, outsider, other_android, other_room = open_room(client, admin, "listener-other")
+    _, _, other_android, other_room = open_room(client, admin, "listener-other")
     state = client.app.state
     sessions = state.session_factory
     now = utc_now()
@@ -72,27 +72,41 @@ def test_listener_checks_preserve_independent_observations_and_device_receipts(r
     assert baseline == 2
 
     submitted = {
-        "task_id": reply_id, "result": "not_audible", "observed_at": (now - timedelta(minutes=10)).isoformat(),
+        "task_id": reply_id, "result": "partial", "observed_at": (now - timedelta(minutes=10)).isoformat(),
+        "delay_ms": 1250,
         "device_label": "private-listener-device", "note": "private-listener-description",
     }
-    assert send(client, "POST", path, outsider, submitted).status_code == 404
+    device_token = data(send(client, "POST", f"/app/installations/{device}/token", android))["device_token"]
+    wrong_audience = send(client, "POST", path, device_token, submitted)
+    assert wrong_audience.status_code == 401 and wrong_audience.json()["error"]["code"] == "invalid_audience"
+    assert send(client, "POST", path, other_android, submitted).status_code == 404
     assert send(client, "POST", path, admin, submitted).status_code == 403
-    assert send(client, "POST", path, web, {**submitted, "task_id": foreign_id}).status_code == 404
-    assert send(client, "POST", path, web, {**submitted, "task_id": queued_id}).status_code in (404, 409)
-    assert send(client, "POST", path, web, {**submitted, "delay_ms": 1}).status_code == 422
+    assert send(client, "POST", path, android, {**submitted, "task_id": foreign_id}).status_code == 404
+    queued_attempt = send(client, "POST", path, android, {**submitted, "task_id": queued_id})
+    assert queued_attempt.status_code == 409 and queued_attempt.json()["error"]["code"] == "task_not_dispatched"
+    assert send(client, "POST", path, web, {**submitted, "result": "not_audible"}).status_code == 422
     assert send(client, "POST", path, web, {**submitted, "observed_at": (now + timedelta(days=1)).isoformat()}).status_code == 422
     assert send(client, "GET", admin_path, web).status_code == 403
 
-    response = send(client, "POST", path, web, submitted, key="observed-listener")
+    response = send(client, "POST", path, android, submitted, key="observed-listener")
     created = data(response, 201)
-    assert created["task_id"] == reply_id and created["result"] == "not_audible"
-    assert created["delay_ms"] is None
+    assert created["task_id"] == reply_id and created["result"] == "partial"
+    assert created["delay_ms"] == submitted["delay_ms"]
     assert datetime.fromisoformat(created["observed_at"]) == datetime.fromisoformat(submitted["observed_at"])
-    assert "private-listener" not in response.text
-    replay = send(client, "POST", path, web, submitted, key="observed-listener")
+    assert response.headers["Cache-Control"] == "private, no-store" and "private-listener" not in response.text
+    replay = send(client, "POST", path, android, submitted, key="observed-listener")
     assert data(replay, 201) == created and replay.headers["Idempotency-Replayed"] == "true"
     assert replay.headers["Cache-Control"] == "private, no-store"
-    assert send(client, "POST", path, web, {**submitted, "result": "audible"}, key="observed-listener").status_code == 409
+    assert send(client, "POST", path, android, {**submitted, "result": "audible"}, key="observed-listener").status_code == 409
+
+    web_item, = data(send(client, "GET", f"{path}?task_id={reply_id}", web))["items"]
+    admin_view = send(client, "GET", f"{admin_path}?task_id={reply_id}", admin)
+    admin_item, = data(admin_view)["items"]
+    observation = {field: value for field, value in created.items() if field != "task_id"}
+    assert web_item["latest_check"] == {**observation, "device_label": submitted["device_label"], "note": submitted["note"]}
+    assert admin_item["latest_check"] == observation and "private-listener" not in admin_view.text
+    assert web_item["check_count"] == admin_item["check_count"] == 1
+    assert web_item["device_terminal_receipt"] == admin_item["device_terminal_receipt"] == by_id[reply_id]["device_terminal_receipt"]
 
     corrected = data(send(client, "POST", path, web, {"task_id": reply_id, "result": "partial", "delay_ms": 0}), 201)
     assert corrected["observed_at"] == corrected["recorded_at"] and corrected["delay_ms"] == 0
@@ -101,6 +115,7 @@ def test_listener_checks_preserve_independent_observations_and_device_receipts(r
     reply_result, = data(send(client, "GET", f"{path}?task_id={reply_id}", web))["items"]
     assert reply_result["check_count"] == 2 and reply_result["latest_check"]["id"] == corrected["id"]
     assert reply_result["device_completed_at"] == by_id[reply_id]["device_completed_at"]
+    assert reply_result["device_terminal_receipt"] == by_id[reply_id]["device_terminal_receipt"]
     narration_result, = data(send(client, "GET", f"{path}?task_id={narration_id}", android))["items"]
     assert narration_result["latest_check"]["id"] == narration_check["id"] and narration_result["device_completed_at"] is None
     assert narration_result["latest_check"]["note"] == submitted["note"]
