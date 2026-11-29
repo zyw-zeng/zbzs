@@ -119,6 +119,8 @@ class MainActivity : Activity() {
     private var voicePreviewButton: Button? = null
     private var voicePreviewStop: Button? = null
     private val foregroundAuth = ForegroundAuthChecks<LoginScope>()
+    private var checkedQualification: Pair<LoginScope, String>? = null
+    private var qualificationStatus: TextView? = null
     private var refreshingSession = false
 
     private val statusPoll = object : Runnable {
@@ -183,12 +185,18 @@ class MainActivity : Activity() {
     private fun checkIdleForegroundLogin(scope: LoginScope?, scenePolling: Boolean) {
         val probe = foregroundAuth.beginIdle(SystemClock.elapsedRealtime(), scope, busy, scenePolling) ?: return
         commentJobs.execute {
-            val failure = if (foregroundAuth.canSend(probe) && api.isCurrent(probe.scope)) runCatching {
+            val result = if (foregroundAuth.canSend(probe) && api.isCurrent(probe.scope)) runCatching {
                 api.checkForegroundLogin(probe.scope) { foregroundAuth.canSend(probe) }
-            }.exceptionOrNull() as? ApiError else null
+            } else null
             main.post {
                 if (isDestroyed) return@post
-                foregroundAuth.finishIdle(probe, failure?.status, api.loginScope)
+                val failure = result?.exceptionOrNull() as? ApiError
+                val canUseAccount = foregroundAuth.finishIdle(probe, failure?.status, api.loginScope)
+                val account = result?.getOrNull()
+                if (canUseAccount && account != null && api.isCurrent(probe.scope)) {
+                    checkedQualification = probe.scope to account.qualificationText()
+                    updateQualificationStatus()
+                }
                 applyForegroundRevocation()
             }
         }
@@ -282,6 +290,7 @@ class MainActivity : Activity() {
         voicePreviewStatus = null
         voicePreviewButton = null
         voicePreviewStop = null
+        qualificationStatus = null
         val signedIn = loggedIn
         if (signedIn) {
             when (currentPage) {
@@ -1195,8 +1204,8 @@ class MainActivity : Activity() {
         page.card().apply {
             heading(api.user?.text("workspace_name").orEmpty().ifEmpty { "我的工作区" }, 18)
             description("账号  " + api.user?.text("username").orEmpty())
-            val until = api.user?.text("valid_until").orEmpty()
-            if (until.isNotEmpty()) description("资格截止  $until")
+            qualificationStatus = description("").apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+            updateQualificationStatus()
             description("服务地址  ${api.origin}")
             description("共享配置版本  ${config?.data?.text("revision").orEmpty().ifEmpty { "待同步" }}")
             action("同步配置", false) { reload() }
@@ -1212,6 +1221,15 @@ class MainActivity : Activity() {
                 }
             }
         }
+    }
+
+    private fun JSONObject?.qualificationText(): String =
+        accountQualificationText(this?.text("status").orEmpty(), this?.text("valid_until").orEmpty())
+
+    private fun updateQualificationStatus() {
+        val status = qualificationStatus ?: return
+        val label = checkedQualification?.takeIf { api.isCurrent(it.first) }?.second ?: api.user.qualificationText()
+        if (status.text != label) status.text = label
     }
 
     private fun openLive() {
@@ -2684,6 +2702,7 @@ class MainActivity : Activity() {
         transferDialog?.dismiss()
         loggedIn = false
         foregroundAuth.useLogin(null)
+        checkedQualification = null
         passwordValue = ""
         deviceId = ""
         session = null

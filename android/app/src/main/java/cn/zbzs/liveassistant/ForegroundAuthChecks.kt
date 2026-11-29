@@ -46,10 +46,11 @@ internal class ForegroundAuthChecks<Scope : Any> {
         if (login === scope && foregroundVisit == visit) latestCheckAt = now
     }
 
-    fun finishIdle(probe: Probe<Scope>, status: Int?, apiScope: Scope?) {
-        if (idleProbe !== probe) return
+    fun finishIdle(probe: Probe<Scope>, status: Int?, apiScope: Scope?): Boolean {
+        if (idleProbe !== probe) return false
         idleProbe = null
         confirmRevocation(probe.scope, status, apiScope)
+        return status == null && !revoked && canSend(probe) && login === probe.scope && apiScope === probe.scope
     }
 
     fun confirmRevocation(scope: Scope, status: Int?, apiScope: Scope?): Boolean {

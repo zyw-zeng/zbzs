@@ -47,38 +47,112 @@ function showCreate(api, refresh) {
   showDialog('创建用户', form);
 }
 
-export function renderUsers(container, api) {
-  const search = el('input', { type: 'search', maxlength: '100', placeholder: '登录账号或商户名称', name: 'q' });
-  const status = el('select', { name: 'status' }, options([['', '全部状态'], ['active', '有效'], ['expired', '已到期'], ['disabled', '已停用']], ''));
+const userStatuses = [['', '全部状态'], ['due_soon', '14 天内待续期'], ['active', '有效'], ['expired', '已到期'], ['disabled', '已停用']];
+
+function userListFilters(search) {
+  const status = search.get('status');
+  return {
+    q: (search.get('q') || '').trim().slice(0, 100),
+    status: userStatuses.some(([value]) => value === status) ? status : '',
+    user_id: search.get('user_id') || '',
+  };
+}
+
+export function renderUsers(container, api, routeSearch, signal) {
+  let variant = userListFilters(routeSearch);
+  const search = el('input', { type: 'search', maxlength: '100', placeholder: '登录账号或商户名称', name: 'q', value: variant.q });
+  const status = el('select', { name: 'status' }, options(userStatuses, variant.status));
   const submit = submitButton('查询');
   const form = el('form', { class: 'toolbar surface-body' }, field('搜索用户', search), field('资格状态', status), submit);
+  const scopeName = el('span', { class: 'muted' });
+  const scope = el('div', { class: 'actions surface-body', hidden: true }, scopeName,
+    button('清除商户筛选', () => apply(''), 'btn-small'));
   const results = el('div');
-  let request = 0;
+  const footer = el('div', { class: 'pager', hidden: true });
+  const feedback = errorArea();
+  let request;
   let rows = [];
-  let variant = { q: '', status: '' };
+  let moreButton;
+
+  function drawScope(merchant) {
+    scope.hidden = !variant.user_id;
+    scopeName.textContent = merchant ? `商户范围：${merchant}` : '仅所选商户';
+  }
+
+  function apply(userId) {
+    variant = { q: search.value.trim(), status: status.value, user_id: userId };
+    history.replaceState(null, '', `#/admin/users${query(variant)}`);
+    drawScope();
+    load();
+  }
 
   async function load(cursor) {
-    const current = ++request;
-    results.replaceChildren(empty('正在读取用户…'));
+    if (signal.aborted || (cursor && request)) return;
+    request?.abort();
+    const controller = new AbortController();
+    request = controller;
+    const current = () => request === controller && !signal.aborted && container.isConnected;
+    const startingCount = rows.length;
+    const pageButton = moreButton;
+    const wasFocused = cursor && document.activeElement === pageButton;
+    feedback.hidden = true;
+    results.setAttribute('aria-busy', 'true');
+    if (cursor && pageButton) {
+      pageButton.disabled = true;
+      pageButton.textContent = '正在加载…';
+    }
+    if (!cursor) {
+      rows = [];
+      moreButton = null;
+      footer.replaceChildren();
+      footer.hidden = true;
+      results.replaceChildren(empty('正在读取用户…'));
+    }
     try {
-      const { data } = await api(`/admin/users${query({ ...variant, cursor, limit: 25 })}`);
-      if (current !== request) return;
+      const { data } = await api(`/admin/users${query({ ...variant, cursor, limit: 25 })}`, { signal: controller.signal });
+      if (!current()) return;
+      const keepFocus = wasFocused && (document.activeElement === pageButton || document.activeElement === document.body);
       rows = cursor ? [...rows, ...data.items] : data.items;
+      moreButton = null;
+      footer.replaceChildren();
+      footer.hidden = !data.next_cursor;
+      if (variant.user_id) drawScope(rows[0]?.workspace_name || rows[0]?.username);
       if (!rows.length) { results.replaceChildren(empty('没有符合条件的用户。')); return; }
       results.replaceChildren(table(['登录账号', '商户', '有效期', '状态', '最近活动', '操作'], rows.map((user) => [
         user.username, user.workspace_name, validityDay(user.valid_until) || '—', pill(user.status), datetime(user.last_activity_at),
-        el('a', { href: `#/admin/users/${encodeURIComponent(user.id)}` }, '查看详情'),
+        el('a', { href: `#/admin/users/${encodeURIComponent(user.id)}${query(variant)}` }, '查看详情'),
       ])));
-      if (data.next_cursor) results.append(el('div', { class: 'pager' }, button('加载更多', () => load(data.next_cursor), 'btn-small')));
+      if (data.next_cursor) {
+        moreButton = button('加载更多', () => load(data.next_cursor), 'btn-small');
+        footer.append(moreButton);
+      }
+      if (keepFocus) results.querySelectorAll('tbody a')[startingCount]?.focus();
     } catch (error) {
-      if (current !== request || error.name === 'AbortError') return;
-      results.replaceChildren(notice(message(error), 'inline-error'), button('重试', () => load(cursor)));
+      if (!current() || error.name === 'AbortError') return;
+      feedback.textContent = message(error);
+      feedback.hidden = false;
+      if (!cursor) {
+        results.replaceChildren();
+        footer.replaceChildren(button('重试', () => load(), 'btn-small'));
+        footer.hidden = false;
+      }
+    } finally {
+      if (current()) {
+        request = null;
+        results.removeAttribute('aria-busy');
+        if (moreButton) {
+          moreButton.disabled = false;
+          moreButton.textContent = '加载更多';
+        }
+      }
     }
   }
 
-  form.addEventListener('submit', (event) => { event.preventDefault(); variant = { q: search.value.trim(), status: status.value }; load(); });
+  form.addEventListener('submit', (event) => { event.preventDefault(); apply(variant.user_id); });
+  signal.addEventListener('abort', () => request?.abort(), { once: true });
+  drawScope();
   container.replaceChildren(heading('用户管理', '开通商户并管理账号资格。', button('创建用户', () => showCreate(api, () => load()), 'btn-primary')),
-    el('section', { class: 'surface' }, form, results));
+    el('section', { class: 'surface' }, form, scope, results, feedback, footer));
   return load();
 }
 
@@ -101,8 +175,9 @@ function auditDetail(event) {
   return [...notes, event.reason].filter(Boolean).join(' · ') || null;
 }
 
-export async function renderUser(container, api, id) {
+export async function renderUser(container, api, id, routeSearch) {
   const path = `/admin/users/${encodeURIComponent(id)}`;
+  const returnHref = `#/admin/users${query(userListFilters(routeSearch))}`;
   const result = await api(path);
   let account = result.data;
   let auditRows = [];
@@ -191,7 +266,7 @@ export async function renderUser(container, api, id) {
 
   function drawAccount() {
     const isDisabled = account.status === 'disabled';
-    accountArea.replaceChildren(heading(account.workspace_name || account.username, '商户账号详情', el('a', { href: '#/admin/users', class: 'btn' }, '返回用户管理')),
+    accountArea.replaceChildren(heading(account.workspace_name || account.username, '商户账号详情', el('a', { href: returnHref, class: 'btn' }, '返回用户管理')),
       panel('账号资格', '', el('div', { class: 'surface-body stack' }, facts([
         ['登录账号', account.username], ['账号状态', pill(account.status)], ['服务有效期', validityDay(account.valid_until) || '—'], ['最近活动', datetime(account.last_activity_at)],
       ]), el('div', { class: 'actions' }, button('修改有效期', changeExpiry),

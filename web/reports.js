@@ -342,7 +342,7 @@ export async function renderReports(container, api, mode, { overview = false, us
     return { range_days: range.value, [admin ? 'user_id' : 'room_id']: scope.disabled ? selectedUser : scope.value };
   }
 
-  function drawSummary(data) {
+  function drawSummary(data, selection) {
     const accounts = data.account_status || {};
     const indicators = admin && overview
       ? [['当前有效用户', accounts.active], ['活跃商户', data.active_users], ['助播场次', data.session_count], ['异常场次', data.incident_session_count]]
@@ -351,10 +351,15 @@ export async function renderReports(container, api, mode, { overview = false, us
       : [['助播场次', data.session_count], ['已播答复', data.reply_count], ['异常场次', data.incident_session_count], ['异常次数', data.incident_count]];
     metrics.replaceChildren(...indicators.map(([label, value]) => metric(label, value)));
     if (admin && overview) {
+      const renewalFocused = recentStatus.contains(document.activeElement);
+      const dueSoon = number(accounts.due_soon);
+      const renewal = el('a', { href: `#/admin/users${query({ status: 'due_soon', user_id: selection.user_id })}`,
+        'aria-label': `查看 14 天内待续期用户，共 ${dueSoon} 位` }, dueSoon);
       recentStatus.replaceChildren(el('div', { class: 'surface-body' }, facts([
-        ['14 天内待续期', number(accounts.due_soon)], ['已过期', number(accounts.expired)], ['已停用', number(accounts.disabled)],
+        ['14 天内待续期', renewal], ['已过期', number(accounts.expired)], ['已停用', number(accounts.disabled)],
         ['正在助播', number(data.active_sessions)], ['在线设备', number(data.online_devices)], ['快照时间', datetime(data.as_of)],
       ])));
+      if (renewalFocused) renewal.focus({ preventScroll: true });
     }
     if (data.window_start && data.window_end) {
       const label = `统计日期 ${businessDay(data.window_start)} 至 ${validityDay(data.window_end)}`;
@@ -468,7 +473,7 @@ export async function renderReports(container, api, mode, { overview = false, us
             && (!Array.isArray(data.trends?.items) || !Array.isArray(data.exceptions?.items) || !data.playback_latency))) {
             throw new Error('报表返回的数据不完整。');
           }
-          drawSummary({ ...data.summary, as_of: data.as_of, window_start: data.window_start, window_end: data.window_end });
+          drawSummary({ ...data.summary, as_of: data.as_of, window_start: data.window_start, window_end: data.window_end }, selection);
           drawSessions(data.sessions, selection);
           if (!overview) {
             drawTrends(trendBody, data.trends.items);

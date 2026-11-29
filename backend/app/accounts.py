@@ -23,6 +23,7 @@ from .security import (ANDROID, DEVICE, PASSWORDS, WEB, Principal, account_state
 router = APIRouter()
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 REDACT_HEADERS = {"Cache-Control": "no-store"}
+DUE_SOON_CURSOR_PREFIX = "renewal."
 
 
 class Input(BaseModel):
@@ -60,6 +61,11 @@ def expiry_cutoff(day: date) -> datetime:
         return as_utc(datetime.combine(day + timedelta(days=1), time.min, tzinfo=SHANGHAI))
     except (OverflowError, ValueError) as exc:
         raise ApiError(422, "invalid_valid_until", "有效期日期超出范围") from exc
+
+
+def due_soon_filter(now: datetime):
+    cutoff = expiry_cutoff(now.astimezone(SHANGHAI).date() + timedelta(days=14))
+    return and_(Entitlement.disabled_at.is_(None), Entitlement.valid_until > now, Entitlement.valid_until <= cutoff)
 
 
 def service_cutoff(day: date) -> datetime:
@@ -165,6 +171,16 @@ def merchant(db: Session, target_id: str, *, lock: bool = False):
     return user, workspace, entitlement
 
 
+def canonical_entitled_workspaces(user_id: str | None = None):
+    # Match get_workspace when an account has historical memberships.
+    scopes = select(Membership.user_id, func.min(Membership.workspace_id).label("workspace_id")).join(
+        Entitlement, Entitlement.workspace_id == Membership.workspace_id,
+    ).group_by(Membership.user_id)
+    if user_id is not None:
+        scopes = scopes.where(Membership.user_id == user_id)
+    return scopes.subquery()
+
+
 def audit(request: Request, db: Session, actor: Principal, user: User, workspace: Workspace,
           action: str, changes: dict, reason: str | None = None):
     db.add(AuditEvent(actor_id=actor.user_id, target_id=user.id, workspace_id=workspace.id, action=action,
@@ -188,21 +204,26 @@ def unpack_cursor(cursor: str) -> tuple[datetime, str]:
 
 @router.get("/admin/users")
 def list_users(request: Request, q: str = Query(default="", max_length=100),
-               status: Literal["active", "expired", "disabled"] | None = None,
+               status: Literal["active", "expired", "disabled", "due_soon"] | None = None,
                expiry_from: date | None = None, expiry_to: date | None = None,
+               user_id: str | None = Query(default=None, min_length=1, max_length=36),
                limit: int = Query(default=40, ge=1, le=100), cursor: str | None = Query(default=None, max_length=200),
                _admin: Principal = Depends(require_admin), db: Session = Depends(get_db)):
-    query = select(User, Workspace, Entitlement).join(Membership, Membership.user_id == User.id).join(
-        Workspace, Workspace.id == Membership.workspace_id,
+    now = utc_now()
+    scope = canonical_entitled_workspaces(user_id)
+    query = select(User, Workspace, Entitlement).join(scope, scope.c.user_id == User.id).join(
+        Workspace, Workspace.id == scope.c.workspace_id,
     ).join(Entitlement, Entitlement.workspace_id == Workspace.id).where(User.role == "merchant")
     if q.strip():
         keyword = q.strip().lower()
         query = query.where(or_(User.username.contains(keyword, autoescape=True),
                                 func.lower(Workspace.name).contains(keyword, autoescape=True)))
-    if status == "disabled":
+    due_soon = status == "due_soon"
+    if due_soon:
+        query = query.where(due_soon_filter(now))
+    elif status == "disabled":
         query = query.where(Entitlement.disabled_at.is_not(None))
     elif status:
-        now = utc_now()
         query = query.where(Entitlement.disabled_at.is_(None),
                             Entitlement.valid_until > now if status == "active" else Entitlement.valid_until <= now)
     if expiry_from and expiry_to and expiry_from > expiry_to:
@@ -211,12 +232,26 @@ def list_users(request: Request, q: str = Query(default="", max_length=100),
         query = query.where(Entitlement.valid_until >= expiry_cutoff(expiry_from))
     if expiry_to:
         query = query.where(Entitlement.valid_until <= expiry_cutoff(expiry_to))
-    if cursor:
-        created, row_id = unpack_cursor(cursor)
-        query = query.where(or_(User.created_at < created, and_(User.created_at == created, User.id < row_id)))
-    rows = list(db.execute(query.order_by(User.created_at.desc(), User.id.desc()).limit(limit + 1)))
-    marker = pack_cursor(rows[limit - 1][0].created_at, rows[limit - 1][0].id) if len(rows) > limit else None
-    return success(request, {"items": [user_data(*row) for row in rows[:limit]], "next_cursor": marker})
+    if cursor and (due_soon != cursor.startswith(DUE_SOON_CURSOR_PREFIX)):
+        raise ApiError(422, "invalid_cursor", "分页游标不适用于当前状态筛选")
+    if due_soon:
+        if cursor:
+            expiry, row_id = unpack_cursor(cursor[len(DUE_SOON_CURSOR_PREFIX):])
+            query = query.where(or_(Entitlement.valid_until > expiry,
+                                    and_(Entitlement.valid_until == expiry, User.id > row_id)))
+        query = query.order_by(Entitlement.valid_until, User.id)
+    else:
+        if cursor:
+            created, row_id = unpack_cursor(cursor)
+            query = query.where(or_(User.created_at < created, and_(User.created_at == created, User.id < row_id)))
+        query = query.order_by(User.created_at.desc(), User.id.desc())
+    rows = db.execute(query.limit(limit + 1)).all()
+    marker = None
+    if len(rows) > limit:
+        user, _, entitlement = rows[limit - 1]
+        marker = (DUE_SOON_CURSOR_PREFIX + pack_cursor(entitlement.valid_until, user.id)
+                  if due_soon else pack_cursor(user.created_at, user.id))
+    return success(request, {"items": [user_data(*row, now=now) for row in rows[:limit]], "next_cursor": marker})
 
 
 @router.post("/admin/users")

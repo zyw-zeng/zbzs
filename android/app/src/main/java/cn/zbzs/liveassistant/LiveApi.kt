@@ -203,9 +203,8 @@ internal class LiveApi(context: Context) {
         expectedScope = scope, transport = sourceCheckClient,
     ).first
 
-    fun checkForegroundLogin(scope: LoginScope, canSend: () -> Boolean) {
-        scope.runIdleCheck { call("GET", "me", expectedScope = scope, canSend = canSend) }
-    }
+    fun checkForegroundLogin(scope: LoginScope, canSend: () -> Boolean): JSONObject? =
+        scope.runIdleCheck { call("GET", "me", expectedScope = scope, canSend = canSend).data }
 
     private fun authenticatedCall(method: String, path: String, body: JSONObject? = null, etag: String? = null,
                                   idempotencyKey: String? = null, expectedScope: LoginScope? = null,

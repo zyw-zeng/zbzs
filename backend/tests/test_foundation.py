@@ -258,3 +258,77 @@ def test_admin_summary_counts_current_account_qualifications_in_beijing(client, 
     merchant_report = call(client, "GET", "/reports/summary", merchant)
     assert merchant_report.status_code == 200 and "account_status" not in merchant_report.json()["data"]
     assert "account_status" not in call(client, "GET", "/admin/analytics/trends", admin).json()["data"]
+
+
+def test_admin_due_soon_list_matches_overview_and_existing_renewal_flow(client, monkeypatch):
+    admin = login(client, "test_admin", "Test-only-pass-123")["access_token"]
+    users = {label: onboard(client, admin, f"renew_{label}")[2]
+             for label in ("today", "boundary", "tie", "later", "expired", "disabled")}
+    merchant = login(client, "renew_today", users["today"]["initial_password"])["access_token"]
+    now = datetime.now(UTC)
+    today = now.astimezone(accounts.SHANGHAI).date()
+    boundary = accounts.expiry_cutoff(today + timedelta(days=14))
+
+    class ReportClock(datetime):
+        @classmethod
+        def now(cls, zone):
+            return now.astimezone(zone)
+
+    monkeypatch.setattr(runtime_reports, "datetime", ReportClock)
+    monkeypatch.setattr(accounts, "utc_now", lambda: now)
+    cutoffs = {"today": accounts.expiry_cutoff(today), "boundary": boundary, "tie": boundary,
+               "later": boundary + timedelta(microseconds=1), "expired": now, "disabled": boundary}
+    with client.app.state.session_factory.begin() as db:
+        for label, user in users.items():
+            entitlement = db.get(Entitlement, user["workspace_id"])
+            entitlement.valid_until = cutoffs[label]
+            if label == "disabled":
+                entitlement.disabled_at = now
+        historical = Workspace(id="z-renewal-historical", name="曾用工作区")
+        no_entitlement = Workspace(id="000-renewal-no-qualification", name="无资格工作区")
+        db.add_all([historical, no_entitlement])
+        db.flush()
+        db.add_all([
+            Membership(user_id=users["boundary"]["id"], workspace_id=historical.id),
+            Membership(user_id=users["tie"]["id"], workspace_id=no_entitlement.id),
+            Entitlement(workspace_id=historical.id, valid_until=accounts.expiry_cutoff(today)),
+        ])
+
+    def listing(**filters):
+        response = call(client, "GET", "/admin/users", admin, params=filters)
+        assert response.status_code == 200, response.text
+        return response.json()["data"]
+
+    def due(**filters):
+        return listing(status="due_soon", **filters)
+
+    first = due(limit=1)
+    assert [row["id"] for row in first["items"]] == [users["today"]["id"]]
+    normal_page = listing(limit=1)
+    assert normal_page["next_cursor"]
+    assert call(client, "GET", "/admin/users", admin, params={"cursor": first["next_cursor"]}).status_code == 422
+    assert call(client, "GET", "/admin/users", admin,
+                params={"status": "due_soon", "cursor": normal_page["next_cursor"]}).status_code == 422
+    next_page = due(limit=1, cursor=first["next_cursor"])
+    last_page = due(limit=1, cursor=next_page["next_cursor"])
+    ids = [row["id"] for page in (first, next_page, last_page) for row in page["items"]]
+    assert ids == [users["today"]["id"], *sorted([users["boundary"]["id"], users["tie"]["id"]])]
+    assert last_page["next_cursor"] is None
+    assert all(row["status"] == "active" for page in (first, next_page, last_page) for row in page["items"])
+    filtered, = due(user_id=users["boundary"]["id"])["items"]
+    assert filtered["workspace_id"] == users["boundary"]["workspace_id"]
+    assert due(user_id=users["disabled"]["id"])["items"] == []
+    assert [row["id"] for row in due(q="renew_tie")["items"]] == [users["tie"]["id"]]
+    assert {row["id"] for row in due(expiry_from=(today + timedelta(days=14)).isoformat())["items"]} == set(ids[1:])
+    assert listing(q="曾用工作区")["items"] == []
+    assert len(listing()["items"]) == len(users)
+    assert call(client, "GET", "/admin/users", merchant, params={"status": "due_soon"}).status_code == 403
+
+    initial = call(client, "GET", "/admin/analytics/dashboard", admin, params={"overview": True}).json()["data"]
+    assert initial["summary"]["account_status"]["due_soon"] == len(ids)
+    path = f"/admin/users/{users['today']['id']}"
+    renewal = call(client, "PATCH", path, admin, json={"valid_until": (today + timedelta(days=30)).isoformat()})
+    assert renewal.status_code == 200, renewal.text
+    assert [row["id"] for row in due()["items"]] == ids[1:]
+    refreshed = call(client, "GET", "/admin/analytics/dashboard", admin, params={"overview": True}).json()["data"]
+    assert refreshed["summary"]["account_status"]["due_soon"] == len(ids) - 1

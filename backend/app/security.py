@@ -78,12 +78,12 @@ def opaque_digest(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def account_state(entitlement: Entitlement | None) -> str:
+def account_state(entitlement: Entitlement | None, *, now: datetime | None = None) -> str:
     if not entitlement:
         return "active"
     if entitlement.disabled_at is not None:
         return "disabled"
-    return "active" if as_utc(entitlement.valid_until) > utc_now() else "expired"
+    return "active" if as_utc(entitlement.valid_until) > (utc_now() if now is None else now) else "expired"
 
 
 def get_workspace(db: Session, user: User, bound_workspace: str | None = None):
@@ -98,12 +98,12 @@ def get_workspace(db: Session, user: User, bound_workspace: str | None = None):
     return (result[0], result[1]) if result else (None, None)
 
 
-def user_data(user: User, workspace: Workspace | None, entitlement: Entitlement | None) -> dict:
+def user_data(user: User, workspace: Workspace | None, entitlement: Entitlement | None, *, now: datetime | None = None) -> dict:
     return {
         "id": user.id, "username": user.username, "role": user.role,
         "workspace_id": workspace.id if workspace else None,
         "workspace_name": workspace.name if workspace else None,
-        "status": account_state(entitlement),
+        "status": account_state(entitlement, now=now),
         "valid_until": iso(entitlement.valid_until if entitlement else None),
         "created_at": iso(user.created_at), "last_activity_at": iso(user.last_activity_at),
     }

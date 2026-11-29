@@ -67,8 +67,8 @@ async function render() {
   main.replaceChildren(content);
   const scoped = (endpoint, options = {}) => api(endpoint, { ...options, signal: options.signal || controller.signal });
   try {
-    if (detail) await renderUser(content, scoped, detail[1]);
-    else if (path === '/admin/users') await renderUsers(content, scoped);
+    if (detail) await renderUser(content, scoped, detail[1], search);
+    else if (path === '/admin/users') await renderUsers(content, scoped, search, controller.signal);
     else if (path === '/admin/operations' && user.role === 'platform_admin') await renderOperations(content, scoped, controller.signal);
     else if (path === '/merchant') await renderSettings(content, scoped, user, controller.signal);
     else await renderReports(content, scoped, user.role === 'platform_admin' ? 'admin' : 'merchant', {

@@ -8,10 +8,10 @@ from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
-from .accounts import REDACT_HEADERS, SHANGHAI, expiry_cutoff, merchant as merchant_account
+from .accounts import REDACT_HEADERS, SHANGHAI, canonical_entitled_workspaces, due_soon_filter, merchant as merchant_account
 from .contracts import ApiError, success
 from .db import get_read_snapshot
-from .models import Entitlement, Installation, Membership, Room, User, Workspace
+from .models import Entitlement, Installation, Room, User, Workspace
 from .pipeline import pipeline_snapshot
 from .playback_latency import playback_latency_report
 from .runtime import Db, SIGNAL_TIMEOUT, recent_comments, session_view, stamp
@@ -68,18 +68,11 @@ def report_counts(db, ids, as_of, *, kinds=("reply",)):
 def account_status_counts(db, now, user_id):
     enabled = Entitlement.disabled_at.is_(None)
     unexpired = Entitlement.valid_until > now
-    renewal_cutoff = expiry_cutoff(now.astimezone(SHANGHAI).date() + timedelta(days=14))
-    workspaces = select(Membership.user_id, func.min(Membership.workspace_id).label("workspace_id")).join(
-        Entitlement, Entitlement.workspace_id == Membership.workspace_id,
-    ).group_by(Membership.user_id)
-    if user_id:
-        workspaces = workspaces.where(Membership.user_id == user_id)
-    # Match the workspace ordering used at login.
-    scope = workspaces.subquery()
+    scope = canonical_entitled_workspaces(user_id or None)
     count_accounts = func.count()
     query = select(
         count_accounts.filter(enabled, unexpired).label("active"),
-        count_accounts.filter(enabled, unexpired, Entitlement.valid_until <= renewal_cutoff).label("due_soon"),
+        count_accounts.filter(due_soon_filter(now)).label("due_soon"),
         count_accounts.filter(enabled, Entitlement.valid_until <= now).label("expired"),
         count_accounts.filter(Entitlement.disabled_at.is_not(None)).label("disabled"),
     ).select_from(User).join(scope, scope.c.user_id == User.id).join(
