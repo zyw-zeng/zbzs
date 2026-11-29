@@ -2787,10 +2787,8 @@ class MainActivity : Activity() {
             currentActionKey = null
             val requestedGenerationIsCurrent = currentScene.optLong("generation", -1L) == generation
             val accepted = acceptSession(result)
-            if (accepted) when (action) {
-                "narration_on" -> notice = "已开启空闲讲解"
-                "narration_off" -> notice = "已关闭空闲讲解，正在播的这一句会播完。"
-            }
+            if (accepted) narrationControlNotice(action, result.text("status"), result.opt("narration_enabled") as? Boolean,
+                result.text("status_reason_code"))?.let { notice = it }
             val resultGeneration = result.optLong("generation", -1L)
             if (accepted && armAttended && requestedGenerationIsCurrent && api.isCurrent(scope) && deviceId == localId &&
                 PlaybackStatus.matchesApproval(approval) &&

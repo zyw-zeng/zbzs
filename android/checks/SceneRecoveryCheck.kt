@@ -1,6 +1,17 @@
 package cn.zbzs.liveassistant
 
 fun main() {
+    check(narrationControlNotice("narration_on", "active", true, "") == "已开启空闲讲解")
+    check(narrationControlNotice("narration_off", "active", false, "")?.contains("若有讲解正在播") == true)
+    check(narrationControlNotice("narration_off", "active", true, "")?.contains("当前为开启") == true)
+    check(narrationControlNotice("narration_on", "active", false, "")?.contains("当前为关闭") == true)
+    val withdrawn = narrationControlNotice("narration_on", "paused", false, "narration_changed").orEmpty()
+    check("本场已暂停" in withdrawn && "核对本直播间" in withdrawn && "已开启" !in withdrawn)
+    check(narrationControlNotice("narration_on", "paused", true, "user_paused")?.contains("核对场次") == true)
+    check(narrationControlNotice("narration_off", "ended", false, "")?.contains("播完") == false)
+    check(narrationControlNotice("narration_off", "active", null, "")?.contains("暂无法确认") == true)
+    check(narrationControlNotice("stop", "stopping", false, "") == null)
+
     val login = Any()
     val originalEnd = LocalSceneIdentity("scene-a", "device-a", "fixture", "active")
     val endConfirmation = SceneEndConfirmation(login, 7, PlaybackScene(originalEnd.id, 3), "device-a", 1)

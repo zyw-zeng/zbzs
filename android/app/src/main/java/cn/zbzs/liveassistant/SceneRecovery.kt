@@ -40,6 +40,24 @@ internal class SceneActivationCancelled : IllegalStateException("本次开播或
 internal fun sceneActivationOutcomeUnknown(action: String, httpStatus: Int?): Boolean =
     (action == "start" || action == "resume") && (httpStatus == null || httpStatus == 408 || httpStatus in 500..599)
 
+internal fun narrationControlNotice(action: String, status: String, enabled: Boolean?, reasonCode: String): String? {
+    val requested = when (action) {
+        "narration_on" -> true
+        "narration_off" -> false
+        else -> return null
+    }
+    if (status == "paused" && reasonCode == "narration_changed") {
+        return "空闲讲解稿已撤回或变更，本场已暂停。请在「回复 → 空闲讲解稿」核对本直播间的发布稿。"
+    }
+    if (status != "active") return "本场当前未在助播，请核对场次状态。"
+    if (enabled == null) return "暂无法确认本场空闲讲解状态，请刷新场次。"
+    if (enabled != requested) {
+        val current = if (enabled) "开启" else "关闭"
+        return "空闲讲解状态已变化，当前为$current。请核对后再操作。"
+    }
+    return if (enabled) "已开启空闲讲解" else "已关闭空闲讲解。若有讲解正在播，可播完这一句。"
+}
+
 internal fun localPlaybackRecovery(mode: String, phase: String, armed: Boolean): String? =
     if (mode == "attended" && phase in activatingSceneStates && !armed) {
         "先点「暂停助播」，核对设备后，再点「恢复助播」并确认。"
