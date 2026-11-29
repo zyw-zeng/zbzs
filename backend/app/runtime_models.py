@@ -22,6 +22,7 @@ class LiveSession(Base):
     controller_session_id: Mapped[str] = mapped_column(ForeignKey("auth_sessions.id"))
     mode: Mapped[str] = mapped_column(String(24))
     status: Mapped[str] = mapped_column(String(24))
+    status_reason_code: Mapped[str | None] = mapped_column(String(64))
     generation: Mapped[int] = mapped_column(Integer, default=0)
     lease_id: Mapped[str | None] = mapped_column(String(36))
     lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

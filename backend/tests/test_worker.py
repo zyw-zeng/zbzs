@@ -194,12 +194,20 @@ def test_real_source_worker_gates_and_cancels_playback(real_source_client, endin
         assert cancel["type"] == "cancel"
         assert cancel["payload"]["status"] == expected
         assert cancel["lease_id"] is None
+        reason = {
+            "stop": "user_stopped", "usb_loss": "usb_unavailable", "platform_rollover": "platform_session_changed",
+            "authorization_revoke": "authorization_revoked", "web_revoke": "authorization_revoked",
+            "web_downgrade": "authorization_revoked",
+        }[ending]
+        scene = data(send(client, "GET", path, android))
+        assert scene["status_reason_code"] == reason
         if ending == "platform_rollover":
             assert cancel["session_id"] is None and cancel["generation"] is None
-            scene = data(send(client, "GET", path, android))
+            assert cancel["payload"]["status_reason_code"] is None
             assert scene["status"] == "ended" and scene["platform_session_id"] == PLATFORM_SESSION_ID
         else:
             assert cancel["session_id"] == session_id and cancel["generation"] > play["generation"]
+            assert cancel["payload"]["status_reason_code"] == reason
         assert send(client, "GET", media_path, device).status_code == 404
 
         assert not worker.maintain_source(sessions, subscription, PLATFORM_SESSION_ID)
@@ -220,6 +228,7 @@ def test_real_source_worker_gates_and_cancels_playback(real_source_client, endin
             assert stream.receive_json()["payload"]["status"] == "ended"
             ended = data(send(client, "GET", path, android))
             assert ended["stop_confirmation"] == "device_ack"
+            assert ended["status_reason_code"] == reason
             if stops_for_authorization:
                 shadow = send(client, "POST", "/app/sessions", android, {
                     "room_id": ended["room_id"], "device_id": ended["device_id"], "mode": "shadow",
@@ -263,6 +272,8 @@ def test_source_reader_processes_online_comment_then_offline(real_source_client)
 
     asyncio.run(read())
     assert stream_closed
+    paused = data(send(client, "GET", path, android))
+    assert paused["status_reason_code"] == "source_offline"
     comments = data(send(client, "GET", path + "/comments?limit=10", android))["items"]
     assert len(comments) == 1
     assert comments[0]["text"] == QUESTION and comments[0]["decision"] == "shadow"
@@ -276,6 +287,57 @@ def test_source_reader_processes_online_comment_then_offline(real_source_client)
         incident = db.scalars(select(LiveIncident).where(LiveIncident.session_id == session_id)).one()
         assert incident.code == "source_offline"
         assert db.scalar(select(PlaybackTask).where(PlaybackTask.session_id == session_id)) is None
+
+
+def test_session_recovery_reason_follows_the_current_state(real_source_client):
+    client = real_source_client
+    android, _, session_id = provision(client, mode="shadow")
+    admin = login(client, "platform-admin", "local-worker-admin-only", "web")
+    sessions = client.app.state.session_factory
+    path = f"/app/sessions/{session_id}"
+    starting = data(send(client, "POST", path + "/controls", android, {
+        "action": "start", "expected_generation": 0,
+    }), 202)
+    current_path = f"/app/sessions/current?device_id={starting['device_id']}"
+    assert starting["status_reason_code"] is None
+    subscription = worker.claim_source(sessions)
+    assert worker.maintain_source(sessions, subscription, PLATFORM_SESSION_ID)
+    with sessions.begin() as db:
+        db.add(LiveIncident(id=str(uuid4()), session_id=session_id, code="source_unavailable", occurred_at=utc_now()))
+
+    note = "private note from the operator"
+    response = send(client, "POST", path + "/controls", android, {
+        "action": "pause", "expected_generation": starting["generation"], "reason": note,
+    })
+    paused = data(response)
+    assert (paused["status"], paused["status_reason_code"]) == ("paused", "user_paused")
+    assert note not in response.text
+    assert data(send(client, "GET", current_path, android))["status_reason_code"] == "user_paused"
+    snapshot, = data(send(client, "GET", "/admin/operations", admin))["sessions"]
+    assert snapshot["status_reason_code"] == "user_paused" and snapshot["last_fault_code"] == "source_unavailable"
+    for token, prefix in ((android, "/reports"), (admin, "/admin/analytics")):
+        detail = data(send(client, "GET", f"{prefix}/sessions/{session_id}", token))
+        assert detail["status_reason_code"] == "user_paused"
+        assert [item["code"] for item in detail["incidents"]] == ["source_unavailable"]
+
+    resumed = data(send(client, "POST", path + "/controls", android, {
+        "action": "resume", "expected_generation": paused["generation"],
+    }))
+    assert (resumed["status"], resumed["status_reason_code"]) == ("starting", None)
+    subscription = worker.claim_source(sessions)
+    assert worker.maintain_source(sessions, subscription, PLATFORM_SESSION_ID)
+    assert data(send(client, "GET", current_path, android))["status_reason_code"] is None
+    takeover = data(send(client, "POST", path + "/controls", android, {
+        "action": "takeover", "expected_generation": resumed["generation"],
+    }))
+    assert (takeover["status"], takeover["status_reason_code"]) == ("paused", "manual_takeover")
+
+    for legacy_value in (None, "https://private.example/debug"):
+        with sessions.begin() as db:
+            db.get(LiveSession, session_id).status_reason_code = legacy_value
+        response = send(client, "GET", current_path, android)
+        assert data(response)["status_reason_code"] is None
+        assert "private.example" not in response.text
 
 
 def test_product_fact_decisions_and_withdrawal(real_source_client):

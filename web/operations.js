@@ -1,5 +1,6 @@
 import { el, button, heading, panel, table, empty, pill } from './ui.js';
 import { showSessionDetail } from './reports.js';
+import { sessionStatusReason } from './session-status-reason.js';
 
 const units = new Intl.NumberFormat('zh-CN');
 const refreshInterval = 15_000;
@@ -81,10 +82,12 @@ function sessionRow(session, openScene) {
   const hasReplyQueue = session.reply_queue_waiting != null
     && session.status === 'active' && session.mode === 'attended' && session.source === 'douyinlive';
   const alerts = session.alert_codes || [];
+  const reason = sessionStatusReason(session);
   return el('li', { class: 'operations-session' },
     el('div', { class: 'operation-cell operation-identity' }, el('h3', {}, session.room_label || '直播间'),
       el('div', { class: 'muted small' }, [session.workspace_name, sessionModes[session.mode], source].filter(Boolean).join(' · ')),
-      sceneStatus(session.status), el('div', {}, sceneAction(session, 'session', openScene))),
+      sceneStatus(session.status), reason && el('div', { class: 'muted small' }, `${reason[0]} ${reason[1]}`),
+      el('div', {}, sceneAction(session, 'session', openScene))),
     group('评论源', badge(sourceStates, session.source_state),
       session.last_comment_at ? detail('最近评论', session.last_comment_at) : el('div', { class: 'muted small' }, '暂无评论记录'),
       detail('来源租约', session.source_lease_expires_at)),

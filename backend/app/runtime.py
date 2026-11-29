@@ -25,7 +25,7 @@ from .models import (
 from .narration_runtime import NARRATION_ORIGIN, current_task_content, disable_narration, enable_narration, narration_current
 from .playback_snapshot import playback_snapshot
 from .reply_decisions import ReplyDecision, determine_reply
-from .runtime_contracts import DEVICE_TRANSFER_EVENT, OPEN_TASKS, SIGNAL_TIMEOUT, utc
+from .runtime_contracts import DEVICE_TRANSFER_EVENT, OPEN_TASKS, SIGNAL_TIMEOUT, safe_status_reason_code, utc
 from .runtime_models import CommentEvent, DeviceSignal, LiveIncident, LiveSession, PlaybackTask, RuntimeRequest
 from .runtime_source_config import SourceConfig
 from .security import Principal, authenticate_token, get_principal, require_android, require_device, require_merchant
@@ -77,6 +77,7 @@ def session_view(row: LiveSession) -> dict:
     return {
         "id": row.id, "room_id": row.room_id, "room_label": row.room_label,
         "device_id": row.device_id, "mode": row.mode, "status": row.status,
+        "status_reason_code": safe_status_reason_code(row.status_reason_code),
         "generation": row.generation, "platform_session_id": row.platform_session_id, "source": row.source,
         "started_at": stamp(row.started_at), "ended_at": stamp(row.ended_at),
         "transfer_ready_at": stamp(row.transfer_ready_at),
@@ -139,7 +140,10 @@ def incident(db: Session, row: LiveSession, code: str, now: datetime) -> None:
     db.add(LiveIncident(id=id_value(), session_id=row.id, code=code, occurred_at=now))
 
 
-def invalidate(db: Session, row: LiveSession, next_status: str, *, retain_lease: bool = False) -> None:
+def invalidate(db: Session, row: LiveSession, next_status: str, *, reason: str, retain_lease: bool = False) -> None:
+    # Retrying stop must preserve the reason that began the transition.
+    if row.status != "stopping" or next_status != "stopping":
+        row.status_reason_code = safe_status_reason_code(reason)
     row.status = next_status
     row.generation += 1
     row.lease_id = None
@@ -177,10 +181,10 @@ def expire_active(db: Session, row: LiveSession, now: datetime) -> None:
     if row.source == "douyinlive" and row.status in ("starting", "active") and (
         not row.source_expires_at or utc(row.source_expires_at) <= now
     ):
-        invalidate(db, row, "paused")
+        invalidate(db, row, "paused", reason="source_lease_expired")
         incident(db, row, "source_lease_expired", now)
     if row.status == "active" and row.mode == "attended" and (not row.lease_expires_at or utc(row.lease_expires_at) <= now):
-        invalidate(db, row, "paused")
+        invalidate(db, row, "paused", reason="lease_expired")
         incident(db, row, "lease_expired", now)
 
 
@@ -323,7 +327,7 @@ def transfer_session_device(session_id: str, payload: DeviceTransfer, request: R
         raise ApiError(409, "device_busy", "备用设备已有场次，请结束该场次后重试。")
 
     previous_device_id = row.device_id
-    invalidate(db, row, "paused")
+    invalidate(db, row, "paused", reason=DEVICE_TRANSFER_EVENT)
     disable_narration(db, row)
     row.device_id = device.id
     row.controller_session_id = actor.session_id
@@ -394,6 +398,7 @@ def control_session(session_id: str, payload: Control, request: Request, db: Db,
         if row.narration_enabled and not narration_current(db, row):
             disable_narration(db, row)
         row.status = "starting"
+        row.status_reason_code = None
         if row.source == "fixture":
             row.status = "active"
             row.started_at = row.started_at or now
@@ -409,9 +414,9 @@ def control_session(session_id: str, payload: Control, request: Request, db: Db,
         else:
             disable_narration(db, row)
     elif action in {"pause", "takeover"} and row.status in {"starting", "active"}:
-        invalidate(db, row, "paused")
+        invalidate(db, row, "paused", reason="user_paused" if action == "pause" else "manual_takeover")
     elif action == "stop" and row.status in {"ready", *OCCUPIED}:
-        invalidate(db, row, "stopping", retain_lease=True)
+        invalidate(db, row, "stopping", reason="user_stopped", retain_lease=True)
         finish_stop(row, now)
     else:
         raise ApiError(409, "session_state_conflict", "当前状态不允许此操作。")
@@ -598,6 +603,6 @@ def invalidate_live_access(db, workspace_id, user_id=None, auth_session_id=None,
         if valid_until and utc(valid_until) > now and (not row.lease_expires_at or utc(row.lease_expires_at) <= utc(valid_until)):
             continue
         if row.status != "stopping":
-            invalidate(db, row, "stopping", retain_lease=True)
+            invalidate(db, row, "stopping", reason=reason, retain_lease=True)
             incident(db, row, reason, now)
         finish_stop(row, now)

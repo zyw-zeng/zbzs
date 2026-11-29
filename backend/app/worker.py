@@ -79,7 +79,7 @@ def source_failure(sessions, subscription, code):
     with sessions.begin() as db:
         row = owned_row(db, subscription, now)
         if row:
-            invalidate(db, row, "paused")
+            invalidate(db, row, "paused", reason=code)
             incident(db, row, code, now)
 
 
@@ -109,11 +109,11 @@ def maintain_source(sessions, subscription, platform_session_id=None):
             return False
         grant, valid_until, reason = authorization(db, row, now)
         if reason:
-            invalidate(db, row, "paused")
+            invalidate(db, row, "paused", reason=reason)
             incident(db, row, reason, now)
             return False
         if platform_session_id and row.platform_session_id not in (None, platform_session_id):
-            invalidate(db, row, "ended")
+            invalidate(db, row, "ended", reason="platform_session_changed")
             row.ended_at = now
             incident(db, row, "platform_session_changed", now)
             return False
@@ -456,7 +456,7 @@ def claim_generation(sessions, kind=None):
             return None
         _, _, reason = authorization(db, row, now)
         if reason:
-            invalidate(db, row, "paused")
+            invalidate(db, row, "paused", reason=reason)
             incident(db, row, reason, now)
             return None
         # The candidate query may predate another worker's commit. Check for its lease under the scene lock.

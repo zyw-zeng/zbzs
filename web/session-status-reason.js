@@ -1,0 +1,38 @@
+const labels = {
+  user_paused: '用户主动暂停',
+  manual_takeover: '用户已接管播报',
+  user_stopped: '用户主动结束',
+  device_transferred: '同场更换 Android 设备',
+  device_disconnected: '设备已断开',
+  device_heartbeat_timeout: '设备心跳超时',
+  device_reconnected: '设备通道已重新连接',
+  device_route_unavailable: '设备音频路由待确认',
+  lease_expired: '播报租约已过期',
+  usb_unavailable: 'USB 路由不可用',
+  source_account_no_room: '抖音账号暂无直播间',
+  source_disconnected: '评论源断连',
+  source_ended: '抖音直播已结束',
+  source_lease_expired: '评论源租约已过期',
+  source_not_found: '评论源找不到房间',
+  source_offline: '抖音直播间已离线',
+  source_unavailable: '评论源不可用',
+  source_unknown: '抖音直播状态待确认',
+  platform_session_changed: '抖音直播场次已变化',
+  access_revoked: '助播访问权限已撤销',
+  android_logout: '控制设备已退出登录',
+  authorization_revoked: '助播授权已失效',
+  disable: '平台已停用该账号',
+  entitlement_shortened: '账号有效期已调整',
+  installation_revoked: 'Android 设备已停用',
+  'reset-password': '平台已重置账号密码',
+  faq_withdrawn: '播报使用的常用回复已撤回',
+  model_reply_invalidated: '模型回复的授权或资料已变更',
+  narration_changed: '播报使用的讲解稿已撤回或变更',
+  product_fact_changed: '播报使用的商品资料已撤回或变更',
+};
+
+export function sessionStatusReason({ status, status_reason_code: code }) {
+  const label = status === 'paused' ? '暂停原因' : status === 'stopping' || status === 'ended' ? '结束原因' : null;
+  if (!label) return null;
+  return [label, typeof code === 'string' && Object.hasOwn(labels, code) ? labels[code] : '暂无记录'];
+}

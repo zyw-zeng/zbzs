@@ -1,0 +1,60 @@
+package cn.zbzs.liveassistant
+
+internal enum class SceneCheckControl(val action: String, val confirmationLabel: String) {
+    START("start", "确认启动助播"),
+    RESUME("resume", "确认恢复助播"),
+}
+
+internal fun sceneStartCheckAllowed(status: String, control: SceneCheckControl?, transferWaiting: Boolean): Boolean = when (control) {
+    null -> status == "ready" || status == "paused"
+    SceneCheckControl.START -> status == "ready"
+    SceneCheckControl.RESUME -> status == "paused" && !transferWaiting
+}
+
+internal data class SceneRecoveryGuidance(val reason: String, val check: String)
+
+private const val CHECK_SOURCE = "在抖音核对所选房间的直播状态，请管理员检查评论源连接。"
+private const val CHECK_DEVICE = "在设备页连接设备通道并验证 USB 回送，再检查开播条件。"
+private const val CHECK_AUTHORIZATION = "请管理员核对商户有效期、所选房间的授权及当前模式。"
+
+private val sceneRecoveryReasons = mapOf(
+    "user_paused" to SceneRecoveryGuidance("操作员暂停助播", "确认可以继续助播后，打开开播检查，再手动恢复。"),
+    "manual_takeover" to SceneRecoveryGuidance("已由人工接管", "确认人工接管结束，核对直播间与设备状态后再手动恢复。"),
+    "user_stopped" to SceneRecoveryGuidance("操作员发起结束助播", "如需继续，先核对抖音直播状态，再准备新的助播场次。"),
+    "device_transferred" to SceneRecoveryGuidance("场次已转到本机", "确认旧设备已停止送音，保护期结束后检查本机 USB 并手动恢复。"),
+    "lease_expired" to SceneRecoveryGuidance("设备播报租约已过期", CHECK_DEVICE),
+    "device_reconnected" to SceneRecoveryGuidance("设备通道已重连", CHECK_DEVICE),
+    "device_heartbeat_timeout" to SceneRecoveryGuidance("设备心跳超时", CHECK_DEVICE),
+    "device_disconnected" to SceneRecoveryGuidance("设备通道已断开", CHECK_DEVICE),
+    "usb_unavailable" to SceneRecoveryGuidance("USB 音频暂不可用", CHECK_DEVICE),
+    "device_route_unavailable" to SceneRecoveryGuidance("设备音频路由不可用", CHECK_DEVICE),
+    "source_lease_expired" to SceneRecoveryGuidance("评论源租约已过期", CHECK_SOURCE),
+    "source_disconnected" to SceneRecoveryGuidance("评论源已断开", CHECK_SOURCE),
+    "source_ended" to SceneRecoveryGuidance("评论源报告直播已结束", "请在抖音核对。如已结束，结束本场助播，重新开播后再准备场次。"),
+    "source_account_no_room" to SceneRecoveryGuidance("评论源未找到账号的直播间", "在抖音核对开播账号和房间，请管理员检查所选房间授权。"),
+    "source_not_found" to SceneRecoveryGuidance("评论源未找到所选直播间", "核对直播间标识、开播状态和房间授权。"),
+    "source_offline" to SceneRecoveryGuidance("评论源报告直播间离线", CHECK_SOURCE),
+    "source_unavailable" to SceneRecoveryGuidance("评论源服务暂不可用", CHECK_SOURCE),
+    "source_unknown" to SceneRecoveryGuidance("抖音直播状态待核对", CHECK_SOURCE),
+    "platform_session_changed" to SceneRecoveryGuidance("抖音直播场次已变化", "确认抖音当前直播场次后，在 Android 准备新的助播场次。"),
+    "access_revoked" to SceneRecoveryGuidance("助播访问权限已撤销", CHECK_AUTHORIZATION),
+    "authorization_revoked" to SceneRecoveryGuidance("房间授权或当前模式权限已变化", CHECK_AUTHORIZATION),
+    "android_logout" to SceneRecoveryGuidance("Android 已退出该登录会话", "重新登录后先核对直播间和设备状态。"),
+    "disable" to SceneRecoveryGuidance("商户资格已停用", CHECK_AUTHORIZATION),
+    "entitlement_shortened" to SceneRecoveryGuidance("商户有效期已调整", CHECK_AUTHORIZATION),
+    "installation_revoked" to SceneRecoveryGuidance("此设备的助播资格已停用", "请负责人核对已登记的设备及当前场次。"),
+    "reset-password" to SceneRecoveryGuidance("账号凭据已更新", "请使用新凭据重新登录，再核对直播间和设备状态。"),
+    "narration_changed" to SceneRecoveryGuidance("播报中的讲解稿已撤回或变更", "在回复页的「空闲讲解稿」核对已发布版本，再检查开播条件。"),
+    "faq_withdrawn" to SceneRecoveryGuidance("播报中的常用回复已撤回或变更", "在回复页的「共享问答」核对已发布版本，再检查开播条件。"),
+    "model_reply_invalidated" to SceneRecoveryGuidance("模型回复的授权或依据已变化", "核对模型辅助模式、房间授权及已发布的回复依据。"),
+    "product_fact_changed" to SceneRecoveryGuidance("播报中的商品事实已撤回或变更", "在回复页的「商品事实」核对已发布版本，再检查开播条件。"),
+)
+
+internal fun sceneRecoveryGuidance(status: String, reasonCode: String): SceneRecoveryGuidance? {
+    val fallback = when (status) {
+        "paused" -> "打开开播检查，核对所选房间、评论源和适用的设备状态。"
+        "stopping", "ended", "failed", "interrupted" -> "打开场次诊断核对最后记录与抖音直播状态。"
+        else -> return null
+    }
+    return sceneRecoveryReasons[reasonCode] ?: SceneRecoveryGuidance("原因待核对", fallback)
+}

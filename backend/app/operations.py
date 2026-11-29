@@ -12,7 +12,7 @@ from .db import as_utc, utc_now
 from .models import Workspace
 from .playback_latency import recent_slow_replies
 from .runtime import Db, OCCUPIED, OPEN_TASKS, SIGNAL_TIMEOUT, stamp
-from .runtime_contracts import WAITING_TASKS
+from .runtime_contracts import WAITING_TASKS, safe_status_reason_code
 from .runtime_models import CommentEvent, DeviceSignal, LiveIncident, LiveSession, PlaybackReceipt, PlaybackTask, RuntimeWorker
 from .security import Principal, require_admin
 from .worker_health import WORKER_STALE_AFTER
@@ -225,6 +225,7 @@ def session_snapshot(db, now, limit, queues, operational_findings):
         result.append({
             "id": row.id, "workspace_name": workspace_name, "room_label": row.room_label,
             "status": row.status, "mode": row.mode, "source": row.source, "source_state": source_state(row, now),
+            "status_reason_code": safe_status_reason_code(row.status_reason_code),
             "last_comment_at": stamp(comments.get(row.id)), "source_lease_expires_at": stamp(row.source_expires_at),
             "device_state": device_state, "device_seen_at": stamp(seen_at),
             "usb_ready": bool(device_state == "online" and usb_ready), "lease_expires_at": stamp(row.lease_expires_at),

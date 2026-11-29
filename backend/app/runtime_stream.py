@@ -12,7 +12,7 @@ from .models import Installation
 from .narration_runtime import current_task_content, disable_narration, finish_sentence, prepare_sentence
 from .runtime import (OCCUPIED, SIGNAL_TIMEOUT, expire_active, fixture_audio, id_value, incident, invalidate,
                       lease_deadline, room_grant, stamp, transfer_protection_active)
-from .runtime_contracts import allows_receipt, utc
+from .runtime_contracts import allows_receipt, safe_status_reason_code, utc
 from .runtime_models import CommentEvent, DeviceSignal, LiveSession, PlaybackReceipt, PlaybackTask
 from .security import authenticate_token
 
@@ -172,7 +172,7 @@ def tick(app, token, connection_id, incoming, marker):
                         else:
                             reason = "product_fact_changed"
             if reason:
-                invalidate(db, row, "paused")
+                invalidate(db, row, "paused", reason=reason)
                 incident(db, row, reason, now)
             elif fresh:
                 row.lease_expires_at = lease_deadline(now, actor.valid_until, grant, row.source_expires_at)
@@ -185,7 +185,10 @@ def tick(app, token, connection_id, incoming, marker):
             messages.append({
                 "v": 1, "type": "cancel" if marker and marker[3] and marker != current else "sync",
                 "session_id": current[0], "generation": current[1], "lease_id": current[3],
-                "payload": {"status": current[2], "remaining_ms": lease_ms, "server_time": stamp(now), "last_seq": signal.send_sequence or 0},
+                "payload": {
+                    "status": current[2], "status_reason_code": safe_status_reason_code(row.status_reason_code) if row else None,
+                    "remaining_ms": lease_ms, "server_time": stamp(now), "last_seq": signal.send_sequence or 0,
+                },
             })
         elif fresh:
             messages.append({"v": 1, "type": "lease" if lease_ms else "heartbeat_ack",
@@ -214,7 +217,7 @@ def close_connection(app, connection_id):
         if row:
             expire_active(db, row, now)
             if row.status == "active":
-                invalidate(db, row, "paused")
+                invalidate(db, row, "paused", reason="device_disconnected")
                 incident(db, row, "device_disconnected", now)
         db.commit()
 

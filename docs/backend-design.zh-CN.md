@@ -185,6 +185,8 @@ Web 和 Android 复用账号凭据。服务端从 `users` 的平台角色或 `wo
 
 评论源连接、抖音场次、设备在线、USB 实际路由和播放租约分别记录及展示。HTTP 存活或本机 WS 已连不能证明抖音在播。评论源状态不明或 USB 拔出时暂停自动播报。采集源报下播只触发停声和核对，明确发生换场时结束旧业务会话。暂时断线后仅在房间、平台场次、资格和设备重新通过检查后允许 Android 明确恢复。
 
+`live_sessions.status_reason_code` 记录触发当前暂停或结束的原因。操作员暂停、人工接管和结束分别是 `user_paused`、`manual_takeover`、`user_stopped`。设备、评论源、房间授权和已发布内容变更使用既有稳定码，例如 `usb_unavailable`、`source_offline`、`authorization_revoked` 和 `faq_withdrawn`。平台换场记录 `platform_session_changed`。写入原因和递增代次在同一事务内完成。结束等待设备确认或租约过期时保留发起此次结束的原因。恢复进入 `starting` 时清空旧原因。原有故障事件保留供报表使用，历史故障仍可独立出现在管理员「运行诊断」。
+
 使用 PostgreSQL 部分唯一索引，保证 `starting`、`active`、`paused`、`stopping` 的场次中，一个规范化平台房间、一个登记设备各自最多被一个场次占用。房间别名先解析为稳定的平台房间键。状态变更在同一事务内锁定场次行，核对当前状态和 `expected_generation`。冲突返回 `409`。旧终端仍可能持有音频时，直到终端确认或旧租约过期才释放占用。
 
 ### 6.2 失效隔离与持久执行
@@ -277,6 +279,8 @@ Android 正式版由发布方在构建时配置 HTTPS 根地址，商户只输�
 
 Android「开播检查」针对当前所选房间和模式，显示本机 USB 回送测试、设备通道以及服务端的授权、评论源配置、worker、语音及讲解状态。首次启动把同一份检查放进开播确认。读取失败时明确提示快照不可用，确认开播仍由现有接口核验授权、设备及模式。真实抖音场次由 worker 在开场时核对，独立观众端按现场步骤确认收音。
 
+暂停后，Android 在「场次与送音」显示原因和核对步骤。点击「恢复助播」复用开播检查，核对的是该场次绑定的房间和模式。现场人员确认后才提交 `resume`。提交前再次检查当前场次代次和设备接手保护期，值守模式还须具备本机 USB 回送和设备通道。worker 恢复后重新核对原平台场次，换场时原场次结束。
+
 ```json
 {
   "v": 1,
@@ -305,6 +309,8 @@ Android「开播检查」针对当前所选房间和模式，显示本机 USB �
 派发状态和 `device_commands` 下发记录在同一事务提交。服务端 `seq` 在设备维度持久递增，用于查漏和恢复顺序，由 `sync` 确认最新有效的基线序号和代次。WSS 转发器只投递已提交记录，按原任务 ID 重发。后端记录 `accepted → playing → completed` 或 `expired`、`stopped`、`failed`，重复回执幂等。设备在第一次送 PCM 前持久记录已开始。重连只重投明确未开始且仍有效的任务，开始状态不明时按已开始处理。
 
 平台换场结束原会话后，服务端可发送 `status=idle` 且 `session_id`、`generation` 和 `lease_id` 均为 `null` 的 `cancel`。Android 收到来自当前设备通道的该消息后立即停声、取消下载和清除原租约。同场定向取消仍校验场次与代次，`status=stopping` 的有效结束请求由设备确认。
+
+`sync` 和 `cancel` 的 `payload.status_reason_code` 是同场状态诊断。`idle` 时为空。播放和停声继续按既有场次、代次和租约执行。
 
 Android 在确认音轨开始送音时记录 `playing`，按播放位置确认最后一帧已经送出后记录 `completed`。回执描述本机播放，观众端是否可听通过独立设备核验。
 
@@ -426,10 +432,12 @@ P50、P95 采用最近秩法。把有效时延从小到大排序，分别读取�
 | `GET /app/sessions/{id}/diagnostics` | Android 查看本工作区场次的来源、设备及最近 5 条评论到播报的时间线。Web 商户和管理员在各自场次明细中读取同一快照 |
 | `GET /reports/playback-latency`、`GET /admin/analytics/playback-latency` | 查询回复送音时延。返回 `as_of`、`window_start`、`window_end`、按 `source` 分组的 `items` 及有任务的 `days`。每组含 `reply_tasks`、`sample_count`、`expired_without_play_count`、`p50_ms` 和 `p95_ms`。单场诊断中的 `reply_latency` 使用同一结构 |
 | `POST /app/sessions/{id}/controls` | Android 发送 `start`、`pause`、`resume`、`takeover`、`stop`、`narration_on` 或 `narration_off`，校验状态与 `expected_generation`。仅值守场次可在创建时设置 `narration_enabled`，或在已启动的场次切换讲解。`start`、`stop` 异步返回 `202`。抖音开停播由授权开播端负责 |
-
-开播检查中的 `room_authorization` 表示房间当前许可，`source` 表示配置类型，`timestamp` 表示值守所需来源时间配置。`worker`、`tts` 使用新鲜的进程心跳，`voice` 核对本工作区启用的默认音色，`device` 核对安装与最新 USB 上报，`narration` 核对选中的开场讲解是否已发布。影子模式或本地联调不适用的项目返回 `not_required` 或 `not_requested`。本地联调开启讲解时仍检查默认音色。请求只读取本机配置和数据库，现场评论与观众听音另行验证。
 | `WSS /devices/stream` | 完整路径为 `/api/v1/live/devices/stream`。设备令牌建连，传输播放、取消、租约及 ACK。详细消息见第 8 节 |
 | `GET /devices/media/{id}?task_id=…` | 设备凭令牌下载任务对应的私有音频。下载前核对设备、工作区、有效租约、任务代次和期限 |
+
+Android 场次读取和控制响应、商户与管理员的单场详情、管理员运行诊断提供可空的 `status_reason_code`。存量场次或没有已知原因时为 `null`，界面使用通用提示。响应只发送已定义的原因码。
+
+开播检查中的 `room_authorization` 表示房间当前许可，`source` 表示配置类型，`timestamp` 表示值守所需来源时间配置。`worker`、`tts` 使用新鲜的进程心跳，`voice` 核对本工作区启用的默认音色，`device` 核对安装与最新 USB 上报，`narration` 核对选中的开场讲解是否已发布。影子模式或本地联调不适用的项目返回 `not_required` 或 `not_requested`。本地联调开启讲解时仍检查默认音色。请求只读取本机配置和数据库，现场评论与观众听音另行验证。
 
 修改共享设置、编辑或发布／撤回 FAQ、商品资料与讲解稿时，缺少版本条件返回 `428`。过期场次、占用冲突或陈旧代次返回 `409`。参数校验用 `422`，凭据无效用 `401`，限频用 `429`。控制请求超时后带原幂等键重试，再查询最终状态。终态场次只读，重新开场先创建新场次。
 
@@ -485,7 +493,7 @@ Android 在 `/app/sessions/{id}/controls` 请求体中附上当前读取到的�
 | `faq_versions`、`voice_profiles` | 已发布版本、内容哈希、来源与生失效、默认音色与编码 | 发布内容不可变，旧版本留历史引用。按工作区和当前有效索引 |
 | `faq_audio` | 问答 ID、音频缓存标识、WAV 内容、SHA-256 和毫秒时长 | 每条 FAQ 最多保留一条，工作区通过所属 FAQ 确定。音频随 FAQ 删除，仅供后端生成设备任务 |
 | `narration_audio` | 讲解稿 ID、零起始句序、缓存标识、WAV 内容、SHA-256 和时长 | 每个讲解稿句序仅保留一条，最多 30 条，工作区通过所属讲解稿确定。按当前发布批次及音色验证后用于生成设备任务 |
-| `live_devices`、`live_sessions` | 安装 ID、终端账户、连接状态、当前路由、房间、平台场次、首次开始、终态、当前代次、租约所有权与设备转移恢复时间 | 安装 `(workspace_id, installation_id)` 唯一，活跃场次由局部唯一索引和申请租约事务约束。按工作区与开场时间建立索引 |
+| `live_devices`、`live_sessions` | 安装 ID、终端账户、连接状态、当前路由、房间、平台场次、首次开始、终态、当前代次、可空的状态原因、租约所有权与设备转移恢复时间 | 安装 `(workspace_id, installation_id)` 唯一，活跃场次由局部唯一索引和申请租约事务约束。按工作区与开场时间建立索引 |
 | `comment_events`、`reply_decisions` | 最小化事件、UTC 入站、来源 ID、场次代次、决策、所引用的知识版本 | 来源 ID 有效时 `(session_id, source, source_message_id)` 唯一，决策幂等关联评论与策略版本 |
 | `playback_tasks`、`playback_receipts`、`device_commands`、`media_assets` | 阶段、类型、任务与场次代次、原送达设备、TTS 版本、到期、领取者与期限、设备回执和调度消息、资产校验值及清理时间 | 回执事件 ID 唯一，设备下发 `(device_id, seq)` 唯一，任务终态只前进。待播按状态和调度时间索引，媒体引用受任务和工作区约束。转移后的旧回执按原送达设备查询 |
 | `live_incidents`、`audit_events`、`idempotency_keys` | 场次异常、异常归并键、操作者、目标、前后状态摘要、错误分类、请求摘要和响应引用 | 异常按场次与事件去重。审计按争议时间可追溯。幂等键按主体、操作与键唯一 |

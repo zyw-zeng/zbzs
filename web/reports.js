@@ -1,5 +1,6 @@
 import { el, button, field, options, heading, panel, table, facts, empty, notice, errorArea, datetime, businessDay, validityDay, pill, query, showDialog, message } from './ui.js';
 import { deviceStatusPanel } from './device-status.js';
+import { sessionStatusReason } from './session-status-reason.js';
 
 const incidentLabels = {
   source_disconnect: '评论源断连', comment_disconnect: '评论源断连', tts_failed: '语音合成失败', tts_timeout: '语音合成超时',
@@ -240,10 +241,12 @@ export async function showSessionDetail(api, id, roomName, { admin = false } = {
       const { data } = await api(`${prefix}/sessions/${encodeURIComponent(id)}`);
       if (!detailView.closest('dialog')?.open) return;
       const incidents = data.incidents || [];
+      const reason = sessionStatusReason(data);
       playbackWarning.hidden = true;
       body.replaceChildren(facts([
         ...(admin ? [['商户', data.workspace_name]] : []), ['直播间', data.room_label], ['开场时间', datetime(data.started_at)],
-        ['结束时间', datetime(data.ended_at)], ['状态', pill(data.status, data.status === 'active' ? '运行中' : null)], ['已播答复', number(data.reply_count)],
+        ['结束时间', datetime(data.ended_at)], ['状态', pill(data.status, data.status === 'active' ? '运行中' : null)],
+        ...(reason ? [reason] : []), ['已播答复', number(data.reply_count)],
         ...(data.narration_count != null ? [['已播讲解', number(data.narration_count)]] : []),
         ['异常次数', number(data.incident_count)], ['场次绑定终端', data.device_id], ['平台场次', data.platform_session_id],
       ]), ...(!admin ? [playbackStatusSection(data, playbackWarning)] : []), pipelineSection(data.pipeline),

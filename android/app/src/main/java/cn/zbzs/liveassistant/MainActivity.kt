@@ -84,6 +84,7 @@ class MainActivity : Activity() {
     private var createSessionKey: ActionKey? = null
     private var deviceStatus: TextView? = null
     private var sessionStatus: TextView? = null
+    private var sessionRecovery: TextView? = null
     private var currentPlaybackStatus: TextView? = null
     private var playbackWaiting: TextView? = null
     private var playbackReceipt: TextView? = null
@@ -210,6 +211,7 @@ class MainActivity : Activity() {
         background.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         deviceStatus = null
         sessionStatus = null
+        sessionRecovery = null
         currentPlaybackStatus = null
         playbackWaiting = null
         playbackReceipt = null
@@ -407,6 +409,7 @@ class MainActivity : Activity() {
         page.card().apply {
             heading("场次与送音", 18)
             sessionStatus = description("")
+            sessionRecovery = description("").apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
             deviceStatus = description("")
             heading("当前播报", 16)
             currentPlaybackStatus = description("")
@@ -423,9 +426,9 @@ class MainActivity : Activity() {
                     }
                 }
                 when (live.text("status")) {
-                    "ready" -> action("启动本场助播") { checkSceneStart(live, confirmStart = true) }
+                    "ready" -> action("启动本场助播") { checkSceneStart(live, SceneCheckControl.START) }
                     "paused" -> action("恢复助播") {
-                        startOrResume(live, "resume")
+                        checkSceneStart(live, SceneCheckControl.RESUME)
                     }.isEnabled = !busy && !awaitingDeviceTransfer(live)
                     "active", "starting" -> action("暂停助播") { issue("pause", localStop = true) }
                 }
@@ -1535,7 +1538,7 @@ class MainActivity : Activity() {
         val deviceProblem = startDeviceProblem(live.text("mode") == "attended")
         failure = when {
             pendingTransfer != null -> "请先核对上次换机结果。"
-            action == "resume" && awaitingDeviceTransfer(live) -> "旧设备停声保护期尚未结束，请等待场次状态更新。"
+            action == "resume" && awaitingDeviceTransfer(live) -> TRANSFER_WAIT_MESSAGE
             deviceProblem != null -> deviceProblem
             else -> {
                 issue(action, armAfter = true)
@@ -1729,24 +1732,27 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun checkSceneStart(live: JSONObject, confirmStart: Boolean = false) {
+    private fun checkSceneStart(live: JSONObject, control: SceneCheckControl? = null) {
         fun targetFor(value: JSONObject) = LiveStartTarget(value.text("room_id"), value.text("mode"),
             value.text("mode") == "attended" && value.optBoolean("narration_enabled"))
         val target = targetFor(live)
         val id = live.text("id")
         val phase = live.text("status")
-        val generation = live.optLong("generation")
-        if (id.isEmpty() || phase !in listOf("ready", "paused") || confirmStart && phase != "ready") return
-        val start: (() -> Unit)? = if (confirmStart) { { startOrResume(live, "start") } } else null
-        showStartReadiness(target, live.text("room_label"), {
-            session?.takeIf { it.text("id") == id && it.text("status") == phase &&
-                it.optLong("generation") == generation && sceneUsesLocalDevice(deviceId, it.text("device_id")) }
-                ?.let(::targetFor)
-        }, start)
+        val generation = live.optLong("generation", -1L)
+        if (id.isEmpty() || generation < 0 || !sceneStartCheckAllowed(phase, control, awaitingDeviceTransfer(live))) return
+        fun latestScene() = session?.takeIf { it.text("id") == id && it.text("status") == phase &&
+            it.optLong("generation", -1L) == generation && sceneUsesLocalDevice(deviceId, it.text("device_id")) }
+        val confirm: (() -> Unit)? = control?.let { action ->
+            { latestScene()?.let { startOrResume(it, action.action) } }
+        }
+        showStartReadiness(target, live.text("room_label"), { latestScene()?.let(::targetFor) }, confirm,
+            confirmation = control ?: SceneCheckControl.START,
+            transferWaiting = { latestScene()?.let(::awaitingDeviceTransfer) == true })
     }
 
     private fun showStartReadiness(target: LiveStartTarget, roomLabel: String, currentTarget: () -> LiveStartTarget?,
-                                   onConfirm: (() -> Unit)? = null) {
+                                   onConfirm: (() -> Unit)? = null, confirmation: SceneCheckControl = SceneCheckControl.START,
+                                   transferWaiting: () -> Boolean = { false }) {
         val user = api.user ?: return
         if (target.roomId.isEmpty() || target.mode !in listOf("shadow", "attended") || currentTarget() != target) return
         startReadinessDialog?.dismiss()
@@ -1772,7 +1778,7 @@ class MainActivity : Activity() {
             .setView(ScrollView(this).apply { addView(content) })
             .setNeutralButton("刷新", null).apply {
                 if (onConfirm == null) setPositiveButton("关闭", null)
-                else setPositiveButton("确认启动助播", null).setNegativeButton("取消", null)
+                else setPositiveButton(confirmation.confirmationLabel, null).setNegativeButton("取消", null)
             }.create()
 
         fun showingCurrentTarget() = startReadinessDialog === dialog && dialog.isShowing && !isDestroyed && loggedIn &&
@@ -1789,6 +1795,7 @@ class MainActivity : Activity() {
             local.removeAllViews()
             local.heading("本机检查", 16)
             if (api.installationRevoked) local.description(INSTALLATION_REVOKED_MESSAGE).setTextColor(ERROR)
+            if (transferWaiting()) local.description(TRANSFER_WAIT_MESSAGE).setTextColor(ERROR)
             if (target.attended) {
                 local.description(if (verifiedUsb()) "USB 回送 · 已通过" else "USB 回送 · 请在设备页完成麦克风回送测试。")
                 local.description(if (PlaybackStatus.connected) "设备通道 · 已连接" else "设备通道 · 请在设备页连接。")
@@ -1845,8 +1852,14 @@ class MainActivity : Activity() {
                         }
                         if (onConfirm != null) {
                             val knownFixture = time != null && lines != null && checks?.text("source") == "fixture"
-                            remote.description(if (knownFixture) "确认后进入本地联调。" else
-                                "请先在抖音确认所选房间已开播。确认后，服务端仍会在启动助播时校验房间和设备。")
+                            val resuming = confirmation == SceneCheckControl.RESUME
+                            remote.description(when {
+                                knownFixture && resuming -> "确认后恢复本地联调。"
+                                knownFixture -> "确认后进入本地联调。"
+                                resuming -> "请先在抖音确认所选房间仍在直播。"
+                                else -> "请先在抖音确认所选房间已开播。"
+                            })
+                            remote.description("以上是预检快照，确认后服务端会重新核对场次条件。")
                         }
                     }
                 }
@@ -1860,6 +1873,7 @@ class MainActivity : Activity() {
                     busy -> "请等待当前操作完成后重试。"
                     pendingTransfer != null -> "请先核对上次换机结果。"
                     api.installationRevoked -> INSTALLATION_REVOKED_MESSAGE
+                    confirmation == SceneCheckControl.RESUME && transferWaiting() -> TRANSFER_WAIT_MESSAGE
                     else -> startDeviceProblem(target.attended)
                 }
                 if (problem != null) {
@@ -2269,6 +2283,12 @@ class MainActivity : Activity() {
             "interrupted" -> "场次中断"
             else -> "尚未创建场次"
         }
+        val recovery = active?.let { sceneRecoveryGuidance(it.text("status"), it.text("status_reason_code")) }
+        sessionRecovery?.apply {
+            visibility = if (recovery == null) View.GONE else View.VISIBLE
+            val message = recovery?.let { "原因  ${it.reason}\n核对  ${it.check}" }.orEmpty()
+            if (text.toString() != message) text = message
+        }
     }
 
     private fun verifiedUsb(): Boolean = VerifiedRoute.matches(usb.route())
@@ -2525,6 +2545,7 @@ class MainActivity : Activity() {
     private class ModelModeConflict : IOException()
 
     companion object {
+        private const val TRANSFER_WAIT_MESSAGE = "旧设备停声保护期尚未结束，请等待场次状态更新。"
         private const val NOTIFICATION_PERMISSION = 41
         private const val RECORD_PERMISSION = 42
         private val COMMENT_TIME = DateTimeFormatter.ofPattern("HH:mm:ss")
