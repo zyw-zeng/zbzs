@@ -8,6 +8,7 @@ const unavailable = {
 };
 const contentNames = { faq: '常用回复', narration: '讲解短句' };
 const resultCounts = ['pending', 'stored', 'cached', 'stale', 'failed'];
+const preparationWaitDeadlineMs = 40_000;
 
 function preparedCount(group, name, unit) {
   if (!group.published) return `暂无已发布的${name}`;
@@ -15,6 +16,7 @@ function preparedCount(group, name, unit) {
 }
 
 function preparationError(error) {
+  if (error.name === 'TimeoutError') return '等待本批结果超时。可继续查询同一批结果。';
   if (error.status === 403 || error.status === 409) return '播报授权或共享配置已变化，请重新确认。';
   if (error.status === 429) return '准备请求过于频繁或已有批次在处理，请稍后查询或重试本批。';
   if (error.code === 'audio_preparation_unconfigured') return '语音服务暂不可用，请等待服务恢复后重新确认。';
@@ -118,11 +120,13 @@ export function audioReadinessPanel(api, getRoom, refreshScope, signal, getSetti
       updateAction();
       feedback.replaceChildren(notice('正在准备音频并查询本批结果…'));
       const current = () => request === controller && isOpen() && !done && scopeMatches();
+      const requestSignal = AbortSignal.any([signal, controller.signal, AbortSignal.timeout(preparationWaitDeadlineMs)]);
       try {
         const { data: result } = await api(`/rooms/${encodeURIComponent(room.id)}/audio-preparation`, {
           method: 'POST', body: { kind, settings_revision: revision },
-          headers: { 'Idempotency-Key': attempt.key }, signal: controller.signal,
+          headers: { 'Idempotency-Key': attempt.key }, signal: requestSignal,
         });
+        requestSignal.throwIfAborted();
         if (!current()) return;
         if (result?.room_id !== room.id || result.kind !== kind ||
             !['running', 'completed', 'expired'].includes(result.status) ||
@@ -149,7 +153,8 @@ export function audioReadinessPanel(api, getRoom, refreshScope, signal, getSetti
               ...(result.quota_exhausted > 0 ? [['MiniMax 额度用尽，未准备', result.quota_exhausted]] : [])]));
         }
         load(room.id);
-      } catch (error) {
+      } catch (failure) {
+        const error = requestSignal.reason ?? failure;
         if (!current() || error.name === 'AbortError') return;
         feedback.replaceChildren(notice(preparationError(error), 'inline-error'));
         if ([403, 404, 405, 409].includes(error.status) || error.code === 'audio_preparation_unconfigured') {
