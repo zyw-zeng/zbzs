@@ -7,9 +7,14 @@ internal data class SceneStatusPoll<Scope : Any, Scene : Any>(
     val scene: Scene,
     val visit: Long,
     val viewEpoch: Int,
+    val version: Long,
 ) {
-    fun matches(currentScope: Scope?, currentScene: Scene?, currentVisit: Long?, currentViewEpoch: Int): Boolean =
-        scope === currentScope && scene === currentScene && visit == currentVisit && viewEpoch == currentViewEpoch
+    fun canSend(currentScope: Scope?, currentVisit: Long?, currentViewEpoch: Int, currentVersion: Long): Boolean =
+        scope === currentScope && visit == currentVisit && viewEpoch == currentViewEpoch && version == currentVersion
+
+    fun matches(currentScope: Scope?, currentScene: Scene?, currentVisit: Long?, currentViewEpoch: Int,
+                currentVersion: Long): Boolean =
+        scene === currentScene && canSend(currentScope, currentVisit, currentViewEpoch, currentVersion)
 }
 
 internal data class CurrentSceneStatus(

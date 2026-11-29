@@ -58,6 +58,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 class MainActivity : Activity() {
     private val main = Handler(Looper.getMainLooper())
     private val jobs = Executors.newSingleThreadExecutor()
+    private val sceneStatusJobs = Executors.newSingleThreadExecutor()
     private val commentJobs = Executors.newSingleThreadExecutor()
     private val sharedContentJobs = Executors.newFixedThreadPool(2)
     private val sourceCheckJobs = Executors.newSingleThreadExecutor()
@@ -113,7 +114,8 @@ class MainActivity : Activity() {
     private var livePlayback: LivePlaybackSnapshot? = null
     private var playbackRequestedAt: Long? = null
     private var currentSceneStatus = CurrentSceneStatus()
-    private var liveViewEpoch = 0
+    @Volatile private var liveViewEpoch = 0
+    @Volatile private var sceneStatusVersion = 0L
     private var routeStatus: TextView? = null
     private var refreshDeviceActions: ((Boolean) -> Unit)? = null
     private var deviceConnectionRequest: DeviceConnectionRequest? = null
@@ -164,12 +166,13 @@ class MainActivity : Activity() {
             val scenePolling = currentPage == "直播" && available != null && available.text("status") !in terminalStates
             if (loggedIn && !busy && !refreshingSession && scope != null && available != null && scenePolling) {
                 refreshingSession = true
-                val poll = SceneStatusPoll(scope, available, visit, liveViewEpoch)
+                val poll = SceneStatusPoll(scope, available, visit, liveViewEpoch, sceneStatusVersion)
+                fun canSend() = poll.canSend(api.loginScope, foregroundAuth.foregroundVisit, liveViewEpoch, sceneStatusVersion)
                 val requestedAt = SystemClock.elapsedRealtime()
-                jobs.execute {
-                    val result = if (foregroundAuth.foregroundVisit == visit && api.isCurrent(scope)) runCatching {
+                sceneStatusJobs.execute {
+                    val result = if (canSend()) runCatching {
                         api.call("GET", "app/sessions/${available.text("id")}", expectedScope = scope,
-                            canSend = { foregroundAuth.foregroundVisit == visit }).data
+                            canSend = ::canSend).data
                     } else null
                     main.post {
                         refreshingSession = false
@@ -179,9 +182,9 @@ class MainActivity : Activity() {
                             applyForegroundRevocation()
                             return@post
                         }
-                        if (!api.isCurrent(scope)) return@post
+                        if (busy || !poll.matches(api.loginScope, session, foregroundAuth.foregroundVisit,
+                                liveViewEpoch, sceneStatusVersion)) return@post
                         if (result.isSuccess) foregroundAuth.sceneAuthenticated(scope, visit, SystemClock.elapsedRealtime())
-                        if (busy || !poll.matches(api.loginScope, session, foregroundAuth.foregroundVisit, liveViewEpoch)) return@post
                         result.onSuccess { updated ->
                             val sceneChanged = available.text("status") != updated.text("status") ||
                                 available.optLong("generation") != updated.optLong("generation")
@@ -209,7 +212,7 @@ class MainActivity : Activity() {
                                 }
                             }
                             val currentScope = api.loginScope
-                            if (poll.matches(currentScope, session, foregroundAuth.foregroundVisit, liveViewEpoch)) {
+                            if (poll.matches(currentScope, session, foregroundAuth.foregroundVisit, liveViewEpoch, sceneStatusVersion)) {
                                 foregroundAuth.beginAfterSceneFailure(SystemClock.elapsedRealtime(), scope, visit,
                                     currentScope, busy, authError?.status)?.let(::runForegroundLoginProbe)
                             }
@@ -322,6 +325,7 @@ class MainActivity : Activity() {
         cancelVoicePreview()
         cancelLoopback()
         jobs.shutdown()
+        sceneStatusJobs.shutdown()
         commentJobs.shutdownNow()
         sharedContentJobs.shutdownNow()
         sourceCheckJobs.shutdown()
@@ -4089,6 +4093,7 @@ class MainActivity : Activity() {
     }
 
     private fun pending() {
+        sceneStatusVersion++
         busy = true
         failure = ""
         notice = ""
