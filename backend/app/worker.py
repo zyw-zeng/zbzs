@@ -26,7 +26,8 @@ from .models import AuthSession, Entitlement, Installation, WorkspaceSettings
 from .narration_audio import NarrationAudioKey, read_narration_audio
 from .narration_runtime import MAX_NARRATION_MS, NARRATION_ORIGIN, current_task_content, disable_narration, enabled_voice
 from .provider_usage import lock_provider_workspace, reserve_provider_call
-from .reply_decisions import ReplyDecision, current_product_evidence, determine_reply, model_question, protected_comment_reason
+from .reply_decisions import (ReplyDecision, all_product_evidence_current, current_product_evidence, determine_reply,
+                              model_question, protected_comment_reason)
 from .runtime import (SIGNAL_TIMEOUT, expire_active, faq_revision, id_value, incident, invalidate, lease_deadline,
                       media_directory, reply_deadline, reply_queue_blocked, room_grant)
 from .runtime_models import CommentEvent, DeviceSignal, LiveSession, PlaybackTask
@@ -303,6 +304,10 @@ def reserve_model_attempt(sessions, job):
         blocked = protected_comment_reason(event.text)
         if blocked:
             finish_model_status(event, blocked)
+            return "cancelled"
+        evidence = tuple(reply.evidence for reply in job.replies.values())
+        if not all_product_evidence_current(db, row, evidence, now):
+            finish_model_status(event, "model_evidence_changed")
             return "cancelled"
         return reserve_provider_call(db, row.workspace_id, "deepseek", deadline=job.deadline)
 

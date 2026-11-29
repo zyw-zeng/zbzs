@@ -191,13 +191,24 @@ def is_evidence_current(db, row, comment_id, now: datetime) -> bool:
 
 
 def current_product_evidence(db, row, evidence, now: datetime) -> bool:
-    current = db.execute(select(ProductFactVersion.expires_at, ProductFact.published_at).join(ProductFact, and_(
+    return all_product_evidence_current(db, row, (evidence,), now)
+
+
+def all_product_evidence_current(db, row, evidence, now: datetime) -> bool:
+    versions = db.execute(select(
+        ProductFactVersion.fact_id, ProductFactVersion.revision, ProductFactVersion.expires_at, ProductFact.published_at,
+    ).join(ProductFact, and_(
         ProductFactVersion.fact_id == ProductFact.id,
         ProductFactVersion.revision == ProductFact.published_revision,
         ProductFactVersion.workspace_id == ProductFact.workspace_id, ProductFactVersion.room_id == ProductFact.room_id,
     )).where(
-        ProductFact.id == evidence["id"], ProductFactVersion.revision == evidence["revision"],
+        ProductFact.id.in_({item["id"] for item in evidence}),
         ProductFact.workspace_id == row.workspace_id, ProductFact.room_id == row.room_id, ProductFact.published_at.is_not(None),
-    )).one_or_none()
-    return bool(current and iso(current.published_at) == evidence.get("published_at")
-                and (current.expires_at is None or as_utc(current.expires_at) > now))
+    ))
+    current_versions = {version.fact_id: version for version in versions}
+    for item in evidence:
+        current = current_versions.get(item["id"])
+        if (current is None or current.revision != item["revision"] or iso(current.published_at) != item.get("published_at")
+                or current.expires_at is not None and as_utc(current.expires_at) <= now):
+            return False
+    return True

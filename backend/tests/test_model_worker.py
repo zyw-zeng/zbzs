@@ -8,7 +8,7 @@ import httpx
 import pytest
 from sqlalchemy import select
 
-from app import worker
+from app import knowledge, provider_usage, worker
 from app.adapters.deepseek import DeepSeekSelector
 from app.db import as_utc, utc_now
 from app.models import RoomGrant
@@ -103,6 +103,88 @@ def test_model_worker_http_observes_without_persisting_audio(real_source_client)
     with scene.sessions() as db:
         assert db.scalar(select(PlaybackTask.id)) is None
     assert data(send(client, "GET", scene.path + "/comments", scene.android))["items"][0]["reason_code"] == "model_observed"
+
+
+@pytest.mark.parametrize("change", ["withdraw_only", "withdraw_secondary", "expires", "republished"])
+def test_model_worker_rechecks_all_candidate_evidence_before_outbound(real_source_client, monkeypatch, change):
+    client = real_source_client
+    scene = model_scene(client, "assist", scene_mode="shadow")
+    clock = utc_now()
+    monkeypatch.setattr(worker, "utc_now", lambda: clock)
+    monkeypatch.setattr(knowledge, "utc_now", lambda: clock)
+    monkeypatch.setattr(provider_usage, "utc_now", lambda: clock)
+    target_id = scene.fact_id
+    target_etag = scene.fact_tag
+    expires_at = clock + timedelta(milliseconds=500)
+    if change == "withdraw_secondary":
+        room_id = data(send(client, "GET", scene.path, scene.android))["room_id"]
+        draft = send(client, "POST", "/knowledge", scene.android, {"room_id": room_id, "product": "轻行椅",
+                     "topic": "尺寸", "keywords": ["占地"], "answer": "轻行椅包装盒约四十厘米宽。"})
+        target_id = data(draft, 201)["id"]
+        response = send(client, "POST", f"/knowledge/{target_id}/publish", scene.android, etag=draft.headers["ETag"])
+        data(response)
+        target_etag = response.headers["ETag"]
+    elif change == "expires":
+        draft = send(client, "PATCH", f"/knowledge/{target_id}", scene.android,
+                     {"expires_at": expires_at.isoformat()}, etag=target_etag)
+        data(draft)
+        response = send(client, "POST", f"/knowledge/{target_id}/publish", scene.android, etag=draft.headers["ETag"])
+        data(response)
+        target_etag = response.headers["ETag"]
+
+    worker.record_comment(scene.sessions, scene.subscription,
+                          candidate("withdrawn-model-candidate", clock, "轻行椅附袋子吗"), model_available=True)
+    job = worker.claim_model_decision(scene.sessions)
+    assert job is not None
+    expected = {scene.fact_id, target_id}
+    assert {reply.evidence["id"] for reply in job.replies.values()} == expected
+    candidate_to_keep = next(choice for choice, reply in job.replies.items() if reply.evidence["id"] == scene.fact_id)
+    if change == "expires":
+        clock = expires_at
+    else:
+        response = send(client, "POST", f"/knowledge/{target_id}/withdraw", scene.android, etag=target_etag)
+        assert data(response)["published_revision"] is None
+        if change == "republished":
+            clock += timedelta(milliseconds=10)
+            restored = data(send(client, "POST", f"/knowledge/{target_id}/publish", scene.android,
+                                 etag=response.headers["ETag"]))
+            earlier = job.replies[candidate_to_keep].evidence
+            assert restored["published_revision"] == earlier["revision"] and restored["published_at"] != earlier["published_at"]
+
+    claimed_jobs = iter((job,))
+    monkeypatch.setattr(worker, "claim_model_decision", lambda _sessions: next(claimed_jobs, None))
+    provider_calls = []
+
+    def provider(request):
+        body = json.loads(request.content)
+        provider_calls.append(json.loads(body["messages"][1]["content"]))
+        return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {
+            "role": "assistant", "content": json.dumps({"candidate_id": candidate_to_keep}),
+        }}]})
+
+    async def run_worker():
+        selector = DeepSeekSelector("test-only", http_transport=httpx.MockTransport(provider))
+        task = asyncio.create_task(worker.classify_comments(scene.sessions, selector))
+        try:
+            async with asyncio.timeout(4):
+                while True:
+                    if task.done():
+                        task.result()
+                    with scene.sessions() as db:
+                        event = db.get(CommentEvent, job.comment_id)
+                        if event.decision not in {"model_pending", "model_running"}:
+                            return event.reply_action, event.reason_code
+                    await asyncio.sleep(0.02)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    outcome = asyncio.run(run_worker())
+    assert not provider_calls
+    assert outcome == ("handoff", "model_evidence_changed")
+    assert data(send(client, "GET", "/provider-usage", scene.android))["deepseek"]["used"] == 0
+    with scene.sessions() as db:
+        assert db.scalar(select(PlaybackTask.id)) is None
 
 
 @pytest.mark.parametrize("operation", ["claim", "finish_after_deadline"])
