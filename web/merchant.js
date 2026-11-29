@@ -1,7 +1,7 @@
 import { idempotencyKey } from './api.js';
 import { knowledgePanel } from './knowledge.js';
 import { narrationPanel } from './narration.js';
-import { el, button, field, options, heading, panel, table, facts, empty, notice, errorArea, run, datetime, pill, showDialog, closeDialog, message, query } from './ui.js';
+import { el, button, field, options, heading, panel, table, facts, empty, notice, errorArea, run, datetime, validityDay, pill, showDialog, closeDialog, message, query } from './ui.js';
 
 function saveButton(label) { return el('button', { type: 'submit', class: 'btn btn-primary' }, label); }
 
@@ -12,27 +12,86 @@ function settingsValue(data, key) {
 }
 
 function showRoomForm(api, onCreated) {
-  const identifier = el('input', { required: true, maxlength: '100', spellcheck: 'false' });
-  const label = el('input', { required: true, maxlength: '100' });
-  const grant = el('input', { maxlength: '36', autocomplete: 'off' });
+  const identifier = el('select', { name: 'room_key', required: true });
+  const label = el('input', { name: 'label', maxlength: '100' });
   const submit = saveButton('添加直播间');
   const error = errorArea();
-  const form = el('form', { class: 'form' }, field('直播间标识', identifier), field('显示名称', label),
-    field('授权引用（选填）', grant, '已有授权记录时可留空。'), error, submit);
+  const listStatus = el('div', { class: 'stack' });
+  const form = el('form', { class: 'form' }, field('选择已授权直播间', identifier), listStatus,
+    field('显示名称（选填）', label, '留空时使用直播间标识。'), error, submit);
+  const eligible = new Map();
+  const isOpen = () => form.closest('dialog')?.open;
+  let loading = false;
+  let submitting = false;
   let fingerprint, key;
+
+  function updateControls() {
+    identifier.disabled = loading || submitting || !eligible.size;
+    label.disabled = submitting;
+    submit.disabled = identifier.disabled || !eligible.has(identifier.value);
+    const listAction = listStatus.querySelector('button');
+    if (listAction) listAction.disabled = submitting;
+  }
+
+  function drawChoices() {
+    const selected = identifier.value;
+    const choices = Array.from(eligible.values(), (room) => {
+      const use = room.allow_playback ? '可播报' : '仅观察';
+      const expiry = room.valid_until && validityDay(room.valid_until);
+      return [room.room_key, `${room.room_key} · ${use}${expiry ? ` · 有效至 ${expiry}` : ''}`];
+    });
+    identifier.replaceChildren(...options([['', '请选择直播间', true], ...choices],
+      eligible.has(selected) ? selected : ''));
+  }
+
+  async function loadEligible(cursor) {
+    if (loading || !isOpen()) return;
+    loading = true;
+    if (!cursor) { eligible.clear(); drawChoices(); }
+    updateControls();
+    listStatus.replaceChildren(notice('正在读取已授权直播间…'));
+    try {
+      const { data } = await api(`/rooms/eligible${query({ cursor, limit: 30 })}`);
+      if (!isOpen()) return;
+      for (const room of data.items) eligible.set(room.room_key, room);
+      drawChoices();
+      listStatus.replaceChildren();
+      if (!eligible.size) listStatus.append(empty('没有可添加的授权直播间。可以联系平台管理员核对房间授权。'));
+      if (data.next_cursor) listStatus.append(button('加载更多直播间', () => loadEligible(data.next_cursor), 'btn-small'));
+    } catch (failure) {
+      if (failure.name !== 'AbortError' && isOpen()) {
+        listStatus.replaceChildren(notice(message(failure), 'inline-error'), button('重试读取直播间', () => loadEligible(cursor), 'btn-small'));
+      }
+    } finally {
+      loading = false;
+      updateControls();
+    }
+  }
+
+  identifier.addEventListener('change', updateControls);
   form.addEventListener('submit', (event) => {
     event.preventDefault();
     run(submit, error, async () => {
-      const body = { room_key: identifier.value.trim(), label: label.value.trim(), authorization_ref: grant.value.trim() || undefined };
-      const next = JSON.stringify(body);
-      if (next !== fingerprint) { fingerprint = next; key = idempotencyKey(); }
-      await api('/rooms', { method: 'POST', body, headers: { 'Idempotency-Key': key } });
-      if (!form.closest('dialog')?.open) return;
-      closeDialog();
-      await onCreated();
-    });
+      const roomKey = identifier.value;
+      if (!eligible.has(roomKey)) throw new Error('请选择直播间。');
+      const body = { room_key: roomKey, label: label.value.trim() || roomKey };
+      submitting = true;
+      updateControls();
+      try {
+        const next = JSON.stringify(body);
+        if (next !== fingerprint) { fingerprint = next; key = idempotencyKey(); }
+        await api('/rooms', { method: 'POST', body, headers: { 'Idempotency-Key': key } });
+        if (isOpen()) closeDialog();
+        await onCreated();
+      } catch (failure) {
+        if (failure.code === 'room_authorization_required' || failure.code === 'room_already_added') await loadEligible();
+        if (failure.code === 'room_already_added') await onCreated();
+        throw failure;
+      } finally { submitting = false; }
+    }).finally(updateControls);
   });
   showDialog('添加授权直播间', form);
+  loadEligible();
 }
 
 export async function renderSettings(container, api, user) {

@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, JSON, String, Text, UniqueConstraint, or_, select
+from sqlalchemy import DateTime, ForeignKey, JSON, String, Text, UniqueConstraint, and_, or_, select
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from .db import Base, new_id, utc_now
@@ -81,14 +81,17 @@ class Room(Base):
     platform: Mapped[str] = mapped_column(String(30), default="douyin")
 
 
+def active_room_grant_filter(now: datetime):
+    return and_(RoomGrant.revoked_at.is_(None), or_(RoomGrant.valid_until.is_(None), RoomGrant.valid_until > now))
+
+
 def get_active_room_grant(db: Session, workspace_id: str, room_key: str,
                           platform: str = "douyin", now: datetime | None = None) -> RoomGrant | None:
     return db.scalar(select(RoomGrant).where(
         RoomGrant.workspace_id == workspace_id,
         RoomGrant.room_key == room_key,
         RoomGrant.platform == platform,
-        RoomGrant.revoked_at.is_(None),
-        or_(RoomGrant.valid_until.is_(None), RoomGrant.valid_until > (now or utc_now())),
+        active_room_grant_filter(now or utc_now()),
     ))
 
 

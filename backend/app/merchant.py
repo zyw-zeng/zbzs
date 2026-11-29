@@ -2,14 +2,15 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import Field
-from sqlalchemy import or_, select
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .accounts import Input, REDACT_HEADERS
 from .contracts import ApiError, success
 from .db import get_db, iso, utc_now
-from .models import Faq, FaqVersion, Installation, Room, RoomGrant, VoiceProfile, WorkspaceSettings, get_active_room_grant
+from .models import (Faq, FaqVersion, Installation, Room, RoomGrant, VoiceProfile, WorkspaceSettings,
+                     active_room_grant_filter, get_active_room_grant)
 from .mutations import idempotent, require_etag
 from .security import Principal, issue_access, require_android, require_merchant
 
@@ -73,11 +74,31 @@ def list_rooms(request: Request, limit: int = Query(default=100, ge=1, le=100),
         query = query.where(Room.id > cursor)
     rooms = list(db.scalars(query.order_by(Room.id).limit(limit + 1)))
     grants = set(db.execute(select(RoomGrant.platform, RoomGrant.room_key).where(
-        RoomGrant.workspace_id == principal.workspace_id, RoomGrant.revoked_at.is_(None),
-        or_(RoomGrant.valid_until.is_(None), RoomGrant.valid_until > utc_now()),
+        RoomGrant.workspace_id == principal.workspace_id, active_room_grant_filter(utc_now()),
     )).tuples())
     items = [room_data(room, (room.platform, room.room_key) in grants) for room in rooms[:limit]]
     return success(request, {"items": items, "next_cursor": rooms[limit - 1].id if len(rooms) > limit else None})
+
+
+@router.get("/rooms/eligible")
+def eligible_rooms(request: Request, limit: int = Query(default=50, ge=1, le=100),
+                   cursor: str | None = Query(default=None, min_length=1, max_length=100),
+                   principal: Principal = Depends(require_merchant), db: Session = Depends(get_db)):
+    already_bound = select(Room.id).where(
+        Room.workspace_id == RoomGrant.workspace_id, Room.platform == RoomGrant.platform,
+        Room.room_key == RoomGrant.room_key,
+    ).exists()
+    query = select(RoomGrant.room_key, RoomGrant.allow_playback, RoomGrant.valid_until).where(
+        RoomGrant.workspace_id == principal.workspace_id, RoomGrant.platform == "douyin",
+        active_room_grant_filter(utc_now()), ~already_bound,
+    )
+    if cursor is not None:
+        query = query.where(RoomGrant.room_key > cursor)
+    rows = db.execute(query.order_by(RoomGrant.room_key).limit(limit + 1)).all()
+    items = [{"room_key": key, "allow_playback": playback, "valid_until": iso(cutoff)}
+             for key, playback, cutoff in rows[:limit]]
+    marker = rows[limit - 1].room_key if len(rows) > limit else None
+    return success(request, {"items": items, "next_cursor": marker}, headers=REDACT_HEADERS)
 
 
 @router.post("/rooms")

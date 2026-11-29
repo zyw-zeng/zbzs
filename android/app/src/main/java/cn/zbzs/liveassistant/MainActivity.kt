@@ -87,6 +87,7 @@ class MainActivity : Activity() {
     private var showCommentLoading = false
     private var commentsFailed = false
     private var diagnosticDialog: AlertDialog? = null
+    private var roomDialog: AlertDialog? = null
     @Volatile private var trialAllowed = false
     private var refreshingSession = false
 
@@ -150,6 +151,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         diagnosticDialog?.dismiss()
+        roomDialog?.dismiss()
         jobs.shutdown()
         commentJobs.shutdownNow()
         super.onDestroy()
@@ -1019,31 +1021,132 @@ class MainActivity : Activity() {
 
     private fun addRoom() {
         val form = linear().apply { setPadding(dp(24), dp(6), dp(24), dp(12)) }
-        val key = form.field("直播间标识", "", "填写获准房间的标识")
-        val alias = form.field("名称", "", "如 门店直播间")
-        val authorization = form.field("授权引用", "", "如 平台工单编号")
+        val state = form.description("")
+        val picker = form.selector(emptyList(), 0)
+        val details = form.description("")
+        val alias = form.field("直播间名称（选填）", "", "留空使用直播间标识")
         val dialog = AlertDialog.Builder(this).setTitle("添加获准直播间").setView(form)
-            .setNegativeButton("返回", null).setPositiveButton("保存", null).create()
-        dialog.setOnShowListener {
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                val roomKey = key.text.toString().trim()
-                val label = alias.text.toString().trim()
-                if (roomKey.isEmpty() || label.isEmpty()) {
-                    if (roomKey.isEmpty()) key.error = "请输入直播间标识"
-                    if (label.isEmpty()) alias.error = "请输入直播间名称"
-                    return@setOnClickListener
-                }
-                val reference = authorization.text.toString().trim()
+            .setNegativeButton("返回", null).setNeutralButton("刷新授权", null)
+            .setPositiveButton("添加", null).create()
+        var eligible = emptyList<JSONObject>()
+        var pending = false
+        var requestKey: ActionKey? = null
+        fun chosenRoom() = eligible.getOrNull(picker.selectedItemPosition)
+
+        fun showSelection() {
+            val room = chosenRoom()
+            details.text = room?.let {
+                val capability = if (it.optBoolean("allow_playback")) "可值守播报" else "仅影子观察"
+                val expiry = it.text("valid_until")
+                if (expiry.isEmpty()) return@let capability
+                val localExpiry = runCatching {
+                    FACT_LOCAL_TIME.format(OffsetDateTime.parse(expiry).atZoneSameInstant(ZoneId.systemDefault()))
+                }.getOrDefault(expiry)
+                "$capability · 授权有效至 $localExpiry"
+            }.orEmpty()
+            picker.visibility = if (eligible.isEmpty()) View.GONE else View.VISIBLE
+            picker.isEnabled = !pending && room != null
+            alias.isEnabled = !pending && room != null
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = !pending && room != null
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).isEnabled = !pending
+        }
+
+        fun showRoomError(error: Throwable): Boolean {
+            if (error is ApiError && (error.status == 401 || error.status == 403 && !api.hasCredentials)) {
                 dialog.dismiss()
-                submit({
-                    api.call("POST", "rooms", json("room_key" to roomKey, "label" to label).apply {
-                        if (reference.isNotEmpty()) put("authorization_ref", reference)
-                    }, idempotencyKey = UUID.randomUUID().toString())
-                }) {
-                    reload()
+                handleError(error)
+                render()
+                return true
+            }
+            return false
+        }
+
+        fun loadEligible(staleMessage: String = "") {
+            val previous = chosenRoom()?.text("room_key")
+            pending = true
+            state.text = "正在读取获准直播间…"
+            showSelection()
+            jobs.execute {
+                val result = runCatching {
+                    val bound = if (staleMessage.isEmpty()) null else collection("rooms").filter { it.optBoolean("authorized") }
+                    collection("rooms/eligible").filter { it.text("room_key").isNotEmpty() } to bound
+                }
+                main.post {
+                    if (isDestroyed || !dialog.isShowing) return@post
+                    pending = false
+                    result.onSuccess { (available, bound) ->
+                        bound?.let {
+                            rooms = it
+                            render()
+                        }
+                        eligible = available
+                        picker.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item,
+                            available.map { it.text("room_key") })
+                        if (available.isNotEmpty()) {
+                            picker.setSelection(available.indexOfFirst { it.text("room_key") == previous }.coerceAtLeast(0))
+                        }
+                        val hint = if (available.isEmpty()) "暂无待添加的获准直播间。需新增时请联系管理员授权。" else "选择一个获准的直播间。"
+                        state.text = listOf(staleMessage, hint).filter(String::isNotEmpty).joinToString("\n")
+                    }.onFailure { error ->
+                        if (showRoomError(error)) return@post
+                        eligible = emptyList()
+                        picker.adapter = null
+                        state.text = "无法读取获准直播间，请点击刷新授权。"
+                    }
+                    showSelection()
                 }
             }
         }
+
+        dialog.setOnShowListener {
+            picker.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) = showSelection()
+                override fun onNothingSelected(parent: AdapterView<*>?) = showSelection()
+            }
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener { loadEligible() }
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val roomKey = chosenRoom()?.text("room_key") ?: return@setOnClickListener
+                val label = alias.text.toString().trim().ifEmpty { roomKey }
+                if (label.codePointCount(0, label.length) > 100) {
+                    alias.error = "直播间名称最多 100 字"
+                    return@setOnClickListener
+                }
+                val signature = "$roomKey:$label"
+                val key = requestKey?.takeIf { it.signature == signature }?.value
+                    ?: UUID.randomUUID().toString().also { requestKey = ActionKey(signature, it) }
+                pending = true
+                dialog.setCancelable(false)
+                dialog.getButton(AlertDialog.BUTTON_NEGATIVE).isEnabled = false
+                state.text = "正在添加直播间…"
+                showSelection()
+                jobs.execute {
+                    val result = runCatching {
+                        api.call("POST", "rooms", json("room_key" to roomKey, "label" to label), idempotencyKey = key)
+                    }
+                    main.post {
+                        if (isDestroyed || !dialog.isShowing) return@post
+                        pending = false
+                        result.onSuccess {
+                            dialog.dismiss()
+                            reload()
+                        }.onFailure { error ->
+                            if (showRoomError(error)) return@post
+                            dialog.setCancelable(true)
+                            dialog.getButton(AlertDialog.BUTTON_NEGATIVE).isEnabled = true
+                            if (error is ApiError && error.status in listOf(403, 409)) {
+                                loadEligible(error.message.orEmpty().ifEmpty { "房间授权已更新。" })
+                            } else {
+                                state.text = error.message ?: "添加失败，请重试。"
+                                showSelection()
+                            }
+                        }
+                    }
+                }
+            }
+            loadEligible()
+        }
+        dialog.setOnDismissListener { if (roomDialog === dialog) roomDialog = null }
+        roomDialog = dialog
         dialog.show()
     }
 
@@ -1513,6 +1616,7 @@ class MainActivity : Activity() {
 
     private fun signOut() {
         diagnosticDialog?.dismiss()
+        roomDialog?.dismiss()
         loggedIn = false
         passwordValue = ""
         deviceId = ""

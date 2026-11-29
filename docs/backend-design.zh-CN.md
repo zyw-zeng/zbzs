@@ -374,7 +374,8 @@ Android 在确认音轨开始送音时记录 `playing`，按播放位置确认�
 | 方法与路径 | 契约与权限 |
 | --- | --- |
 | `GET/PATCH /settings` | Web 与 Android 商户读取默认房间、默认音色、配置版本及 `reply_model_mode`。模型模式为 `off`、`observe` 或 `assist`。更新只提交修改字段，带 `If-Match`，不匹配返回 `412` 与当前版本 |
-| `GET/POST /rooms` | 查询已获授权房间或添加经核验的房间。提交平台房间标识和授权引用，服务端核验归属及用途。客户端不能提供采集连接地址或上游秘密 |
+| `GET /rooms/eligible` | Web 与 Android 商户读取当前工作区获准但尚未添加的抖音房间。每项包含 `room_key`、`allow_playback` 和 `valid_until`，有效期为 UTC 截止时刻或空值。用 `limit` 和 `cursor` 分页，响应含 `next_cursor`，审批编号保存在管理员审计中 |
+| `GET/POST /rooms` | 查看当前工作区已添加的房间及授权状态，或按 `room_key` 和 `label` 加入房间。添加时再次查询有效授权。旧客户端可传已有授权记录的内部 ID `authorization_ref`。采集地址和上游凭据由部署方配置 |
 | `GET/POST /faq`、`GET/PATCH /faq/{id}`、`POST /faq/{id}/publish` | 两端读取／创建草稿、编辑和发布。详情返回草稿独立 `ETag`，编辑／发布使用该标签提交 `If-Match`。新回复引用当前发布版本 |
 | `GET/POST /knowledge`、`GET/PATCH /knowledge/{id}`、`POST /knowledge/{id}/publish`、`POST /knowledge/{id}/withdraw` | 两端按房间维护商品资料。草稿和生效快照分别返回版本及到期时间。写入以 `If-Match` 防并发覆盖，创建和发布状态操作按幂等键重试 |
 | `GET/POST /narration`、`GET/PATCH /narration/{id}`、`POST /narration/{id}/publish`、`POST /narration/{id}/withdraw` | 两端按房间维护有序讲解稿和轮间等待。草稿写入与发布状态操作使用 `If-Match`，创建与发布状态操作按幂等键重试 |

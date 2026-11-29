@@ -30,7 +30,7 @@ if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 
 ## 接入已授权的房间
 
-管理员在 Web 创建商户。在另一个 PowerShell 窗口回到同一 `backend` 目录，设置 `$python = '.\.venv\Scripts\python.exe'`，录入实际审批信息。`run` 将同一份 `.env` 交给操作命令，由该命令校验所需配置。首次录入使用影子模式。商户在 Web 或 Android 添加房间，再运行房间预检。
+管理员在 Web 创建商户。在另一个 PowerShell 窗口回到同一 `backend` 目录，设置 `$python = '.\.venv\Scripts\python.exe'`，录入实际审批信息。`run` 将同一份 `.env` 交给操作命令，由该命令校验所需配置。首次录入使用影子模式。商户在 Web 或 Android 从授权列表选择房间，名称可留空，然后运行房间预检。
 
 ```powershell
 $actor = '替换为平台管理员账号'
