@@ -1,4 +1,5 @@
 import { el, button, field, options, heading, panel, table, facts, empty, notice, errorArea, datetime, businessDay, validityDay, pill, query, showDialog, message } from './ui.js';
+import { deviceStatusPanel } from './device-status.js';
 
 const incidentLabels = {
   source_disconnect: '评论源断连', comment_disconnect: '评论源断连', tts_failed: '语音合成失败', tts_timeout: '语音合成超时',
@@ -157,8 +158,10 @@ export async function renderReports(container, api, mode, { overview = false, us
   const trends = panel('助播趋势', '按北京时间和场次开场日期统计。', trendBody);
   const current = panel('当前资格与设备', '资格和设备状态按所选商户显示当前快照。', recentStatus,
     el('a', { href: '#/admin/users', class: 'btn btn-small' }, '管理用户'));
+  const deviceStatus = admin ? null : deviceStatusPanel(api);
   const title = overview ? '平台总览' : (admin ? '数据分析' : '数据统计');
   container.replaceChildren(heading(title, admin ? '查看账号使用和直播运行情况。' : '查看本工作区的助播记录和运行异常。', filters), filterWarning, metrics,
+    ...(deviceStatus ? [deviceStatus.element] : []),
     overview ? el('div', { class: 'report-grid' }, sessions, current) : el('div', { class: 'report-grid' }, trends, exceptions),
     !overview && sessions, windowNode);
 
@@ -299,5 +302,5 @@ export async function renderReports(container, api, mode, { overview = false, us
 
   range.addEventListener('change', load);
   scope.addEventListener('change', () => { selectedUser = scope.value; load(); });
-  await Promise.all([loadFilter(), load()]);
+  await Promise.all([loadFilter(), load(), deviceStatus?.load()]);
 }

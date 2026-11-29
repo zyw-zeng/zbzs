@@ -325,6 +325,7 @@ Android 在确认音轨开始送音时记录 `playing`，按播放位置确认�
 | --- | --- |
 | 助播场次、活跃商户 | 按场次 ID 计数，活跃商户为该集合中去重的 `workspace_id`。趋势按业务日的场次启动时间分桶，补全无场次的日期 |
 | 当前账号资格 | 管理员总览按查询时点和所选商户展示有效、待续期、过期和停用数量。待续期包含从今天到第 14 天内到期的有效账号。所选最后一天仍有效，已停用优先归为停用。时间范围切换只影响助播统计 |
+| Android 设备状态 | 查询时点前 4 秒内，来自未撤销安装的设备上报视为在线。USB 就绪取在线设备的路由上报。直播配置与数据统计按工作区显示设备数、USB 就绪数、最新在线上报和快照时间 |
 | 已播答复 | 只计上述场次下 `task_kind=reply` 且持久化为 `completed` 的任务，按 `task_id` 去重。分桶继承场次启动业务日，跨午夜完成仍计入归属场次，终端完成送音与观众可听分别统计 |
 | 异常场次 | 场次集合中至少有一个已登记异常的场次，单场只计一次 |
 | 异常次数与分类 | 按稳定的异常事件 ID 计数，按类别分组。重传复用事件 ID，恢复后再失败形成新事件。持续性故障在一次异常开放期间只计一次 |
@@ -385,6 +386,7 @@ Android 在确认音轨开始送音时记录 `playing`，按播放位置确认�
 | `GET/POST /narration`、`GET/PATCH /narration/{id}`、`POST /narration/{id}/publish`、`POST /narration/{id}/withdraw` | 两端按房间维护有序讲解稿和轮间等待。草稿写入与发布状态操作使用 `If-Match`，创建与发布状态操作按幂等键重试 |
 | `GET /voice-profiles` | 商户读取工作区可用音色及显示名 |
 | `GET /reports/{summary,trends,sessions,exceptions}`、`GET /reports/sessions/{id}` | 商户查看自身报表。`range_days=7` 或 `30`，支持可选 `room_id`，汇总、趋势和下钻采用同一过滤与口径。单场返回最近 20 条 `comment_decisions` |
+| `GET /reports/device-status` | 商户读取当前工作区 `online_devices`、`usb_ready_devices`、`latest_online_at` 和 `as_of`。快照独立于日期和房间筛选。没有在线设备时 `latest_online_at` 为空 |
 | `POST /app/installations` | Android 登录后按工作区和安装标识幂等登记并获取独立设备身份。登记设备后仍须取得场次短期播放租约 |
 | `POST /app/installations/{id}/token` | Android 用仍有效的商户会话为该安装实例取得或续领设备短期令牌。校验安装归属、状态和凭据版本，响应不可缓存 |
 | `POST /app/sessions`、`GET /app/sessions/{id}` | Android 创建准备中的场次或读取状态。请求指定授权 `room_id`、登记 `device_id` 和允许的 `mode`。读取分别返回会话、平台场次、评论源、USB 及设备租约状态 |

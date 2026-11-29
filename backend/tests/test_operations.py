@@ -1,7 +1,9 @@
-from datetime import timedelta
+from datetime import datetime, timedelta
 from uuid import uuid4
 
+from app import runtime_reports
 from app.db import utc_now
+from app.models import Installation
 from app.runtime_models import CommentEvent, DeviceSignal, LiveIncident, LiveSession, PlaybackReceipt, PlaybackTask
 from test_runtime import data, login, send
 from test_worker import PLATFORM_SESSION_ID, provision, real_source_client
@@ -35,6 +37,53 @@ def test_operations_empty_and_admin_scoped(real_source_client):
     merchant = login(client, account["username"], account["initial_password"], "web")
     assert "admin:operations" not in data(send(client, "GET", "/me", merchant))["capabilities"]
     assert send(client, "GET", PATH, merchant).status_code == 403
+
+
+def test_merchant_device_snapshot_uses_current_workspace_and_fresh_signal(real_source_client, monkeypatch):
+    client = real_source_client
+    admin = admin_token(client)
+    primary, other = [data(send(client, "POST", "/admin/users", admin, {
+        "username": name, "workspace_name": name, "valid_until": "2099-12-31",
+    }), 201) for name in ("device-owner", "device-other")]
+    web = login(client, primary["username"], primary["initial_password"], "web")
+    android = login(client, primary["username"], primary["initial_password"], "android")
+    other_web = login(client, other["username"], other["initial_password"], "web")
+    now = utc_now()
+
+    class SnapshotClock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr(runtime_reports, "datetime", SnapshotClock)
+    path = "/reports/device-status"
+    assert send(client, "GET", path).status_code == 401
+    assert send(client, "GET", path, admin).status_code == 403
+    assert data(send(client, "GET", path, web)) == {
+        "online_devices": 0, "usb_ready_devices": 0, "latest_online_at": None, "as_of": now.isoformat(),
+    }
+
+    with client.app.state.session_factory.begin() as db:
+        for account, age, usb, revoked in (
+            (primary, 1, True, False), (primary, 0, False, False),
+            (primary, 4, True, False), (primary, 0, True, True), (primary, -1, True, False),
+            (other, 1, True, False),
+        ):
+            installation = Installation(workspace_id=account["workspace_id"], user_id=account["id"],
+                                        installation_id=str(uuid4()), label="private-device", revoked_at=now if revoked else None)
+            db.add(installation)
+            db.flush()
+            db.add(DeviceSignal(device_id=installation.id, workspace_id=account["workspace_id"], connection_id=str(uuid4()),
+                                seen_at=now - timedelta(seconds=age), usb_ready=usb, route="private-route"))
+
+    for token in (web, android):
+        response = send(client, "GET", path, token)
+        assert data(response) == {
+            "online_devices": 2, "usb_ready_devices": 1, "latest_online_at": now.isoformat(), "as_of": now.isoformat(),
+        }
+        assert "no-store" in response.headers["Cache-Control"]
+    assert data(send(client, "GET", path, other_web))["online_devices"] == 1
+    assert data(send(client, "GET", "/reports/summary?range_days=30", web))["online_devices"] == 2
 
 
 def test_operations_keeps_source_health_independent_of_comments_and_redacts_details(real_source_client):

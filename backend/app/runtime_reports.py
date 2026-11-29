@@ -6,9 +6,9 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy import func, select
 
-from .accounts import SHANGHAI, expiry_cutoff, merchant as merchant_account
+from .accounts import REDACT_HEADERS, SHANGHAI, expiry_cutoff, merchant as merchant_account
 from .contracts import ApiError, success
-from .models import Entitlement, Membership, Room, User, Workspace
+from .models import Entitlement, Installation, Membership, Room, User, Workspace
 from .pipeline import pipeline_snapshot
 from .runtime import Db, SIGNAL_TIMEOUT, recent_comments, session_view, stamp
 from .runtime_contracts import report_window, utc
@@ -63,6 +63,19 @@ def account_status_counts(db, now, user_id):
     return dict(db.execute(query).mappings().one())
 
 
+def device_status(db, now, workspace_id):
+    query = select(func.count(), func.count().filter(DeviceSignal.usb_ready.is_(True)),
+                   func.max(DeviceSignal.seen_at)).select_from(DeviceSignal).join(
+        Installation, Installation.id == DeviceSignal.device_id,
+    ).where(Installation.revoked_at.is_(None), Installation.workspace_id == DeviceSignal.workspace_id,
+            DeviceSignal.seen_at > now - SIGNAL_TIMEOUT, DeviceSignal.seen_at <= now)
+    if workspace_id is not None:
+        query = query.where(DeviceSignal.workspace_id == workspace_id)
+    online, ready, latest = db.execute(query).one()
+    return {"online_devices": online, "usb_ready_devices": ready,
+            "latest_online_at": stamp(latest), "as_of": stamp(now)}
+
+
 def report_result(db, report, days, workspace_id, room_id, cursor, limit, *, now=None):
     if days not in {7, 30}:
         raise ApiError(422, "invalid_report_days", "统计区间只能选择 7 天或 30 天。")
@@ -72,19 +85,18 @@ def report_result(db, report, days, workspace_id, room_id, cursor, limit, *, now
     replies, incidents = report_counts(db, [row.id for row in sessions])
     fault_counts = Counter(item.session_id for item in incidents)
     if report == "summary":
-        online = select(func.count()).select_from(DeviceSignal).where(DeviceSignal.seen_at > now - SIGNAL_TIMEOUT)
         running = select(func.count()).select_from(LiveSession).where(
             LiveSession.status == "active", LiveSession.lease_expires_at > now,
         )
         if workspace_id is not None:
-            online = online.where(DeviceSignal.workspace_id == workspace_id)
             running = running.where(LiveSession.workspace_id == workspace_id)
         if room_id is not None:
             running = running.where(LiveSession.room_id == room_id)
         return {"active_users": len({row.workspace_id for row in sessions}), "active_sessions": db.scalar(running),
                 "session_count": len(sessions), "reply_count": sum(replies.values()),
                 "incident_session_count": len(fault_counts), "incident_count": len(incidents),
-                "online_devices": db.scalar(online), "window_start": stamp(start), "window_end": stamp(end), "as_of": stamp(now)}
+                "online_devices": device_status(db, now, workspace_id)["online_devices"],
+                "window_start": stamp(start), "window_end": stamp(end), "as_of": stamp(now)}
     if report == "exceptions":
         counts = Counter(item.code for item in incidents)
         return {"items": [{"code": code, "count": count} for code, count in sorted(counts.items())]}
@@ -111,6 +123,11 @@ def report_result(db, report, days, workspace_id, room_id, cursor, limit, *, now
     return {"items": [{**session_view(row), "workspace_name": names.get(row.workspace_id),
                        "reply_count": replies.get(row.id, 0), "incident_count": fault_counts[row.id]} for row in items],
             "next_cursor": items[-1].id if items and start_index + limit < len(sessions) else None}
+
+
+@reports_router.get("/reports/device-status")
+def merchant_device_status(request: Request, db: Db, actor: Merchant):
+    return success(request, device_status(db, datetime.now(UTC), actor.workspace_id), headers=REDACT_HEADERS)
 
 
 @reports_router.get("/reports/{report}")
