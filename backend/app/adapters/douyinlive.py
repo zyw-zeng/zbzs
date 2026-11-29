@@ -17,6 +17,7 @@ from ..db import as_utc, utc_now
 
 MAX_FRAME_BYTES = 64 * 1024
 MAX_COMMENT_LENGTH = 1000
+COMMENT_MAX_AGE = timedelta(seconds=8)
 TIMESTAMP_PROXIMITY_SECONDS = 60
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _STATUS_CODES = {
@@ -57,6 +58,10 @@ class CommentCandidate:
     platform_session_id: str | None
     fresh_for_playback: bool
     timestamp_evidence: tuple[str, str] | None = None
+
+    def is_fresh_at(self, now: datetime) -> bool:
+        return bool(self.fresh_for_playback and self.source_message_id and self.source_at
+                    and now - COMMENT_MAX_AGE <= as_utc(self.source_at) <= now)
 
 
 def _fixed_base(value: str, schemes: tuple[str, ...]) -> str:

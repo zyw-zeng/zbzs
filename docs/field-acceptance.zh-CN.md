@@ -34,7 +34,7 @@ $roomKey = '替换为已授权房间标识'
 & $python -m app.launch --env-file .env run preflight --workspace $workspace --room-key $roomKey --mode attended --observe-seconds 20
 ```
 
-`fresh_comment=true` 说明观察到的事件通过当前场次和时间识别。Android USB 自检、设备送音和观众端实际听音分别验收。
+`fresh_comment=true` 说明观察到的事件属于本次平台场次和订阅窗口，具有消息标识，且核验时距来源时间不超过 8 秒。先收到延迟超过 8 秒的同场评论时，页面和命令行值守检查会继续等待及时到达的评论。影子观察可以记录延迟样本，并标记 `fresh_comment=false`。Android USB 自检、设备送音和观众端实际听音分别验收。
 
 开播前安排时段时，为只读预检增加 `--planned-minutes`。记录 `authorization_window.effective_valid_until`、`limiting_factor`、计划结束时间及 `plan.coverage`。在试点实例验证计划结束早于授权截止时为 `covered`，等于或晚于截止时为 `expires_by_plan_end`。计划时长从读取授权时起算，实际开播推迟时重新检查。对照商户 Web 和 Android 显示的北京时间。
 

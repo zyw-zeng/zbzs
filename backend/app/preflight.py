@@ -163,7 +163,7 @@ async def inspect_source(adapter, args, checks, *, probe_timeout: float | None =
                                 continue
                             diagnosis.observe(event)
                         if checks["source_observation"] != "received":
-                            fresh = bool(event.fresh_for_playback and event.source_message_id and event.source_at)
+                            fresh = event.is_fresh_at(utc_now())
                             observation = {"received_at": iso(event.received_at), "source_at": iso(event.source_at),
                                            "fresh_comment": fresh}
                             checks["source_observation"] = "received" if args.mode == "shadow" or fresh else "unverified_comment"

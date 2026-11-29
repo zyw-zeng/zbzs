@@ -1,5 +1,7 @@
+import asyncio
 import json
 from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import select
@@ -124,6 +126,51 @@ def test_preflight_will_observe_only_authorized_room(real_source_client, monkeyp
     assert checked["observation"]["fresh_comment"] is True
     assert checked["observation"]["received_at"]
     assert "内容不应出现在预检输出" not in output and "test-only-source-key" not in output
+
+
+@pytest.mark.parametrize(("mode", "later_age", "expected_status", "expected_age", "fresh"), [
+    ("attended", None, "unverified_comment", 9, False),
+    ("attended", 1, "received", 1, True),
+    ("attended", 8, "received", 8, True),
+    ("shadow", None, "received", 9, False),
+])
+def test_source_observation_uses_the_worker_comment_age_limit(monkeypatch, mode, later_age, expected_status,
+                                                             expected_age, fresh):
+    from app import preflight
+
+    started = utc_now().replace(microsecond=0)
+    clock = started
+    platform_id = "90000001"
+    ages = (9,) if later_age is None else (9, later_age)
+
+    class Source(DouyinLiveAdapter):
+        async def probe(self, room):
+            return RoomProbe("online", platform_id, True)
+
+        async def events(self, room, **options):
+            nonlocal clock
+            yield RoomStatus("ROOM_ONLINE", "online", room, clock)
+            for message_id, age in enumerate(ages, 1):
+                clock = started + timedelta(seconds=8 + message_id)
+                platform_time = clock - timedelta(seconds=age)
+                frame = {"method": "WebcastChatMessage", "content": "本地联调评论", "common": {
+                    "roomId": platform_id, "msgId": str(message_id), "createTime": int(platform_time.timestamp()),
+                }}
+                parsed = self.parse_frame(json.dumps(frame), room, received_at=clock, **options)
+                assert parsed.fresh_for_playback
+                yield parsed
+            raise TimeoutError
+
+    monkeypatch.setattr(preflight, "utc_now", lambda: clock)
+    adapter = Source("http://127.0.0.1:9", "ws://127.0.0.1:9", "local-test-only", timestamp_unit="seconds")
+    args = SimpleNamespace(room_key=ROOM_KEY, observe_seconds=10, mode=mode)
+    checks = {"source_probe": "not_checked", "source_observation": "not_checked"}
+
+    observation = asyncio.run(preflight.inspect_source(adapter, args, checks))
+
+    assert checks == {"source_probe": "online", "source_observation": expected_status}
+    assert observation == {"received_at": iso(clock), "source_at": iso(clock - timedelta(seconds=expected_age)),
+                           "fresh_comment": fresh}
 
 
 def test_preflight_timestamp_diagnosis_samples_authorized_confirmed_comments_without_configured_unit(

@@ -6,7 +6,7 @@ const probeLabels = {
 };
 const observationLabels = {
   not_checked: '本次未观察评论', received: '已收到评论', no_comment: '观察期间未收到评论',
-  unverified_comment: '已收到评论，评论时间未核实', not_confirmed: '评论连接状态待确认',
+  unverified_comment: '收到待核对的评论样本', not_confirmed: '评论连接状态待确认',
   connection_closed: '观察连接提前关闭', offline: '观察期间房间转为离线', account_no_room: '观察期间账号失去直播间',
   ended: '观察期间直播结束', not_found: '观察期间找不到直播间', unknown: '观察期间房间状态待确认', unavailable: '观察期间评论源不可用',
 };
@@ -35,7 +35,7 @@ function resultFields(data, roomId) {
   const fresh = data.source_observation === 'received' && observation?.fresh_comment === true && received && sourceTime;
   if (received || data.source_observation === 'received' || data.source_observation === 'unverified_comment') {
     fields.push(['服务端接收时间', received || '待核对'], ['评论时间', sourceTime || '待核对'],
-      ['评论时间验证', fresh ? '已核实为本次检查期间的新评论' : '评论时间未核实']);
+      ['评论时间验证', fresh ? '已核实为本次检查期间及时到达的新评论' : '样本尚未通过新鲜性校验']);
   }
   fields.push(['检查时间', `${checkedAt} · 北京时间`]);
   return [facts(fields), data.source_probe === 'online' && !fresh

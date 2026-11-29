@@ -14,7 +14,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import aliased, sessionmaker
 
 from .adapters.deepseek import DeepSeekSelector, SelectorError
-from .adapters.douyinlive import CommentCandidate, DouyinLiveAdapter, RoomStatus, SourceUnavailable
+from .adapters.douyinlive import COMMENT_MAX_AGE, CommentCandidate, DouyinLiveAdapter, RoomStatus, SourceUnavailable
 from .adapters.minimax import MiniMaxTTS, TtsError
 from .config import (
     DEFAULT_REPLY_SYNTHESIS_CONCURRENCY, MAX_REPLY_SYNTHESIS_CONCURRENCY, REPLY_SYNTHESIS_CONCURRENCY_ENV,
@@ -38,7 +38,6 @@ SOURCE_LEASE = timedelta(seconds=5)
 SOURCE_MAINTENANCE_INTERVAL = 1.0
 SOURCE_REVERIFY_INTERVAL = 30.0
 SOURCE_EVIDENCE_MAX_AGE = timedelta(seconds=35)
-COMMENT_MAX_AGE = timedelta(seconds=8)
 GENERATION_LEASE = timedelta(seconds=9)
 MODEL_BUDGET = timedelta(seconds=2.5)
 MODEL_ADMISSION_INTERVAL = timedelta(seconds=5)
@@ -163,8 +162,7 @@ def record_comment(sessions, subscription, event: CommentCandidate, *, model_ava
         if len(event.text.strip()) > 400:
             ReplyDecision("ignore", "comment_too_long").record(result)
             return
-        fresh = (event.fresh_for_playback and event.source_message_id and event.source_at
-                 and now - COMMENT_MAX_AGE <= as_utc(event.source_at) <= now)
+        fresh = event.is_fresh_at(now)
         if row.mode == "attended" and not fresh:
             ReplyDecision("ignore", "source_unverified").record(result)
             return
