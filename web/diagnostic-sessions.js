@@ -1,5 +1,6 @@
 import { el, button, table, empty, errorArea, pill, datetime, message, query } from './ui.js';
 import { sessionStatusReason } from './session-status-reason.js';
+import { reportMerchant } from './report-merchant.js';
 
 const modeLabels = { shadow: '影子观察', attended: '值守助播' };
 const sourceLabels = { douyinlive: '抖音评论源', fixture: '本地联调（模拟）' };
@@ -50,7 +51,7 @@ export function diagnosticSessionsPanel(api, { admin, getFilters, showDetail, si
       listing.replaceChildren(table(columns, rows.map((item) => {
         const reason = sessionStatusReason(item);
         return [
-          ...(admin ? [item.workspace_name] : []), item.room_label,
+          ...(admin ? [reportMerchant(item)] : []), item.room_label,
           el('div', {}, sessionModeLabel(item.mode), el('div', { class: 'muted small' }, sessionSourceLabel(item.source))), datetime(item.created_at),
           el('div', {}, pill(item.status, item.status === 'active' ? '运行中' : null),
             reason && el('div', { class: 'muted small' }, `${reason[0]} ${reason[1]}`)),

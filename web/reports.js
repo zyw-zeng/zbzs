@@ -6,6 +6,7 @@ import { audioFocusReason, sessionStatusReason } from './session-status-reason.j
 import { listenerChecksPanel } from './listener-checks.js';
 import { exceptionEventsPanel } from './exception-events.js';
 import { commentReviewPanel } from './comment-review.js';
+import { merchantDisplayName, reportMerchant } from './report-merchant.js';
 
 const sourceFaultLabels = {
   source_disconnected: '评论源断连', source_lease_expired: '评论源租约已过期', source_unavailable: '评论源不可用',
@@ -299,7 +300,7 @@ export async function showSessionDetail(api, id, roomName, { admin = false, task
       const audioFocusRecovery = data.status === 'paused' && audioFocusReason(data.status_reason_code);
       playbackWarning.hidden = true;
       body.replaceChildren(facts([
-        ...(admin ? [['商户', data.workspace_name]] : []), ['直播间', data.room_label], ['业务场次编号', data.id],
+        ...(admin ? [['商户', reportMerchant(data)]] : []), ['直播间', data.room_label], ['业务场次编号', data.id],
         ['模式', sessionModeLabel(data.mode)], ['评论来源', sessionSourceLabel(data.source)],
         ['创建时间', datetime(data.created_at)], ['开场时间', datetime(data.started_at)],
         ['结束时间', datetime(data.ended_at)], ['状态', pill(data.status, data.status === 'active' ? '运行中' : null)],
@@ -444,20 +445,21 @@ export async function renderReports(container, api, mode, { overview = false, us
 
   function drawSessions(data, selection, append = false) {
     const focused = document.activeElement;
-    const focusKey = sessionBody.contains(focused) ? focused.dataset.sessionAction : null;
+    const focusAttribute = focused?.hasAttribute('data-merchant-scene') ? 'data-merchant-scene' : 'data-session-action';
+    const focusKey = sessionBody.contains(focused) ? focused.getAttribute(focusAttribute) : null;
     rows = append ? [...rows, ...data.items] : data.items;
     nextButton = null;
     updatePagination();
     if (!rows.length) { sessionBody.replaceChildren(empty('当前范围内没有助播场次。')); return; }
     const columns = [...(admin ? ['商户'] : []), '直播间', '来源', '开场时间', '状态', '已播答复', '异常', '详情'];
     sessionBody.replaceChildren(table(columns, rows.map((item) => [
-      ...(admin ? [item.workspace_name] : []), item.room_label, sessionSourceLabel(item.source),
+      ...(admin ? [reportMerchant(item)] : []), item.room_label, sessionSourceLabel(item.source),
       datetime(item.started_at), pill(item.status, item.status === 'active' ? '运行中' : null),
       number(item.reply_count), number(item.incident_count), el('button', { class: 'button-link', type: 'button', 'data-session-action': item.id,
         onclick: () => showSessionDetail(api, item.id, item.room_label, { admin }) }, '查看'),
     ])));
-    if (focusKey) Array.from(sessionBody.querySelectorAll('[data-session-action]'))
-      .find((button) => button.dataset.sessionAction === focusKey)?.focus({ preventScroll: true });
+    if (focusKey) Array.from(sessionBody.querySelectorAll(`[${focusAttribute}]`))
+      .find((control) => control.getAttribute(focusAttribute) === focusKey)?.focus({ preventScroll: true });
     if (data.next_cursor) {
       const pageError = errorArea();
       nextButton = button('加载更多', () => loadNext(selection, data.next_cursor, pageError), 'btn-small');
@@ -587,7 +589,8 @@ export async function renderReports(container, api, mode, { overview = false, us
     const choices = new Map();
     try {
       for await (const items of readCursorPages(api, admin ? '/admin/users' : '/rooms', signal)) {
-        for (const item of items) choices.set(item.id, admin ? item.workspace_name || item.username : item.label || item.room_key);
+        for (const item of items) choices.set(item.id,
+          admin ? merchantDisplayName(item.workspace_name, item.username) : item.label || item.room_key);
       }
       if (!isAttached()) return;
       filterChoices = choices;

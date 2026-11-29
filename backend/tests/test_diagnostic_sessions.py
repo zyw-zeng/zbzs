@@ -5,12 +5,74 @@ from uuid import uuid4
 import pytest
 
 from app import runtime_reports, worker
+from app.models import Membership
 from app.runtime_models import CommentEvent
 from app.security import authenticate_token
 from test_audio_readiness import open_room
 from test_playback_latency import add_devices, add_scene
 from test_runtime import data, login, send
 from test_worker import PLATFORM_SESSION_ID, provision, real_source_client
+
+
+def test_admin_scene_reports_link_the_recorded_account_with_the_correct_managed_workspace(real_source_client):
+    client = real_source_client
+    state = client.app.state
+    admin = login(client, "platform-admin", "local-worker-admin-only", "web")
+    merchants = [open_room(client, admin, name) for name in ("same-name-a", "same-name-b")]
+    expected_scenes = {}
+    expected_observations = {}
+    now = datetime.now(UTC)
+    with state.session_factory.begin() as db:
+        for owner, _web, android, room_id in merchants:
+            actor = authenticate_token(db, android, state.settings)
+            device, _ = add_devices(db, actor)
+            for mode, expected in (("attended", expected_scenes), ("shadow", expected_observations)):
+                scene = add_scene(db, actor, room_id, device, now - timedelta(minutes=5), mode=mode)
+                scene.ended_at = now - timedelta(minutes=1)
+                expected[scene.id] = owner
+
+    def get(path, token=admin):
+        return data(send(client, "GET", path, token))
+
+    def assert_identity(row, owner):
+        assert row["workspace_name"] == "开播准备"
+        assert row["merchant_user_id"] == owner["id"]
+        assert row["merchant_username"] == owner["username"]
+
+    prefix = "/admin/analytics"
+    dashboard = get(prefix + "/dashboard?limit=1")
+    second = get(f"{prefix}/dashboard?limit=1&{urlencode({'cursor': dashboard['sessions']['next_cursor']})}")
+    pages = dashboard["sessions"]["items"] + second["sessions"]["items"]
+    for rows, expected in (
+        (pages, expected_scenes),
+        (get(prefix + "/sessions")["items"], expected_scenes),
+        (get(prefix + "/diagnostic-sessions")["items"], expected_observations),
+    ):
+        assert {row["id"] for row in rows} == set(expected)
+        for row in rows:
+            assert_identity(row, expected[row["id"]])
+            assert_identity(get(f"{prefix}/sessions/{row['id']}"), expected[row["id"]])
+            account = get(f"/admin/users/{row['merchant_user_id']}")
+            assert account["workspace_id"] == expected[row["id"]]["workspace_id"]
+
+    owner, web, _, _ = merchants[0]
+    other = merchants[1][0]
+    own_scene, = [scene for scene, account in expected_scenes.items() if account["id"] == owner["id"]]
+    merchant_rows = [
+        *get("/reports/dashboard", web)["sessions"]["items"],
+        *get("/reports/sessions", web)["items"],
+        *get("/reports/diagnostic-sessions", web)["items"],
+        get(f"/reports/sessions/{own_scene}", web),
+    ]
+    assert all("merchant_user_id" not in row and "merchant_username" not in row for row in merchant_rows)
+    assert send(client, "GET", f"{prefix}/sessions/{own_scene}", web).status_code == 403
+
+    with state.session_factory.begin() as db:
+        db.delete(db.get(Membership, (owner["workspace_id"], owner["id"])))
+        db.add(Membership(workspace_id=other["workspace_id"], user_id=owner["id"], role="member"))
+    moved = get(f"{prefix}/sessions/{own_scene}")
+    assert moved["merchant_username"] == owner["username"] and moved["merchant_user_id"] is None
+    assert get(f"/admin/users/{owner['id']}")["workspace_id"] == other["workspace_id"]
 
 
 def test_diagnostic_session_history_keeps_shadow_and_pre_start_failures_separate(real_source_client, monkeypatch):

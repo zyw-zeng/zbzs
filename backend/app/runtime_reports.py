@@ -90,6 +90,29 @@ def account_status_counts(db, now, user_id):
     return dict(db.execute(query).mappings().one())
 
 
+def scene_merchant_fields(db, scenes):
+    user_ids = {scene.user_id for scene in scenes}
+    if not user_ids:
+        return {}
+    scopes = canonical_entitled_workspaces()
+    accounts = {
+        user_id: (username, managed_workspace)
+        for user_id, username, managed_workspace in db.execute(
+            select(User.id, User.username, scopes.c.workspace_id)
+            .outerjoin(scopes, scopes.c.user_id == User.id)
+            .where(User.id.in_(user_ids), User.role == "merchant")
+        )
+    }
+    result = {}
+    for scene in scenes:
+        username, managed_workspace = accounts.get(scene.user_id, (None, None))
+        result[scene.id] = {
+            "merchant_user_id": scene.user_id if managed_workspace == scene.workspace_id else None,
+            "merchant_username": username,
+        }
+    return result
+
+
 def device_status(db, now, workspace_id):
     query = select(func.count(), func.count().filter(DeviceSignal.usb_ready.is_(True)),
                    func.max(DeviceSignal.seen_at)).select_from(DeviceSignal).join(
@@ -122,7 +145,7 @@ def trend_days(start, days):
     return {day: {"day": day, "session_count": 0, "reply_count": 0, "incident_session_count": 0} for day in dates}
 
 
-def report_result(db, report, days, workspace_id, room_id, cursor, limit, *, now=None, source=None):
+def report_result(db, report, days, workspace_id, room_id, cursor, limit, *, now=None, source=None, admin=False):
     now = now if now is not None else datetime.now(UTC)
     start, end = validated_report_window(now, days)
     if report == "playback-latency":
@@ -157,7 +180,9 @@ def report_result(db, report, days, workspace_id, room_id, cursor, limit, *, now
         start_index = cursor_index + 1
     items = sessions[start_index:start_index + limit]
     names = dict(db.execute(select(Workspace.id, Workspace.name).where(Workspace.id.in_({row.workspace_id for row in items}))).all())
+    merchants = scene_merchant_fields(db, items) if admin else {}
     return {"items": [{**session_view(row), "workspace_name": names.get(row.workspace_id),
+                       **merchants.get(row.id, {}),
                        "reply_count": completions.get((row.id, "reply"), 0), "incident_count": fault_counts[row.id]} for row in items],
             "next_cursor": items[-1].id if items and start_index + limit < len(sessions) else None}
 
@@ -251,8 +276,13 @@ def dashboard_result(db, request, actor, days, workspace_id, *, room_id=None, us
     if len(page_rows) > limit:
         last_scene = page_rows[limit - 1][0]
         next_cursor = encode_report_cursor(cursor_scope, signing_key, as_of, last_scene.started_at, last_scene.id)
-    page_items = {row.id: {**session_view(row), "workspace_name": name, "reply_count": 0, "incident_count": 0}
-                  for row, name in page_rows[:limit]}
+    page = page_rows[:limit]
+    merchants = scene_merchant_fields(db, [row for row, _ in page]) if actor.role == "platform_admin" else {}
+    page_items = {
+        row.id: {**session_view(row), "workspace_name": name, **merchants.get(row.id, {}),
+                 "reply_count": 0, "incident_count": 0}
+        for row, name in page
+    }
     if cursor is not None:
         cohort = scope.where(LiveSession.id.in_(page_items)).cte("dashboard_page")
 
@@ -362,11 +392,13 @@ def diagnostic_session_result(db, request, actor, days, workspace_id, *, room_id
                 CommentEvent.received_at <= as_of,
             ).group_by(CommentEvent.session_id),
         )}
+    merchants = scene_merchant_fields(db, [row for row, _ in page]) if actor.role == "platform_admin" else {}
     items = []
     for row, workspace_name in page:
         count, last_at = comment_counts.get(row.id, (0, None))
         items.append({
             "id": row.id, "workspace_name": workspace_name, "room_label": row.room_label,
+            **merchants.get(row.id, {}),
             "mode": row.mode, "source": row.source, "status": row.status,
             "status_reason_code": safe_status_reason_code(row.status_reason_code), "created_at": stamp(row.created_at),
             "started_at": stamp(row.started_at), "ended_at": stamp(row.ended_at),
@@ -490,10 +522,10 @@ def admin_report(report: Report, request: Request, db: Db, actor: Admin, range_d
         _, workspace, _ = merchant_account(db, user_id)
         workspace_id = workspace.id
     now = datetime.now(UTC)
-    result = report_result(db, report, range_days, workspace_id, None, cursor, limit, now=now, source=source)
+    result = report_result(db, report, range_days, workspace_id, None, cursor, limit, now=now, source=source, admin=True)
     if report == "summary":
         result["account_status"] = account_status_counts(db, now, user_id)
-    headers = {"Cache-Control": "private, no-store"} if report == "playback-latency" else None
+    headers = PRIVATE_REPORT_HEADERS if report in {"playback-latency", "sessions"} else None
     return success(request, result, headers=headers)
 
 
@@ -515,6 +547,8 @@ def report_detail(db, session_id, workspace_id):
               "incident_count": len(incidents), "incidents": [{"code": item.code, "occurred_at": stamp(item.occurred_at)} for item in incidents]}
     if workspace_id is not None:
         detail["comment_decisions"] = recent_comments(db, row.id, 20)
+    else:
+        detail.update(scene_merchant_fields(db, (row,))[row.id])
     return detail
 
 
