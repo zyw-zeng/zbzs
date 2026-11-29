@@ -1,4 +1,4 @@
-"""Opt-in test through real TLS sockets and the deployment proxy configuration."""
+"""Verify static Web revalidation and the opt-in TLS gateway smoke."""
 
 import hashlib
 import json
@@ -15,9 +15,12 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
 from websockets.exceptions import InvalidStatus
 from websockets.sync.client import connect
 
+from app.config import Settings
+from app.main import create_app
 from test_runtime import PREFIX, data, login, send
 
 
@@ -59,8 +62,29 @@ def await_value(child, read, log_path):
     pytest.fail("Loopback service did not start\n" + log_path.read_text(encoding="utf-8", errors="replace")[-5000:])
 
 
+def exercise_web_cache(client):
+    for path in ("/", "/app.js", "/reports.js", "/styles.css"):
+        asset = client.get(path)
+        assert asset.status_code == 200
+        assert asset.headers.get("Cache-Control") == "no-cache", path
+        etag = asset.headers["ETag"]
+        modified = asset.headers["Last-Modified"]
+        for condition in ({"If-None-Match": etag}, {"If-Modified-Since": modified}):
+            unchanged = client.get(path, headers=condition)
+            assert unchanged.status_code == 304, path
+            assert unchanged.headers["ETag"] == etag
+            assert unchanged.headers["Cache-Control"] == "no-cache"
+            assert unchanged.content == b""
+
+
+def test_web_assets_revalidate():
+    settings = Settings(database_url="sqlite+pysqlite:///:memory:", signing_key=uuid4().hex * 2, dev_mode=True)
+    with TestClient(create_app(settings)) as client:
+        exercise_web_cache(client)
+
+
 def exercise_playback(client, origin, context):
-    assert client.get("/").status_code == 200
+    exercise_web_cache(client)
     assert "X-ZBZS-Launch-ID" not in client.get("/readyz").headers
     device_url = origin.replace("https://", "wss://", 1) + PREFIX + "/devices/stream"
     with pytest.raises(InvalidStatus) as rejected:
@@ -73,6 +97,8 @@ def exercise_playback(client, origin, context):
         "username": "gateway-shop", "workspace_name": "网关联调", "valid_until": "2099-12-31",
     }), 201)
     web = login(client, "gateway-shop", account["initial_password"], "web")
+    report = send(client, "GET", "/reports/device-status", web)
+    assert report.status_code == 200 and report.headers["Cache-Control"] == "no-store"
     credentials = data(send(client, "POST", "/auth/login", payload={
         "username": "gateway-shop", "password": account["initial_password"], "client": "android",
     }))
@@ -106,6 +132,7 @@ def exercise_playback(client, origin, context):
         assert send(client, "GET", media_path).status_code == 401
         media = send(client, "GET", media_path, device)
         assert media.status_code == 200 and media.headers["content-type"].startswith("audio/wav")
+        assert media.headers["Cache-Control"] == "private, no-store"
         assert hashlib.sha256(media.content).hexdigest() == play["payload"]["sha256"]
         listener_path = f"/reports/sessions/{scene['id']}/listener-checks"
         observed = data(send(client, "POST", listener_path, web, {"task_id": play["task_id"], "result": "not_audible"}), 201)

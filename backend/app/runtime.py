@@ -631,6 +631,13 @@ def device_media(media_id: str, task_id: str, request: Request, db: Db, device: 
     return FileResponse(path, media_type="audio/wav", headers={"Cache-Control": "private, no-store"})
 
 
+class WebStaticFiles(StaticFiles):
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
 def configure_runtime(app: FastAPI) -> None:
     from .listener_checks import router as listener_checks_router
     from .operations import operations_router
@@ -655,7 +662,7 @@ def configure_runtime(app: FastAPI) -> None:
     app.include_router(room_source_check_router, prefix="/api/v1/live")
     web = Path(__file__).resolve().parents[2] / "web"
     if (web / "index.html").is_file():
-        app.mount("/", StaticFiles(directory=web, html=True), name="web")
+        app.mount("/", WebStaticFiles(directory=web, html=True), name="web")
 
 
 def media_directory():

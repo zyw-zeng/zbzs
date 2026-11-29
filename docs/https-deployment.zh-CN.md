@@ -37,6 +37,8 @@ curl.exe --fail --silent --show-error "$origin/readyz"
 
 确认 HTTP 返回 HTTPS 跳转，HTTPS 就绪接口返回 200。在浏览器打开 `https://live.example.com`，用相应平台或商户账号验证登录及数据界面。Caddy 会从公网响应移除启动器内用的 `X-ZBZS-Launch-ID`，本机启动器通过回环检查原始 `/readyz`。
 
+网页入口、脚本及样式返回 `Cache-Control: no-cache`，浏览器再次访问时使用 ETag 或修改时间核对版本，可复用 `304` 响应。第一次从此前未设置此策略的版本升级时，已缓存旧脚本的浏览器可按一次 Ctrl+F5，再验证登录和数据界面。
+
 ## Android 服务地址与验收
 
 发布方将实际站点 HTTPS 根地址传给 Android 发布构建。站点使用协议、域名和需要时的端口。Gradle 属性 `zbzs.serviceOrigin` 优先于环境变量 `ZBZS_ANDROID_ORIGIN`。
