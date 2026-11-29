@@ -178,7 +178,7 @@ function showRoomForm(api, onCreated, { firstPage, selectSingle, preferDefault, 
 }
 
 export async function renderSettings(container, api, user, signal, { faqId, audioRoomId } = {}) {
-  const [settingsAnswer, initialRooms, voicesAnswer] = await Promise.all([api('/settings'), readBoundRooms(api, signal), api('/voice-profiles')]);
+  const [settingsAnswer, initialRooms] = await Promise.all([api('/settings'), readBoundRooms(api, signal)]);
   if (signal.aborted || !container.isConnected) return;
   let settings = settingsAnswer.data;
   let etag = settingsAnswer.etag;
@@ -187,7 +187,7 @@ export async function renderSettings(container, api, user, signal, { faqId, audi
   let firstRoomRequest;
   let firstRoomPage;
   let roomRevision = 0;
-  let voices = voiceProfiles(voicesAnswer);
+  let voices = null;
   let linkedRoomId = audioRoomId;
   const version = notice('');
   const roomList = el('div');
@@ -195,9 +195,11 @@ export async function renderSettings(container, api, user, signal, { faqId, audi
   const roomFeedback = errorArea();
   const roomRefresh = button('刷新房间授权', reloadRooms, 'btn-small');
   const voiceError = errorArea();
+  const voicePending = el('p', { class: 'muted small', role: 'status', hidden: true }, '正在读取音色列表…');
   const voiceFeedback = el('p', { class: 'muted small', role: 'status', hidden: true });
-  const noVoices = notice('当前暂无可用音色。请联系管理员录入或启用音色，然后点击「刷新音色」。', 'notice warning');
-  const voiceRefresh = button('刷新音色', reloadVoices, 'btn-small');
+  const emptyVoiceHint = '请联系管理员录入或启用音色，然后点击「刷新音色」。';
+  const noVoices = notice(`当前暂无可用音色。${emptyVoiceHint}`, 'notice warning');
+  const voiceRefresh = button('刷新音色', () => reloadVoices(), 'btn-small');
   roomFeedback.setAttribute('role', 'status');
   const settingRoom = el('select', { name: 'default_room_id' });
   const settingVoice = el('select', { name: 'voice_profile_id' });
@@ -333,36 +335,50 @@ export async function renderSettings(container, api, user, signal, { faqId, audi
   }
 
   function updateVoiceVisibility() {
-    const available = voices.length > 0;
-    noVoices.hidden = available;
-    voiceForm.hidden = !available && !settings.voice_profile_id;
+    const available = Boolean(voices?.length);
+    noVoices.hidden = voices === null || available;
+    voiceForm.hidden = voices === null || !available && !settings.voice_profile_id;
     audition.element.hidden = !available;
   }
 
   function refreshVoiceControl(selected = settings.voice_profile_id) {
-    settingVoice.replaceChildren(...options([['', '未设置'], ...voices.map((voice) => [voice.id, voice.label])], selected ?? ''));
+    settingVoice.replaceChildren(...options([['', '未设置'], ...(voices ?? []).map((voice) => [voice.id, voice.label])], selected ?? ''));
     audition.reset();
     updateVoiceVisibility();
   }
 
-  function reloadVoices() {
+  function reloadVoices(refreshSettings = true) {
     return run(voiceRefresh, voiceError, async () => {
       voiceFeedback.hidden = true;
-      const [latest, answer] = await Promise.all([api('/settings'), api('/voice-profiles')]);
-      if (signal.aborted || !container.isConnected) return;
-      const previousDefault = settings.voice_profile_id;
-      const voiceSetting = settingsFields.get('voice_profile_id');
-      voices = voiceProfiles(answer);
-      const invalidDraft = Boolean(voiceSetting.draft && !voices.some((voice) => voice.id === voiceSetting.draft));
-      if (invalidDraft) updateSettingDraft(voiceSetting, undefined);
-      applySettings(latest, { refreshReadiness: false, syncDefaultVoice: false });
-      refreshVoiceControl(voiceSetting.draft ?? settings.voice_profile_id);
-      const defaultCleared = previousDefault && !settings.voice_profile_id;
-      voiceFeedback.textContent = defaultCleared
-        ? '原默认音色已清空。保存可用音色后，到 Android 手动恢复需要继续的场次。'
-        : invalidDraft ? '原音色选择已不可用。' : '音色列表已更新。';
-      voiceFeedback.hidden = !voices.length && !defaultCleared && !invalidDraft;
-      await readiness.load();
+      voicePending.hidden = false;
+      const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
+      try {
+        const [answer, latest] = await Promise.all([api('/voice-profiles', { signal: requestSignal }),
+          refreshSettings ? api('/settings', { signal: requestSignal }) : null]);
+        if (signal.aborted || !container.isConnected) return;
+        const previousDefault = settings.voice_profile_id;
+        const voiceSetting = settingsFields.get('voice_profile_id');
+        voices = voiceProfiles(answer);
+        noVoices.textContent = `当前暂无可用音色。${emptyVoiceHint}`;
+        const invalidDraft = Boolean(voiceSetting.draft && !voices.some((voice) => voice.id === voiceSetting.draft));
+        if (invalidDraft) updateSettingDraft(voiceSetting, undefined);
+        if (latest) applySettings(latest, { refreshReadiness: false, syncDefaultVoice: false });
+        refreshVoiceControl(voiceSetting.draft ?? settings.voice_profile_id);
+        const defaultCleared = previousDefault && !settings.voice_profile_id;
+        voiceFeedback.textContent = defaultCleared
+          ? '原默认音色已清空。保存可用音色后，到 Android 手动恢复需要继续的场次。'
+          : invalidDraft ? '原音色选择已不可用。' : '音色列表已更新。';
+        voiceFeedback.hidden = !refreshSettings || !voices.length && !defaultCleared && !invalidDraft;
+        if (latest) readiness.load();
+      } catch (error) {
+        if (signal.aborted || !container.isConnected) return;
+        const reason = error.name === 'TimeoutError' ? '请求超时，请重试。' : message(error);
+        if (voices?.length === 0) noVoices.textContent = `上次读取时暂无可用音色。${emptyVoiceHint}`;
+        const snapshot = voices === null ? '' : '仍显示上次读取的音色结果。';
+        throw new Error(`音色列表暂时无法读取。${snapshot}${reason}`);
+      } finally {
+        voicePending.hidden = true;
+      }
     });
   }
 
@@ -647,7 +663,7 @@ export async function renderSettings(container, api, user, signal, { faqId, audi
       roomFeedback, firstRoomStatus), roomList),
     el('div', { class: 'actions' }, roomRefresh, button('添加直播间', openRoomPicker, 'btn-small')));
   const voicePanel = panel('声音', '保存的音色用于随后生成的回复。', el('div', { class: 'surface-body stack' },
-    noVoices, voiceForm, voiceError, voiceFeedback, audition.element), voiceRefresh);
+    voicePending, noVoices, voiceForm, voiceError, voiceFeedback, audition.element), voiceRefresh);
   const modelPanel = panel('模型辅助', '模式仅在获准使用模型的直播间生效。',
     el('div', { class: 'surface-body' }, modelForm));
   const faqPanel = panel('常用回复', '按直播间保存草稿和发布固定问答。', el('div', { class: 'stack' },
@@ -665,6 +681,6 @@ export async function renderSettings(container, api, user, signal, { faqId, audi
     readiness.element.focus({ preventScroll: true });
     readiness.element.scrollIntoView({ block: 'start' });
   }
-  await Promise.all([loadFaq(), readiness.load(), knowledge.load(), narration.load(), deviceStatus.load(), loadFirstRoom(), usage.load(),
+  await Promise.all([reloadVoices(false), loadFaq(), readiness.load(), knowledge.load(), narration.load(), deviceStatus.load(), loadFirstRoom(), usage.load(),
     faqId && !audioRoomId ? faqEditor(faqId) : null]);
 }
