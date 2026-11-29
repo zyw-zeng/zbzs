@@ -30,5 +30,13 @@ fun main() {
     check(liveStartDeviceProblem(attended = true, connected = true, usbVerified = true) == null)
     check(liveStartDeviceProblem(attended = true, connected = false, usbVerified = true)?.contains("设备通道") == true)
     check(liveStartDeviceProblem(attended = true, connected = true, usbVerified = false)?.contains("USB") == true)
+    val login = Any()
+    val choice = login to "room-b"
+    check(selectedLiveRoomId(listOf("room-a", "room-b"), "room-a", login, choice) == "room-b")
+    check(selectedLiveRoomId(listOf("room-b", "room-a"), "room-a", login, choice) == "room-b")
+    check(selectedLiveRoomId(listOf("room-a", "room-c"), "room-c", login, choice) == "room-c")
+    check(selectedLiveRoomId(listOf("room-a", "room-c"), "room-b", login, choice) == "room-a")
+    check(selectedLiveRoomId(listOf("room-a", "room-b"), "room-a", Any(), choice) == "room-a")
+    check(selectedLiveRoomId(emptyList(), "room-a", login, choice).isEmpty())
     println("Live start readiness checks passed.")
 }

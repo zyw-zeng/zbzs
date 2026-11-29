@@ -2,6 +2,16 @@ package cn.zbzs.liveassistant
 
 import java.net.URLEncoder
 
+internal fun <Scope : Any> selectedLiveRoomId(authorizedIds: List<String>, defaultId: String, scope: Scope?,
+                                            temporary: Pair<Scope, String>?): String {
+    val selectedId = temporary?.takeIf { it.first === scope }?.second
+    return when {
+        selectedId != null && selectedId in authorizedIds -> selectedId
+        defaultId in authorizedIds -> defaultId
+        else -> authorizedIds.firstOrNull().orEmpty()
+    }
+}
+
 internal data class LiveStartTarget(val roomId: String, val mode: String, val narrationEnabled: Boolean) {
     val attended: Boolean get() = mode == "attended"
 

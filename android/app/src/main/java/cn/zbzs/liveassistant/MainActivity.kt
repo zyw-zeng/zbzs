@@ -69,6 +69,8 @@ class MainActivity : Activity() {
     private var faqs = listOf<JSONObject>()
     private var session: JSONObject? = null
     private var selectedRoom = ""
+    private var temporaryLiveRoom: Pair<LoginScope, String>? = null
+    private var liveRoomSelector: Spinner? = null
     private var selectedMode = "shadow"
     private var selectedNarration = false
     private var editingFaq = ""
@@ -264,6 +266,10 @@ class MainActivity : Activity() {
     }
 
     private fun render() {
+        temporaryLiveRoom?.let { (scope, roomId) ->
+            if (!api.isCurrent(scope) || rooms.none { it.text("id") == roomId }) temporaryLiveRoom = null
+        }
+        liveRoomSelector = null
         val background = linear().apply { setBackgroundColor(BACKGROUND) }
         background.setOnApplyWindowInsetsListener { view, insets ->
             @Suppress("DEPRECATION")
@@ -416,7 +422,37 @@ class MainActivity : Activity() {
         } else if (rooms.isEmpty()) {
             card.description("工作区还没有可用的授权房间。管理员完成授权后，刷新共享配置。")
         } else {
-            val roomChoice = card.selector(rooms.map { it.text("label") }, rooms.indexOfFirst { it.text("id") == selectedRoom })
+            val scope = api.loginScope
+            val shownRooms = rooms
+            val roomIds = shownRooms.map { it.text("id") }
+            val initialRoomId = selectedLiveRoomId(roomIds, config?.data?.text("default_room_id").orEmpty(),
+                scope, temporaryLiveRoom)
+            val roomChoice = card.selector(shownRooms.map { it.text("label") }, roomIds.indexOf(initialRoomId))
+            liveRoomSelector = roomChoice
+            fun currentRoom(): JSONObject? {
+                if (scope == null || !api.isCurrent(scope) || currentPage != "直播" || liveRoomSelector !== roomChoice ||
+                    !roomChoice.isAttachedToWindow || session?.let { it.text("status") !in terminalStates } == true) {
+                    return null
+                }
+                val id = roomIds.getOrNull(roomChoice.selectedItemPosition) ?: return null
+                return rooms.firstOrNull { it.text("id") == id }
+            }
+            fun rememberRoom(id: String) {
+                if (scope != null && api.isCurrent(scope)) temporaryLiveRoom = scope to id
+            }
+            var lastRoomId = initialRoomId
+            fun observeRoomChoice(roomId: String) {
+                if (roomId == lastRoomId) return
+                rememberRoom(roomId)
+                lastRoomId = roomId
+            }
+            roomChoice.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    currentRoom()?.text("id")?.let(::observeRoomChoice)
+                }
+
+                override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+            }
             val modeChoice = card.selector(listOf("影子观察", "值守播报"), if (selectedMode == "attended") 1 else 0)
             val narrationChoice = CheckBox(this).apply {
                 text = "开启空闲讲解"
@@ -437,18 +473,17 @@ class MainActivity : Activity() {
                 override fun onNothingSelected(parent: AdapterView<*>?) = Unit
             }
             fun currentTarget(): LiveStartTarget? {
-                if (!roomChoice.isAttachedToWindow || session?.let { it.text("status") !in terminalStates } == true) {
-                    return null
-                }
-                val room = rooms.getOrNull(roomChoice.selectedItemPosition) ?: return null
+                val room = currentRoom() ?: return null
                 val mode = if (modeChoice.selectedItemPosition == 1) "attended" else "shadow"
                 return LiveStartTarget(room.text("id"), mode, mode == "attended" && narrationChoice.isChecked)
             }
             fun checkSelection(confirmStart: Boolean) {
                 val target = currentTarget() ?: return
-                val label = rooms.getOrNull(roomChoice.selectedItemPosition)?.text("label").orEmpty()
+                observeRoomChoice(target.roomId)
+                val label = currentRoom()?.text("label").orEmpty()
                 val start: (() -> Unit)? = if (confirmStart) {
                     {
+                        rememberRoom(target.roomId)
                         selectedRoom = target.roomId
                         selectedMode = target.mode
                         createAndStart(target.roomId, target.mode, target.narrationEnabled)
@@ -459,17 +494,17 @@ class MainActivity : Activity() {
             card.action("准备并启动助播") { checkSelection(confirmStart = true) }
             card.action("开播检查", false) { checkSelection(confirmStart = false) }
             card.action("设为下次默认房间", false) {
-                val chosen = rooms.getOrNull(roomChoice.selectedItemPosition) ?: return@action
+                val chosen = currentRoom() ?: return@action
                 val id = chosen.text("id")
+                rememberRoom(id)
                 selectedRoom = id
                 updateSettings("default_room_id", id)
             }
             card.action("语音准备状态", false) {
-                val room = rooms.getOrNull(roomChoice.selectedItemPosition) ?: return@action
+                val room = currentRoom() ?: return@action
                 val roomId = room.text("id")
                 showAudioReadiness(roomId, room.text("label").ifEmpty { roomId }) {
-                    roomChoice.isAttachedToWindow && rooms.getOrNull(roomChoice.selectedItemPosition)?.text("id") == roomId &&
-                        (session?.text("status") ?: "ended") in terminalStates
+                    currentRoom()?.text("id") == roomId
                 }
             }
         }
@@ -1232,12 +1267,6 @@ class MainActivity : Activity() {
         if (status.text != label) status.text = label
     }
 
-    private fun openLive() {
-        selectedRoom = config?.data?.text("default_room_id").orEmpty().ifEmpty { rooms.firstOrNull()?.text("id").orEmpty() }
-        render()
-        if (needsLocalSceneRestore()) restoreLocalScene()
-    }
-
     private fun needsLocalSceneRestore(): Boolean = !api.installationRevoked &&
         (deviceId.isEmpty() || session == null && api.lastSessionId.isNotEmpty())
 
@@ -1272,8 +1301,10 @@ class MainActivity : Activity() {
     }
 
     private fun reload() = submit({ loadConfig() }) {
-        if (selectedRoom.isEmpty() || rooms.none { it.text("id") == selectedRoom }) openLive()
-        else if (needsLocalSceneRestore()) restoreLocalScene()
+        if (selectedRoom.isEmpty() || rooms.none { it.text("id") == selectedRoom }) {
+            selectedRoom = config?.data?.text("default_room_id").orEmpty().ifEmpty { rooms.firstOrNull()?.text("id").orEmpty() }
+        }
+        if (needsLocalSceneRestore()) restoreLocalScene()
         else render()
     }
 
@@ -2730,6 +2761,7 @@ class MainActivity : Activity() {
         faqWithdrawKey = null
         createSessionKey = null
         selectedRoom = ""
+        temporaryLiveRoom = null
         selectedMode = "shadow"
         selectedNarration = false
     }
