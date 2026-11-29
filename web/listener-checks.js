@@ -140,6 +140,10 @@ export function listenerChecksPanel(api, path, sessionId, { admin }) {
   function exportButton(taskId) {
     const control = button('导出脱敏证据', () => exportTask(taskId, control), 'btn-small');
     control.setAttribute('aria-label', `导出任务 ${taskId} 的脱敏证据`);
+    if (activeExport?.taskId === taskId) {
+      control.disabled = true;
+      activeExport.control = control;
+    }
     return control;
   }
 
@@ -147,9 +151,9 @@ export function listenerChecksPanel(api, path, sessionId, { admin }) {
     if (!attached() || !element.open || !list.contains(control)) return;
     cancelExport();
     const controller = new AbortController();
-    const request = { controller, control };
+    const request = { controller, control, taskId };
     activeExport = request;
-    const current = () => activeExport === request && attached() && element.open && list.contains(control);
+    const current = () => activeExport === request && attached() && element.open;
     control.disabled = true;
     exportStatus.className = 'muted small';
     exportStatus.textContent = '正在准备脱敏证据…';
@@ -176,15 +180,15 @@ export function listenerChecksPanel(api, path, sessionId, { admin }) {
     } finally {
       if (activeExport === request) {
         activeExport = null;
-        control.disabled = false;
+        request.control.disabled = false;
       }
     }
   }
 
-  async function load(taskId = lookUpTask, refresh = false) {
-    if (!attached() || !element.open || (!refresh && activeRead && taskId === lookUpTask)) return;
+  async function load(taskId = lookUpTask, { force = false, preserveExport = false } = {}) {
+    if (!attached() || !element.open || (!force && activeRead && taskId === lookUpTask)) return;
     activeRead?.abort();
-    cancelExport();
+    if (!preserveExport) cancelExport();
     const request = new AbortController();
     activeRead = request;
     if (lookUpTask !== taskId) list.replaceChildren();
@@ -254,7 +258,7 @@ export function listenerChecksPanel(api, path, sessionId, { admin }) {
       closeEditor();
       savedStatus.textContent = '已登记听音结果。';
       savedStatus.hidden = false;
-      load(lookUpTask, true);
+      load(lookUpTask, { force: true });
     } catch (error) {
       if (error.code === 'idempotency_conflict') writeKeys.delete(fingerprint);
       if (attached() && error.name !== 'AbortError') showError(writeError, error);
@@ -275,7 +279,9 @@ export function listenerChecksPanel(api, path, sessionId, { admin }) {
     }
   });
 
-  return { element, openTask(taskId) {
+  return { element, refreshIfOpen() {
+    return load(lookUpTask, { force: true, preserveExport: true });
+  }, openTask(taskId) {
     taskInput.value = lookUpTask = taskId;
     element.open = true;
     summary.focus();

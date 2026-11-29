@@ -299,7 +299,10 @@ export async function showSessionDetail(api, id, roomName, { admin = false, task
   const endpoint = `${prefix}/sessions/${encodeURIComponent(id)}`;
   const listenerChecks = listenerChecksPanel(api, endpoint, id, { admin });
   const commentReview = !admin && commentReviewPanel(api, endpoint, id);
-  const refreshDetail = button('刷新详情', readDetail, 'btn-small');
+  const refreshDetail = button('刷新详情', () => {
+    listenerChecks.refreshIfOpen();
+    return readDetail();
+  }, 'btn-small');
   const error = errorArea();
   const playbackWarning = el('p', { class: 'notice warning', role: 'status', hidden: true },
     '当前播报待确认。下方保留上次成功读取的快照。');
