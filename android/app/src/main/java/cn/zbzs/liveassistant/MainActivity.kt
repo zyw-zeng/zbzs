@@ -399,7 +399,7 @@ class MainActivity : Activity() {
             submit({
                 api.login(usernameValue, passwordValue, server?.let { serverAddress })
             }) {
-                PlaybackService.stop(this)
+                PlaybackService.stop()
                 signOut()
                 serverAddress = api.origin
                 loggedIn = true
@@ -589,7 +589,7 @@ class MainActivity : Activity() {
                 cancelVoicePreview("已停止试听。")
                 cancelLoopback()
                 trialAllowed = false
-                PlaybackService.stop(this@MainActivity)
+                PlaybackService.stop()
                 usb.stop()
                 notice = "已停止本机送音"
                 render()
@@ -1414,7 +1414,7 @@ class MainActivity : Activity() {
                 cancelLoopback()
                 trialAllowed = false
                 usb.stop()
-                PlaybackService.stop(this@MainActivity)
+                PlaybackService.stop()
                 notice = "已请求停止本机送音"
                 render()
             }
@@ -1442,7 +1442,7 @@ class MainActivity : Activity() {
             action("退出当前设备") {
                 confirm("退出登录", "退出前停止本机送音。") {
                     cancelVoicePreview()
-                    PlaybackService.stop(this@MainActivity)
+                    PlaybackService.stop()
                     usb.stop()
                     submit({ runCatching(api::logout) }) {
                         signOut()
@@ -1526,7 +1526,7 @@ class MainActivity : Activity() {
                     val active = api.loginScope
                     val credentialsRemain = active != null || api.hasCredentials
                     if (foregroundAuth.ownsLogin(scope) && passwordChangeMaySignOut(scope, active, credentialsRemain)) {
-                        PlaybackService.stop(this)
+                        PlaybackService.stop()
                         usb.stop()
                         if (active === scope) api.clear()
                         signOut()
@@ -1805,17 +1805,24 @@ class MainActivity : Activity() {
     private fun connectDevice() {
         if (showRevokedInstallation()) return
         val scope = api.loginScope ?: return
+        val visit = foregroundAuth.foregroundVisit ?: return
         val stopVersion = PlaybackStatus.stopVersion.get()
         submit({ api.registerInstallation(scope) }) {
             if (!api.isCurrent(scope)) return@submit
             val deviceChanged = deviceId.isNotEmpty() && deviceId != it
             deviceId = it
+            val stillVisible = foregroundAuth.foregroundVisit == visit
             if (!api.installationRevoked && stopVersion == PlaybackStatus.stopVersion.get()) {
-                PlaybackService.start(this, deviceId)
+                if (!stillVisible) {
+                    notice = "设备已登记。请返回设备页重新点击「登记设备并连接」。"
+                } else if (!PlaybackService.start(this, deviceId, scope, stopVersion)) {
+                    failure = "设备通道暂未启动。请在设备页重试。"
+                }
             }
             render()
             val phase = session?.text("status").orEmpty()
-            if (deviceChanged || phase.isEmpty() || phase == "ready" || phase in terminalStates || pendingTransfer != null) restoreLocalScene()
+            if (stillVisible && (deviceChanged || phase.isEmpty() || phase == "ready" ||
+                    phase in terminalStates || pendingTransfer != null)) restoreLocalScene()
         }
     }
 
@@ -2270,7 +2277,7 @@ class MainActivity : Activity() {
         if (pendingTransfer?.sceneId == id) pendingTransfer = null
         acceptPlaybackSnapshot(value.optJSONObject("playback"), requestedAt)
         api.lastSessionId = rememberedId
-        if (value.text("status") in terminalStates && PlaybackStatus.armed) PlaybackService.stop(this)
+        if (value.text("status") in terminalStates && PlaybackStatus.armed) PlaybackService.stop()
         if (changedSession) refreshComments()
         return true
     }
@@ -3260,7 +3267,7 @@ class MainActivity : Activity() {
             return
         }
         if (error is ApiError && error.installationRevoked) {
-            PlaybackService.stop(this)
+            PlaybackService.stop()
             clearRevokedLocalScene()
             return
         }
@@ -3294,7 +3301,7 @@ class MainActivity : Activity() {
             return
         }
         if (error is ApiError && error.status in listOf(401, 403) && (!api.hasCredentials || error.status == 401)) {
-            PlaybackService.stop(this)
+            PlaybackService.stop()
             api.clear()
             signOut()
         }

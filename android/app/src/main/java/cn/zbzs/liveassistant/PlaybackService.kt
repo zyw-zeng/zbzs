@@ -80,6 +80,8 @@ internal class PlaybackService : Service() {
     private var observer: AudioDeviceCallback? = null
 
     private var device = ""
+    private var deviceScope: LoginScope? = null
+    private var lastStartId = 0
     @Volatile private var credential: DeviceCredential? = null
     private var renewAt = Long.MAX_VALUE
     private var renewal: DeviceCredential? = null
@@ -101,10 +103,16 @@ internal class PlaybackService : Service() {
 
     private val heartbeat = object : Runnable {
         override fun run() {
+            val scope = deviceScope ?: return
+            if (runningService !== this@PlaybackService) return
+            if (!AppState.api.isCurrent(scope)) {
+                closeScopedChannel("登录已更新，设备通道已关闭", PLAYBACK_LOGIN_CHECK)
+                return
+            }
             val current = socket
             val now = SystemClock.elapsedRealtime()
             when {
-                AppState.api.installationRevoked -> {
+                scope.installationRevoked -> {
                     stopRevokedInstallation()
                     return
                 }
@@ -134,6 +142,7 @@ internal class PlaybackService : Service() {
         notificationManager.createNotificationChannel(
             NotificationChannel(NOTIFICATION_CHANNEL, "直播送音", NotificationManager.IMPORTANCE_LOW))
         observer = audio.observe {
+            if (runningService !== this) return@observe
             if (PlaybackStatus.armed && !VerifiedRoute.matches(audio.route())) {
                 stopAudio("USB 音频路由已更换")
                 noticeIssue = PLAYBACK_USB_CHECK
@@ -144,23 +153,32 @@ internal class PlaybackService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId = startId
         if (intent?.action == ACTION_STOP) {
-            if (runningService === this) runningService = null
-            PlaybackStatus.stopVersion.incrementAndGet()
-            stopAudio("已执行本机急停")
-            socket?.send(json("v" to 1, "type" to "route_status", "payload" to
-                json("usb_ready" to false, "route" to "local_stop")).toString())
-            stopSelf()
+            val hadActiveService = runningService === this
+            stop()
+            if (!hadActiveService) stopSelf(startId)
             return START_NOT_STICKY
         }
-        val requested = intent?.getStringExtra("device").orEmpty()
-        if (requested.isEmpty()) {
-            stopSelf()
+        val requested = startup.take(intent?.getStringExtra(EXTRA_START_TICKET),
+            AppState.api.loginScope?.takeUnless { it.installationRevoked }, PlaybackStatus.stopVersion.get())
+        if (requested == null) {
+            if (runningService !== this) {
+                if (deviceScope == null) {
+                    // Meet Android's foreground deadline without opening a channel.
+                    startForeground(NOTIFICATION_ID, notification(PLAYBACK_STOP_REVIEW))
+                }
+                // A later start ID may still be waiting for its callback.
+                stopSelf(startId)
+            }
             return START_NOT_STICKY
         }
         VerifiedRoute.cancelPending()
-        if (PlaybackStatus.running && device != requested) disconnected("已切换安装实例", null)
-        device = requested
+        if (deviceScope != null && (device != requested.deviceId || deviceScope !== requested.scope)) {
+            disconnected("已切换安装实例", null)
+        }
+        device = requested.deviceId
+        deviceScope = requested.scope
         val content = notificationContent()
         startForeground(NOTIFICATION_ID, notification(content))
         lastNotice = content
@@ -177,8 +195,10 @@ internal class PlaybackService : Service() {
     override fun onDestroy() {
         if (runningService === this) runningService = null
         main.removeCallbacks(heartbeat)
-        disconnected(if (AppState.api.installationRevoked) INSTALLATION_REVOKED_MESSAGE else "设备通道已关闭")
-        PlaybackStatus.running = false
+        deviceScope?.let { scope ->
+            disconnected(if (scope.installationRevoked) INSTALLATION_REVOKED_MESSAGE else "设备通道已关闭")
+            PlaybackStatus.running = false
+        }
         observer?.let(audio::forget)
         setup.shutdownNow()
         work.shutdownNow()
@@ -187,15 +207,17 @@ internal class PlaybackService : Service() {
 
     private fun connect() {
         if (!PlaybackStatus.running || device.isEmpty() || connecting || socket != null) return
+        val scope = deviceScope ?: return
         connecting = true
         val attempt = PlaybackStatus.connectionVersion.incrementAndGet()
         val deviceId = device
         setup.execute {
-            val result = runCatching { AppState.api.deviceCredential(deviceId) }
+            val result = runCatching { AppState.api.deviceCredential(deviceId, scope) }
             main.post {
-                if (!PlaybackStatus.running || attempt != PlaybackStatus.connectionVersion.get()) return@post
+                if (runningService !== this || attempt != PlaybackStatus.connectionVersion.get() ||
+                    !AppState.api.isCurrent(scope)) return@post
                 connecting = false
-                if (AppState.api.installationRevoked) {
+                if (scope.installationRevoked) {
                     stopRevokedInstallation()
                     return@post
                 }
@@ -208,7 +230,7 @@ internal class PlaybackService : Service() {
                     socket = websocketClient.newWebSocket(request, object : WebSocketListener() {
                         override fun onOpen(webSocket: WebSocket, response: Response) {
                             main.post {
-                                if (socket === webSocket) {
+                                if (ownsSocket(webSocket) && AppState.api.isCurrent(scope) && !scope.installationRevoked) {
                                     lastServerSignal = SystemClock.elapsedRealtime()
                                     webSocket.send(routeMessage("hello").toString())
                                 }
@@ -217,19 +239,19 @@ internal class PlaybackService : Service() {
 
                         override fun onMessage(webSocket: WebSocket, text: String) {
                             main.post {
-                                if (socket === webSocket) receive(text)
+                                if (ownsSocket(webSocket)) receive(text)
                             }
                         }
 
                         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                             main.post {
-                                if (socket === webSocket) disconnected("服务端已关闭设备通道")
+                                if (ownsSocket(webSocket)) disconnected("服务端已关闭设备通道")
                             }
                         }
 
                         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                             main.post {
-                                if (socket === webSocket) disconnected("设备通道连接失败")
+                                if (ownsSocket(webSocket)) disconnected("设备通道连接失败")
                             }
                         }
                     })
@@ -243,6 +265,8 @@ internal class PlaybackService : Service() {
         }
     }
 
+    private fun ownsSocket(current: WebSocket) = runningService === this && socket === current
+
     private fun requestRenewal(current: WebSocket) {
         val scope = credential?.scope ?: return
         renewalFetching = true
@@ -251,9 +275,9 @@ internal class PlaybackService : Service() {
         setup.execute {
             val result = runCatching { AppState.api.deviceCredential(deviceId, scope) }
             main.post {
-                if (socket !== current) return@post
+                if (!ownsSocket(current) || !AppState.api.isCurrent(scope)) return@post
                 renewalFetching = false
-                if (AppState.api.installationRevoked) {
+                if (scope.installationRevoked) {
                     stopRevokedInstallation()
                     return@post
                 }
@@ -622,8 +646,23 @@ internal class PlaybackService : Service() {
 
     private fun stopRevokedInstallation() {
         PlaybackStatus.stopVersion.incrementAndGet()
+        closeScopedChannel(INSTALLATION_REVOKED_MESSAGE, PLAYBACK_LINK_LOST)
+    }
+
+    private fun closeScopedChannel(reason: String, notice: PlaybackNotice) {
         main.removeCallbacks(heartbeat)
-        disconnected(INSTALLATION_REVOKED_MESSAGE)
+        disconnected(reason, notice)
+        runningService = null
+        PlaybackStatus.running = false
+        stopSelf(lastStartId)
+    }
+
+    private fun stopFromLocalRequest() {
+        runningService = null
+        main.removeCallbacks(heartbeat)
+        stopAudio("已执行本机急停")
+        socket?.send(json("v" to 1, "type" to "route_status", "payload" to
+            json("usb_ready" to false, "route" to "local_stop")).toString())
         stopSelf()
     }
 
@@ -673,13 +712,27 @@ internal class PlaybackService : Service() {
 
     companion object {
         private const val ACTION_STOP = "cn.zbzs.liveassistant.LOCAL_STOP"
+        private const val EXTRA_START_TICKET = "start_ticket"
         private const val NOTIFICATION_CHANNEL = "usb_playback"
         private const val NOTIFICATION_ID = 11
+        private val startup = DeviceServiceStartup<LoginScope>()
         private var runningService: PlaybackService? = null
         private fun parseTime(value: String) = runCatching { Instant.parse(value).toEpochMilli() }.getOrNull()
 
-        fun start(context: Context, deviceId: String) {
-            context.startForegroundService(Intent(context, PlaybackService::class.java).putExtra("device", deviceId))
+        fun start(context: Context, deviceId: String, scope: LoginScope, stopVersion: Int): Boolean {
+            if (!AppState.api.isCurrent(scope) || scope.installationRevoked ||
+                stopVersion != PlaybackStatus.stopVersion.get()) return false
+            val launch = startup.request(scope, deviceId, stopVersion)
+            val intent = Intent(context, PlaybackService::class.java).putExtra(EXTRA_START_TICKET, launch.ticket)
+            try {
+                if (context.startForegroundService(intent) != null) return true
+            } catch (_: IllegalStateException) {
+                // Android can make the app ineligible between the visible check and this call.
+            } catch (_: SecurityException) {
+                // Keep registration and let the operator retry the Android service start.
+            }
+            startup.discard(launch.ticket)
+            return false
         }
 
         // Called on the main looper so approval can only reach the service already running there.
@@ -687,11 +740,12 @@ internal class PlaybackService : Service() {
             runningService?.armCurrentConnection(deviceId, scene, approval)
         }
 
-        fun stop(context: Context) {
+        // Activity actions and the notification command are dispatched on the main looper.
+        fun stop() {
             PlaybackStatus.stopVersion.incrementAndGet()
             PlaybackStatus.sceneApproval = null
-            if (PlaybackStatus.running) context.startService(
-                Intent(context, PlaybackService::class.java).setAction(ACTION_STOP))
+            startup.cancel()
+            runningService?.stopFromLocalRequest()
         }
 
         fun disarm() {
