@@ -234,6 +234,15 @@ function drawTrends(section, values) {
   draw();
 }
 
+function sceneStopEvidence(scene) {
+  if (scene.mode !== 'attended') return null;
+  if (scene.status === 'stopping') return '等待设备停声确认或租约结束';
+  if (scene.status !== 'ended') return null;
+  if (scene.stop_confirmation === 'device_ack') return '设备已确认停声';
+  if (scene.stop_confirmation === 'lease_expired') return '服务端已结束，暂无设备停声确认';
+  return scene.started_at ? '暂无设备停声确认记录' : null;
+}
+
 export async function showSessionDetail(api, id, roomName, { admin = false } = {}) {
   const prefix = admin ? '/admin/analytics' : '/reports';
   const endpoint = `${prefix}/sessions/${encodeURIComponent(id)}`;
@@ -259,13 +268,14 @@ export async function showSessionDetail(api, id, roomName, { admin = false } = {
       if (!detailView.closest('dialog')?.open) return;
       const incidents = data.incidents || [];
       const reason = sessionStatusReason(data);
+      const stopEvidence = sceneStopEvidence(data);
       playbackWarning.hidden = true;
       body.replaceChildren(facts([
         ...(admin ? [['商户', data.workspace_name]] : []), ['直播间', data.room_label], ['业务场次编号', data.id],
         ['模式', sessionModeLabel(data.mode)], ['评论来源', sessionSourceLabel(data.source)],
         ['创建时间', datetime(data.created_at)], ['开场时间', datetime(data.started_at)],
         ['结束时间', datetime(data.ended_at)], ['状态', pill(data.status, data.status === 'active' ? '运行中' : null)],
-        ...(reason ? [reason] : []), ['已播答复', number(data.reply_count)],
+        ...(reason ? [reason] : []), ...(stopEvidence ? [['停声确认', stopEvidence]] : []), ['已播答复', number(data.reply_count)],
         ...(data.narration_count != null ? [['已播讲解', number(data.narration_count)]] : []),
         ['异常次数', number(data.incident_count)], ['场次绑定终端', data.device_id], ['平台场次', data.platform_session_id],
       ]), ...(!admin ? [playbackStatusSection(data, playbackWarning)] : []), pipelineSection(data.pipeline),
