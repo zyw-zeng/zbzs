@@ -67,18 +67,22 @@ def playback_scope(db, workspace_id, room_key, *, lock_entitlement=False):
 def plan_batch(engine, command, args, profile, counts):
     with Session(engine) as db:
         _, workspace_id, _ = resolve_scope(db, args.actor, args.workspace)
-    pending = []
     with Session(engine) as db:
         room_id, voice = playback_scope(db, workspace_id, args.room_key)
-        with closing(command.published_keys(db, workspace_id, room_id, voice)) as keys:
-            for key in keys:
-                counts["inspected"] += 1
-                if command.read_audio(db, key, profile) is not None:
-                    counts["cached"] += 1
-                    continue
-                pending.append(key)
-                if len(pending) == args.limit:
-                    break
+        return pending_audio(db, command, workspace_id, room_id, voice, profile, args.limit, counts)
+
+
+def pending_audio(db, command, workspace_id, room_id, voice, profile, limit, counts):
+    pending = []
+    with closing(command.published_keys(db, workspace_id, room_id, voice)) as keys:
+        for key in keys:
+            counts["inspected"] += 1
+            if command.read_audio(db, key, profile) is not None:
+                counts["cached"] += 1
+                continue
+            pending.append(key)
+            if len(pending) == limit:
+                break
     counts["pending"] = len(pending)
     return pending
 
@@ -91,6 +95,11 @@ def current_key_status(db, command, key, args, profile, *, lock_entitlement=Fals
         room_id, voice = playback_scope(db, workspace_id, args.room_key, lock_entitlement=lock_entitlement)
     except ProvisionError:
         return "stale"
+    return audio_key_status(db, command, key, room_id, voice, profile)
+
+
+def audio_key_status(db, command, key, room_id, voice, profile):
+    workspace_id = key.workspace_id
     with closing(command.published_keys(db, workspace_id, room_id, voice, target=key)) as keys:
         if next(keys, None) != key:
             return "stale"

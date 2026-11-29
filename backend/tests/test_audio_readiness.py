@@ -35,7 +35,7 @@ def audio_readiness(path, client, token):
     result = data(reply)
     assert {"private", "no-store"} <= {directive.strip() for directive in reply.headers["Cache-Control"].split(",")}
     assert result["as_of"].endswith("Z") or result["as_of"].endswith("+00:00")
-    assert set(result) == {"room_id", "as_of", "status", "voice_label", "faq", "narration"}
+    assert set(result) == {"room_id", "as_of", "status", "voice_label", "faq", "narration", "preparation"}
     for group in ("faq", "narration"):
         assert set(result[group]) == {"published", "prepared"}
     return result

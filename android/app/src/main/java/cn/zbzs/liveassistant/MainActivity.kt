@@ -1547,6 +1547,10 @@ class MainActivity : Activity() {
     private fun openMerchantReports(scope: LoginScope, sessionId: String? = null, taskId: String? = null) {
         if (!loggedIn || isDestroyed || !foregroundAuth.ownsLogin(scope)) return
         val url = api.merchantReportUrl(scope, sessionId, taskId) ?: return
+        openMerchantWebPage(url)
+    }
+
+    private fun openMerchantWebPage(url: String) {
         try {
             startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE))
         } catch (_: ActivityNotFoundException) {
@@ -2580,17 +2584,37 @@ class MainActivity : Activity() {
 
     private fun showAudioReadiness(roomId: String, roomLabel: String, roomIsCurrent: () -> Boolean) {
         if (roomId.isEmpty() || !roomIsCurrent()) return
+        val scope = api.loginScope?.takeIf(foregroundAuth::ownsLogin) ?: return
+        val visit = foregroundAuth.foregroundVisit ?: return
         audioReadinessDialog?.dismiss()
         val epoch = liveViewEpoch
         val path = "rooms/${URLEncoder.encode(roomId, "UTF-8")}/audio-readiness"
-        val content = linear().apply { setPadding(dp(22), dp(6), dp(22), dp(10)) }
+        val panel = linear().apply { setPadding(dp(22), dp(6), dp(22), dp(10)) }
+        val content = linear().also(panel::addView)
+        val webPreparation = panel.action("在网页准备此房间", false) { }.apply { isEnabled = false }
         val dialog = AlertDialog.Builder(this).setTitle("语音准备状态")
-            .setView(ScrollView(this).apply { addView(content) })
+            .setView(ScrollView(this).apply { addView(panel) })
             .setPositiveButton("关闭", null).setNeutralButton("刷新", null).create()
-        fun isCurrent() = audioReadinessDialog === dialog && dialog.isShowing && !isDestroyed && loggedIn &&
-            currentPage == "直播" && epoch == liveViewEpoch && roomIsCurrent()
+        val open = AtomicBoolean(true)
+        var handoffRoomId: String? = null
+        fun showingTarget() = audioReadinessDialog === dialog && dialog.isShowing && !isDestroyed && loggedIn &&
+            currentPage == "直播" && epoch == liveViewEpoch && foregroundAuth.foregroundVisit == visit &&
+            foregroundAuth.ownsLogin(scope) && roomIsCurrent()
+        fun isCurrent() = showingTarget() && api.isCurrent(scope)
 
-        dialog.setOnDismissListener { if (audioReadinessDialog === dialog) audioReadinessDialog = null }
+        webPreparation.setOnClickListener {
+            if (!isCurrent()) {
+                dialog.dismiss()
+                return@setOnClickListener
+            }
+            val target = handoffRoomId ?: return@setOnClickListener
+            val url = api.merchantAudioReadinessUrl(scope, target) ?: return@setOnClickListener
+            openMerchantWebPage(url)
+        }
+        dialog.setOnDismissListener {
+            open.set(false)
+            if (audioReadinessDialog === dialog) audioReadinessDialog = null
+        }
         dialog.setOnShowListener {
             val refresh = dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
             fun load() {
@@ -2599,12 +2623,22 @@ class MainActivity : Activity() {
                     return
                 }
                 refresh.isEnabled = false
+                handoffRoomId = null
+                webPreparation.isEnabled = false
                 content.removeAllViews()
                 content.heading(roomLabel, 16)
                 content.description("正在读取语音准备状态…")
                 commentJobs.execute {
-                    val result = runCatching { audioReadinessLines(roomId, api.call("GET", path).data) }
+                    val result = runCatching {
+                        val data = api.call("GET", path, expectedScope = scope,
+                            canSend = { open.get() && foregroundAuth.foregroundVisit == visit }).data
+                        audioReadinessLines(roomId, data) to audioReadinessHandoffRoomId(roomId,
+                            data.text("room_id"), data.text("status"))
+                    }
                     main.post {
+                        val error = result.exceptionOrNull() as? ApiError
+                        if (showingTarget() && foregroundAuth.confirmRevocation(scope, error?.status, api.loginScope) &&
+                            applyForegroundRevocation()) return@post
                         if (!isCurrent()) {
                             if (dialog.isShowing) dialog.dismiss()
                             return@post
@@ -2612,7 +2646,11 @@ class MainActivity : Activity() {
                         refresh.isEnabled = true
                         content.removeAllViews()
                         content.heading(roomLabel, 16)
-                        result.onSuccess { lines -> lines.forEach { content.description(it) } }.onFailure {
+                        result.onSuccess { (lines, target) ->
+                            lines.forEach { content.description(it) }
+                            handoffRoomId = target
+                            webPreparation.isEnabled = target != null
+                        }.onFailure {
                             content.description("暂时无法读取语音准备状态，请重试。").setTextColor(ERROR)
                         }
                     }

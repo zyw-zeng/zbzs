@@ -123,6 +123,7 @@ async function render() {
   const sessionId = search.get('session_id') || '';
   const taskId = search.get('task_id') || '';
   const faqId = search.get('faq_id') || '';
+  const audioRoomId = search.get('section') === 'audio-readiness' ? search.get('room_id') || '' : '';
   navigation.hidden = account.hidden = false;
   passwordButton.hidden = user.role !== 'merchant';
   accountName.textContent = user.role === 'platform_admin' ? `${user.username} · 平台管理员` : `${user.username} · ${user.workspace_name || '商户'}`;
@@ -137,7 +138,8 @@ async function render() {
     else if (path === '/admin/users') await renderUsers(content, scoped, search, controller.signal);
     else if (path === '/admin/operations' && user.role === 'platform_admin') await renderOperations(content, scoped, controller.signal);
     else if (path === '/merchant') await renderSettings(content, scoped, user, controller.signal,
-      uuidPattern.test(faqId) ? faqId.toLowerCase() : '');
+      { faqId: uuidPattern.test(faqId) ? faqId.toLowerCase() : '',
+        audioRoomId: uuidPattern.test(audioRoomId) ? audioRoomId.toLowerCase() : '' });
     else await renderReports(content, scoped, user.role === 'platform_admin' ? 'admin' : 'merchant', {
       overview: path === '/admin', userId: search.get('user_id') || '',
       sessionId: path === '/merchant/reports' && uuidPattern.test(sessionId) ? sessionId.toLowerCase() : '',

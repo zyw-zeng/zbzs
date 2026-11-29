@@ -297,6 +297,8 @@ worker 分别领取互动与讲解合成任务。运维可在开播前通过 `pr
 
 Web 和 Android 商户可按房间读取音频准备快照。已发布数按当前生效的 FAQ 和讲解句数统计，已准备数按当前发布批次、默认可用音色及合成配置匹配已保存的缓存标识。授权、音色和计数来自同一次读事务快照，刷新进度只读元数据。worker 使用缓存生成任务前继续核对 WAV 格式、时长和校验值。有播报授权且选中默认音色时提供计数。准备进度供现场检查，开场按原授权和设备检查执行。
 
+商户网页可为当前获准播报的房间确认一批常用回复或讲解短句。只处理当前已发布版本，优先跳过已有有效音频。服务端通过持久幂等记录登记批次，按工作区串行处理网页批次，合成放在数据库事务外。语音返回后再次核对登录、工作区、房间、设置版本、音色及内容发布批次，再写入私有缓存。批次有效期为 60 秒，另一次确认至少间隔 15 秒。本地联调音频使用独立的缓存标识。
+
 音色试听使用后端固定短句和已启用的工作区音色，时长最多 6 秒。样音按音色、固定短句和供应商配置指纹存入私有缓存，每个音色保留一条。缺失样音时，同一工作区每 15 秒最多发起一次合成，生成完再核对当前会话和音色权限。Web 使用浏览器本机播放器，Android 在准备阶段使用已确认的 USB 路由。保存默认音色与试听分别操作。存量数据库通过迁移 `0017_voice_preview` 添加试听记录。
 
 [PostgreSQL 相似度检索](https://www.postgresql.org/docs/current/pgtrgm.html) · [DeepSeek JSON 输出](https://api-docs.deepseek.com/guides/json_mode/) · [扣子工作流 API](https://docs.coze.cn/developer_guides_workflow_run) · [MiniMax 同步语音合成](https://platform.minimax.io/docs/api-reference/speech-t2a-http) · [Android TextToSpeech](https://developer.android.com/reference/android/speech/tts/TextToSpeech)
@@ -476,6 +478,7 @@ P50、P95 采用最近秩法。把有效时延从小到大排序，分别读取�
 | `GET/PATCH /settings` | Web 与 Android 商户读取默认房间、默认音色、配置版本及 `reply_model_mode`。模型模式为 `off`、`observe` 或 `assist`。更新只提交修改字段，带 `If-Match`，不匹配返回 `412` 与当前版本 |
 | `GET /rooms/eligible` | Web 与 Android 商户读取当前工作区获准但尚未添加的抖音房间。每项包含 `room_key`、`allow_playback` 和 `valid_until`，有效期为 UTC 截止时刻或空值。用 `limit` 和 `cursor` 分页，响应含 `next_cursor`，审批编号保存在管理员审计中 |
 | `GET /rooms/{room_id}/audio-readiness` | Web 与 Android 商户读取本工作区房间的准备快照。返回 `room_id`、UTC `as_of`、`voice_label` 和 `faq` 与 `narration` 的 `published`／`prepared` 计数。状态为 `available`、`playback_not_authorized` 或 `voice_unavailable`，状态不可用时计数为零占位。响应不可缓存 |
+| `POST /rooms/{room_id}/audio-preparation` | 网页商户确认一批准备。请求附 `Idempotency-Key`、`kind`（`faq` 或 `narration`）和 `settings_revision`。每批最多 3 条。安卓商户可读取准备状态及从浏览器定位房间 |
 | `GET/POST /rooms` | 查看当前工作区已添加的房间及授权状态，或按 `room_key` 和 `label` 加入房间。有效授权附带 `allow_playback` 和 `authorization_window`。无有效授权时这两个字段为空。添加请求可以传 `prefer_as_default: true`，共享默认房间为空时在同一事务保存默认并更新配置版本。旧客户端可传已有授权记录的内部 ID `authorization_ref` |
 | `POST /rooms/{room_id}/source-check` | Web 和 Android 商户显式检查本工作区已授权房间。请求体为空或 `{}`。授权仅允许观察时也可调用。响应包含 `room_id`、检查结束时间 `as_of`、`observation_seconds`、`source_probe`、`source_observation`，以及可空的 `observation`。响应不可缓存 |
 | `POST /rooms/{room_id}/reply-preview` | Web 和 Android 商户提交 `{text}`，在本工作区且仍获准的房间试算。返回 `room_id`、UTC `as_of`、`allow_playback`、规则结果 `rule` 及模型候选状态 `model`。响应为 `private, no-store` |
@@ -508,6 +511,8 @@ P50、P95 采用最近秩法。把有效时延从小到大排序，分别读取�
 | `GET /devices/media/{id}?task_id=…` | 设备凭令牌下载任务对应的私有音频。下载前核对设备、工作区、有效租约、任务代次和期限 |
 
 Android 场次读取和控制响应、商户与管理员的单场详情、管理员运行诊断提供可空的 `status_reason_code`。存量场次或没有已知原因时为 `null`，界面使用通用提示。响应只发送已定义的原因码。
+
+音频准备快照的 `preparation` 为 `null`，或返回 `status`、`batch_limit` 和 `settings_revision`。`available` 支持提交，`tts_unconfigured` 表示语音服务未就绪。执行响应包含 `room_id`、`kind`、`source` 和 `pending`、`stored`、`cached`、`stale`、`failed` 计数。同一幂等键在执行中返回 `202` 与 `retry_after_seconds`，完成或过期返回 `200`。默认音色或设置版本变更返回 `409`，另一批正在运行或触发间隔限制返回 `429`，语音服务未配置返回 `503`。响应使用 `Cache-Control: private, no-store`。
 
 商户首次添加房间的操作使用现有幂等键。房间绑定时重新核验工作区的有效授权，设置默认和创建房间一并提交。两端同时添加不同的房间时，先保存的默认值保留，另一个房间仍可以加入。`prefer_as_default` 为 `false` 或省略时仅添加房间，并沿用旧请求的幂等行为。已提交的重试返回原绑定结果。两端随后读取 `/settings` 同步当前默认值及版本。
 

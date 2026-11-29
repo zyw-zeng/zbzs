@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from .adapters.minimax import MiniMaxTTS
 from .audio_cache import audio_fingerprint
+from .audio_preparation import BATCH_LIMIT, FIXTURE_PROFILE, preparation_fixture
 from .contracts import ApiError, success
 from .db import get_read_snapshot, iso, utc_now
 from .faq_audio import FaqAudio, FaqAudioKey
@@ -76,7 +77,7 @@ def room_audio_readiness(room_id: str, request: Request, db: Session = Depends(g
     now = utc_now()
     principal = require_merchant(get_principal(request, db))
     query = (
-        select(Room, RoomGrant.allow_playback, VoiceProfile)
+        select(Room, RoomGrant.allow_playback, VoiceProfile, WorkspaceSettings.revision)
         .select_from(Room)
         .outerjoin(RoomGrant, and_(
             RoomGrant.workspace_id == Room.workspace_id, RoomGrant.platform == Room.platform,
@@ -92,13 +93,18 @@ def room_audio_readiness(room_id: str, request: Request, db: Session = Depends(g
     scope = db.execute(query).one_or_none()
     if scope is None:
         raise ApiError(404, "resource_not_found", "资源不存在")
-    room, playback_allowed, voice = scope
+    room, playback_allowed, voice, settings_revision = scope
     result = {"room_id": room.id, "as_of": iso(now), "status": "playback_not_authorized", "voice_label": None,
-              "faq": {"published": 0, "prepared": 0}, "narration": {"published": 0, "prepared": 0}}
+              "faq": {"published": 0, "prepared": 0}, "narration": {"published": 0, "prepared": 0},
+              "preparation": None}
     if playback_allowed:
         result["status"] = "voice_unavailable"
         if voice is not None:
-            profile = MiniMaxTTS.from_env().cache_profile
+            speech = MiniMaxTTS.from_env()
+            fixture = preparation_fixture(request)
+            profile = FIXTURE_PROFILE if fixture else speech.cache_profile
             result.update(status="available", voice_label=voice.label, faq=faq_readiness(db, room, voice, profile),
                           narration=narration_readiness(db, room, voice, profile))
+            result["preparation"] = {"status": "available" if fixture or speech.configured else "tts_unconfigured",
+                                     "batch_limit": BATCH_LIMIT, "settings_revision": settings_revision}
     return success(request, result, headers={"Cache-Control": "private, no-store"})
