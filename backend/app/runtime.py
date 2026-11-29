@@ -103,6 +103,16 @@ def lock_installation(db: Session, actor: Principal, installation_id) -> Install
     ).with_for_update())
 
 
+def lock_scene_writer(db: Session, actor: Principal, request: Request, *, lock_workspace: bool = False) -> Principal:
+    # Credential changes lock the user before scenes. Our control receipt also references that user.
+    db.scalar(select(User.id).where(User.id == actor.user_id).with_for_update(read=True, key_share=True))
+    if lock_workspace:
+        # Start/resume serializes with the administrator's voice availability edits.
+        db.scalar(select(Workspace.id).where(Workspace.id == actor.workspace_id).with_for_update(read=True))
+    db.expire_all()
+    return require_android(require_merchant(get_principal(request, db)))
+
+
 def room_grant(db: Session, row: LiveSession, now: datetime):
     return get_active_room_grant(db, row.workspace_id, row.platform_room_key, now=now)
 
@@ -225,6 +235,7 @@ def expire_active(db: Session, row: LiveSession, now: datetime) -> None:
 
 @router.post("/app/sessions")
 def create_session(payload: SessionStart, request: Request, db: Db, actor: Android, key: Key):
+    actor = lock_scene_writer(db, actor, request)
     record, digest = prior_request(db, actor, "create_session", key, payload)
     if record:
         return success(request, session_view(session_for(db, actor, record.resource_id)), status=201)
@@ -380,13 +391,10 @@ def transfer_session_device(session_id: str, payload: DeviceTransfer, request: R
 @router.post("/app/sessions/{session_id}/controls")
 def control_session(session_id: str, payload: Control, request: Request, db: Db, actor: Android, key: Key):
     operation = "session:" + session_id
+    starting = payload.action in {"start", "resume"}
+    actor = lock_scene_writer(db, actor, request, lock_workspace=starting)
     device = None
-    if payload.action in {"start", "resume"}:
-        # Serialize with voice availability edits before taking any installation or scene lock.
-        db.scalar(select(User.id).where(User.id == actor.user_id).with_for_update(read=True, key_share=True))
-        db.scalar(select(Workspace.id).where(Workspace.id == actor.workspace_id).with_for_update(read=True))
-        db.expire_all()
-        actor = require_android(require_merchant(get_principal(request, db)))
+    if starting:
         device_id = select(LiveSession.device_id).where(LiveSession.id == session_id).scalar_subquery()
         # Device revocation takes the installation lock before touching its scenes.
         device = lock_installation(db, actor, device_id)

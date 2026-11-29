@@ -104,6 +104,17 @@ export async function logout() {
   }
 }
 
+export async function changePassword(currentPassword, newPassword) {
+  const generation = authGeneration;
+  const { data } = await api('/auth/change-password', {
+    method: 'POST', body: { current_password: currentPassword, new_password: newPassword },
+  });
+  if (generation !== authGeneration) return false;
+  if (data?.password_changed !== true) throw new ApiError(502);
+  clearTokens();
+  return true;
+}
+
 export async function api(path, options = {}) {
   const generation = authGeneration;
   const access = tokens?.access;

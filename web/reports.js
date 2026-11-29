@@ -14,6 +14,7 @@ const incidentLabels = {
   device_disconnected: '设备已断开', usb_unavailable: 'USB 路由不可用',
   authorization_revoked: '授权撤销', authorization_expired: '授权到期', playback_failed: '播放失败', session_interrupted: '场次中断',
   installation_revoked: 'Android 设备已停用',
+  password_changed: '商户已修改账号密码',
   faq_withdrawn: '播报中的常用回复已撤回',
   product_fact_changed: '播报中的商品资料已撤回或变更',
   model_reply_invalidated: '模型回复的授权或资料已变更',

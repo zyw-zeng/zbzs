@@ -169,7 +169,7 @@ dialog::backdrop { background: #132c21a0; }
   .data-table th, .data-table td { padding: 8px 10px; }
 }
 @media (max-width: 450px) {
-  .account { gap: 6px; }
+  .account { gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
   .account span { max-width: 115px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .navigation { gap: 0; flex-wrap: wrap; }
   .navigation a { padding-inline: 10px; }

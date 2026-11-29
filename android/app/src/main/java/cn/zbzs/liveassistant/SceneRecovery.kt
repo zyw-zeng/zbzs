@@ -74,6 +74,7 @@ private val sceneRecoveryReasons = mapOf(
     "entitlement_shortened" to SceneRecoveryGuidance("商户有效期已调整", CHECK_AUTHORIZATION),
     "installation_revoked" to SceneRecoveryGuidance("此设备的助播资格已停用", "请负责人核对已登记的设备及当前场次。"),
     "reset-password" to SceneRecoveryGuidance("账号凭据已更新", "请使用新凭据重新登录，再核对直播间和设备状态。"),
+    "password_changed" to SceneRecoveryGuidance("商户已修改密码", "使用新密码重新登录，再核对直播间和设备状态。"),
     "narration_changed" to SceneRecoveryGuidance("播报中的讲解稿已撤回或变更", "在回复页的「空闲讲解稿」核对已发布版本，再检查开播条件。"),
     "faq_withdrawn" to SceneRecoveryGuidance("播报中的常用回复已撤回或变更", "在回复页的「共享问答」核对已发布版本，再检查开播条件。"),
     "model_reply_invalidated" to SceneRecoveryGuidance("模型回复的授权或依据已变化", "核对模型辅助模式、房间授权及已发布的回复依据。"),

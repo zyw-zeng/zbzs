@@ -6,10 +6,13 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.BufferedSink
 import org.json.JSONObject
 import java.io.IOException
 import java.net.URI
@@ -123,6 +126,7 @@ internal class LiveApi(context: Context) {
         .followSslRedirects(false)
         .build()
     private val sourceCheckClient by lazy { client.newBuilder().readTimeout(18, TimeUnit.SECONDS).build() }
+    private val passwordChangeClient by lazy { client.newBuilder().retryOnConnectionFailure(false).build() }
 
     private val storedOrigin: String get() = runCatching { prefs.getString("origin", "") }.getOrNull().orEmpty()
     val origin: String get() = if (BuildConfig.DEBUG) storedOrigin else originPolicy.configuredOrigin
@@ -180,6 +184,15 @@ internal class LiveApi(context: Context) {
         } finally {
             synchronized(this) { if (isCurrent(original.scope)) clear() }
         }
+    }
+
+    fun changePassword(scope: LoginScope, current: String, replacement: String) {
+        val active = session?.takeIf { it.scope === scope } ?: throw loginChanged()
+        val changed = execute(scope.origin, "POST", "auth/change-password",
+            json("current_password" to current, "new_password" to replacement), active.accessToken,
+            transport = passwordChangeClient, oneShot = true)
+        if (changed.data.opt("password_changed") != true) throw IOException("密码修改结果待核对")
+        synchronized(this) { if (isCurrent(scope)) clear() }
     }
 
     @Synchronized
@@ -328,12 +341,13 @@ internal class LiveApi(context: Context) {
 
     private fun execute(server: String, method: String, path: String, body: JSONObject?,
                         bearer: String = "", etag: String? = null, key: String? = null,
-                        transport: OkHttpClient = client): ApiReply {
+                        transport: OkHttpClient = client, oneShot: Boolean = false): ApiReply {
         val builder = Request.Builder().url(url(server, path)).header("Accept", "application/json")
         if (bearer.isNotEmpty()) builder.header("Authorization", "Bearer $bearer")
         if (etag != null) builder.header("If-Match", etag)
         if (key != null) builder.header("Idempotency-Key", key)
-        val request = builder.method(method, body?.toString()?.toRequestBody("application/json".toMediaType())).build()
+        val requestBody = body?.toString()?.toRequestBody("application/json".toMediaType())
+        val request = builder.method(method, if (oneShot) requestBody?.let(::singleUse) else requestBody).build()
         transport.newCall(request).execute().use { response ->
             val raw = response.body?.string().orEmpty()
             val payload = runCatching { JSONObject(raw) }.getOrNull()
@@ -346,6 +360,13 @@ internal class LiveApi(context: Context) {
             if (payload == null || !payload.has("data")) throw IOException("服务端响应格式有误")
             return ApiReply(payload.optJSONObject("data") ?: JSONObject(), response.header("ETag"))
         }
+    }
+
+    private fun singleUse(body: RequestBody): RequestBody = object : RequestBody() {
+        override fun contentType(): MediaType? = body.contentType()
+        override fun contentLength(): Long = body.contentLength()
+        override fun isOneShot(): Boolean = true
+        override fun writeTo(sink: BufferedSink) = body.writeTo(sink)
     }
 }
 

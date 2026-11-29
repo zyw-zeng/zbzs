@@ -115,6 +115,7 @@ class MainActivity : Activity() {
     private var startReadinessDialog: AlertDialog? = null
     private var roomDialog: AlertDialog? = null
     private var transferDialog: AlertDialog? = null
+    private var passwordDialog: AlertDialog? = null
     @Volatile private var trialAllowed = false
     @Volatile private var voicePreview: VoicePreviewRequest? = null
     private var voicePreviewRoute: AudioDeviceCallback? = null
@@ -251,6 +252,7 @@ class MainActivity : Activity() {
         diagnosticDialog?.dismiss()
         audioReadinessDialog?.dismiss()
         startReadinessDialog?.dismiss()
+        passwordDialog?.dismiss()
         playbackRequestedAt = null
         cancelVoicePreview("已停止试听。")
         trialAllowed = false
@@ -265,6 +267,7 @@ class MainActivity : Activity() {
         startReadinessDialog?.dismiss()
         roomDialog?.dismiss()
         transferDialog?.dismiss()
+        passwordDialog?.dismiss()
         cancelVoicePreview()
         jobs.shutdown()
         commentJobs.shutdownNow()
@@ -1257,6 +1260,7 @@ class MainActivity : Activity() {
             description("共享配置版本  ${config?.data?.text("revision").orEmpty().ifEmpty { "待同步" }}")
             action("同步配置", false) { reload() }
             api.loginScope?.takeIf(foregroundAuth::ownsLogin)?.let { scope ->
+                action("修改密码", false) { showPasswordChange(scope) }
                 action("打开网页数据端", false) {
                     if (currentPage == "我的") openMerchantReports(scope)
                 }
@@ -1277,6 +1281,94 @@ class MainActivity : Activity() {
 
     private fun JSONObject?.qualificationText(): String =
         accountQualificationText(this?.text("status").orEmpty(), this?.text("valid_until").orEmpty())
+
+    private fun showPasswordChange(scope: LoginScope) {
+        if (busy || !loggedIn || currentPage != "我的" || !foregroundAuth.ownsLogin(scope) || !api.isCurrent(scope)) return
+        passwordDialog?.dismiss()
+        val panel = linear().apply { setPadding(dp(22), dp(6), dp(22), dp(10)) }
+        panel.description("修改成功后，所有已登录设备都需用新密码重新登录，助播会停止。")
+        fun input(label: String) = panel.field(label, "", "", InputType.TYPE_CLASS_TEXT or
+            InputType.TYPE_TEXT_VARIATION_PASSWORD).apply {
+            isSaveEnabled = false
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+        }
+        val current = input("当前密码")
+        val replacement = input("新密码")
+        val confirmation = input("再次输入新密码")
+        val message = panel.description("").apply {
+            visibility = View.GONE
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            setTextColor(ERROR)
+        }
+        val dialog = AlertDialog.Builder(this).setTitle("修改密码")
+            .setView(ScrollView(this).apply { addView(panel) })
+            .setNegativeButton("取消", null).setPositiveButton("确认修改", null).create()
+        dialog.setOnDismissListener {
+            current.text.clear()
+            replacement.text.clear()
+            confirmation.text.clear()
+            if (passwordDialog === dialog) passwordDialog = null
+        }
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                if (passwordDialog !== dialog || busy || !loggedIn || currentPage != "我的" ||
+                    !foregroundAuth.ownsLogin(scope) || !api.isCurrent(scope)) {
+                    dialog.dismiss()
+                    return@setOnClickListener
+                }
+                val oldValue = current.text.toString()
+                val newValue = replacement.text.toString()
+                val problem = passwordChangeInputProblem(oldValue, newValue, confirmation.text.toString())
+                if (problem != null) {
+                    message.text = problem
+                    message.visibility = View.VISIBLE
+                    return@setOnClickListener
+                }
+                dialog.dismiss()
+                submitPasswordChange(scope, oldValue, newValue)
+            }
+        }
+        passwordDialog = dialog
+        dialog.show()
+    }
+
+    private fun submitPasswordChange(scope: LoginScope, current: String, replacement: String) {
+        submit({
+            try {
+                api.changePassword(scope, current, replacement)
+                PasswordChangeAttempt(null, loginEnded = true)
+            } catch (error: IOException) {
+                val apiError = error as? ApiError
+                val outcome = passwordChangeFailure(apiError?.status, apiError?.code.orEmpty())
+                val ended = if (outcome.checkLogin) {
+                    val verification = runCatching { api.call("GET", "me", expectedScope = scope) }.exceptionOrNull()
+                    (verification as? ApiError)?.status == 401 || api.loginScope == null && !api.hasCredentials
+                } else false
+                PasswordChangeAttempt(outcome, ended)
+            }
+        }) { result ->
+            if (result.loginEnded) {
+                synchronized(api) {
+                    val active = api.loginScope
+                    val credentialsRemain = active != null || api.hasCredentials
+                    if (foregroundAuth.ownsLogin(scope) && passwordChangeMaySignOut(scope, active, credentialsRemain)) {
+                        PlaybackService.stop(this)
+                        usb.stop()
+                        if (active === scope) api.clear()
+                        signOut()
+                        notice = when (result.failure) {
+                            null -> "密码已修改，请用新密码重新登录。"
+                            PasswordChangeFailure.UNKNOWN -> "修改结果待核对，原登录已失效。请先用新密码尝试登录。"
+                            else -> "登录会话已失效，请重新登录后修改密码。"
+                        }
+                    }
+                }
+            } else if (foregroundAuth.ownsLogin(scope) && api.isCurrent(scope)) {
+                failure = result.failure?.message.orEmpty()
+            }
+            render()
+        }
+    }
 
     private fun openMerchantReports(scope: LoginScope, sessionId: String? = null) {
         if (!loggedIn || isDestroyed || !foregroundAuth.ownsLogin(scope)) return
@@ -2834,6 +2926,7 @@ class MainActivity : Activity() {
     }
 
     private fun signOut() {
+        passwordDialog?.dismiss()
         cancelVoicePreview()
         selectedPreviewVoice = ""
         previousDefaultVoice = ""
@@ -2997,6 +3090,7 @@ class MainActivity : Activity() {
         }
     }
     private data class ActionKey(val signature: String, val value: String)
+    private data class PasswordChangeAttempt(val failure: PasswordChangeFailure?, val loginEnded: Boolean)
     private data class VoicePreviewRequest(val voiceId: String, val userId: String, val workspaceId: String, val origin: String,
                                            val output: Int, val input: Int?, val stopVersion: Int) {
         fun matchesRoute(route: UsbRoute) = route.output?.id == output && route.input?.id == input

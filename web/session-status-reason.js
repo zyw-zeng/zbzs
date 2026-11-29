@@ -25,6 +25,7 @@ const labels = {
   entitlement_shortened: '账号有效期已调整',
   installation_revoked: 'Android 设备已停用',
   'reset-password': '平台已重置账号密码',
+  password_changed: '商户已修改账号密码',
   faq_withdrawn: '播报使用的常用回复已撤回',
   model_reply_invalidated: '模型回复的授权或资料已变更',
   narration_changed: '播报使用的讲解稿已撤回或变更',

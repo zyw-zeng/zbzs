@@ -33,6 +33,7 @@ const faultLabels = {
   source_disconnected: '评论源断连', source_offline: '直播间已离线', source_ended: '平台直播已结束',
   source_unavailable: '评论源不可用', source_lease_expired: '评论源租约已过期', source_not_found: '评论源找不到房间',
   platform_session_changed: '平台直播场次已变化', authorization_revoked: '授权已撤销',
+  password_changed: '商户已修改账号密码',
   tts_timeout: '语音合成超时', tts_unconfigured: '语音服务未配置', tts_provider_error: '语音服务返回错误',
   tts_http_error: '语音服务请求失败', tts_transport_error: '语音服务连接异常', tts_invalid_audio: '音频校验失败',
   tts_audio_too_long: '合成音频超过 12 秒', audio_storage_error: '音频存储失败', voice_unavailable: '音色不可用',

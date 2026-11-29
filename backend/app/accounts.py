@@ -7,7 +7,7 @@ from typing import Literal
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, Query, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -16,8 +16,10 @@ from .contracts import ApiError, success
 from .db import as_utc, get_db, iso, utc_now
 from .models import AuditEvent, AuthSession, Entitlement, Membership, RoomGrant, User, VoiceProfile, Workspace, WorkspaceSettings
 from .mutations import idempotent, invalidate_live
+from .runtime_contracts import PASSWORD_CHANGED
 from .security import (ANDROID, DEVICE, PASSWORDS, WEB, Principal, account_state, checked_username, get_principal,
-                       get_workspace, issue_access, normalize_username, opaque_digest, password_matches, require_admin, user_data)
+                       get_workspace, issue_access, normalize_username, opaque_digest, password_matches, require_admin,
+                       require_merchant, user_data)
 
 
 router = APIRouter()
@@ -40,6 +42,20 @@ class LoginInput(BaseModel):
 
 class RefreshInput(Input):
     refresh_token: str = Field(min_length=20, max_length=200)
+
+
+class ChangePasswordInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    current_password: SecretStr = Field(min_length=1, max_length=300)
+    new_password: SecretStr = Field(min_length=12, max_length=300)
+
+    @field_validator("new_password")
+    @classmethod
+    def nonblank_password(cls, value: SecretStr) -> SecretStr:
+        if not value.get_secret_value().strip():
+            raise ValueError("提供非空白的新密码")
+        return value
 
 
 class CreateUserInput(Input):
@@ -130,6 +146,36 @@ def refresh_login(payload: RefreshInput, request: Request, db: Session = Depends
     result = login_result(request, user, session, refresh, workspace, entitlement)
     db.commit()
     return success(request, result, headers=REDACT_HEADERS)
+
+
+@router.post("/auth/change-password")
+def change_password(payload: ChangePasswordInput, request: Request, principal: Principal = Depends(require_merchant),
+                    db: Session = Depends(get_db)):
+    db.scalar(select(User.id).where(User.id == principal.user_id).with_for_update())
+    # A concurrent reset, logout, or password change may have revoked the dependency's token while waiting.
+    db.expire_all()
+    principal = require_merchant(get_principal(request, db))
+    current_password = payload.current_password.get_secret_value()
+    new_password = payload.new_password.get_secret_value()
+    user = principal.user
+    if not password_matches(current_password, user):
+        raise ApiError(422, "current_password_incorrect", "当前密码不正确。")
+    if new_password == current_password:
+        raise ApiError(422, "password_unchanged", "新密码应与当前密码不同。")
+
+    workspace_ids = set(db.scalars(select(AuthSession.workspace_id).where(
+        AuthSession.user_id == user.id, AuthSession.workspace_id.is_not(None),
+    ).distinct()))
+    workspace_ids.add(principal.workspace_id)
+    user.password_hash = PASSWORDS.hash(new_password)
+    user.credential_version += 1
+    db.execute(update(AuthSession).where(AuthSession.user_id == user.id, AuthSession.revoked_at.is_(None))
+               .values(revoked_at=utc_now()))
+    for workspace_id in sorted(workspace_ids):
+        invalidate_live(request, db, workspace_id, user_id=user.id, reason=PASSWORD_CHANGED)
+    audit(request, db, principal, user, principal.workspace, PASSWORD_CHANGED, {})
+    db.commit()
+    return success(request, {"password_changed": True}, headers={"Cache-Control": "private, no-store"})
 
 
 @router.post("/auth/logout")
