@@ -42,7 +42,7 @@ internal class PlaybackService : Service() {
     private var observer: AudioDeviceCallback? = null
 
     private var device = ""
-    @Volatile private var token = ""
+    @Volatile private var credential: DeviceCredential? = null
     private var renewAt = Long.MAX_VALUE
     private var renewal: DeviceCredential? = null
     private var renewalFetching = false
@@ -63,6 +63,7 @@ internal class PlaybackService : Service() {
             val now = SystemClock.elapsedRealtime()
             when {
                 current == null -> connect()
+                !credentialIsCurrent() -> disconnected("登录已更新，设备通道已关闭")
                 (!PlaybackStatus.connected || lease != null) && lastServerSignal > 0 &&
                     now - lastServerSignal > 4000 -> disconnected("设备通道超时")
                 PlaybackStatus.connected -> {
@@ -138,8 +139,9 @@ internal class PlaybackService : Service() {
                 if (!PlaybackStatus.running || attempt != connectionAttempt) return@post
                 connecting = false
                 result.onSuccess { credential ->
+                    if (!AppState.api.isCurrent(credential.scope)) return@onSuccess
                     acceptCredential(credential)
-                    val request = Request.Builder().url(AppState.api.url("devices/stream"))
+                    val request = Request.Builder().url(AppState.api.url(credential.scope, "devices/stream"))
                         .header("Authorization", "Bearer ${credential.token}").build()
                     lastServerSignal = SystemClock.elapsedRealtime()
                     socket = websocketClient.newWebSocket(request, object : WebSocketListener() {
@@ -179,16 +181,18 @@ internal class PlaybackService : Service() {
     }
 
     private fun requestRenewal(current: WebSocket) {
+        val scope = credential?.scope ?: return
         renewalFetching = true
         renewal = null
         val deviceId = device
         setup.execute {
-            val result = runCatching { AppState.api.deviceCredential(deviceId) }
+            val result = runCatching { AppState.api.deviceCredential(deviceId, scope) }
             main.post {
                 if (socket !== current) return@post
                 renewalFetching = false
                 renewAt = SystemClock.elapsedRealtime() + 5000
                 result.onSuccess { credential ->
+                    if (!AppState.api.isCurrent(credential.scope)) return@onSuccess
                     renewal = credential
                     current.send(json("v" to 1, "type" to "renew", "payload" to
                         json("device_token" to credential.token)).toString())
@@ -199,7 +203,7 @@ internal class PlaybackService : Service() {
 
     private fun acceptCredential(credential: DeviceCredential) {
         val ttl = minOf(credential.expiresIn, 86400) * 1000
-        token = credential.token
+        this.credential = credential
         renewAt = SystemClock.elapsedRealtime() + ttl - minOf(60_000, maxOf(1000, ttl / 3))
         renewal = null
     }
@@ -213,6 +217,10 @@ internal class PlaybackService : Service() {
     }
 
     private fun receive(text: String) {
+        if (!credentialIsCurrent()) {
+            disconnected("登录已更新，设备通道已关闭")
+            return
+        }
         if (text.length > 16000) return
         val event = runCatching { JSONObject(text) }.getOrNull() ?: return
         if (event.optInt("v") != 1) return
@@ -343,9 +351,10 @@ internal class PlaybackService : Service() {
         if (mediaId.isEmpty() || size !in 44L..4_000_000L || hash.length != 64 ||
             duration !in 1..30_000 || payload.text("content_type") != "audio/wav"
         ) throw IOException("服务器音频描述不完整")
-        val url = AppState.api.url("devices/media").newBuilder().addPathSegment(mediaId)
+        val issued = credential ?: throw IOException("设备登录已失效")
+        val url = AppState.api.url(issued.scope, "devices/media").newBuilder().addPathSegment(mediaId)
             .addQueryParameter("task_id", job.taskId).build()
-        val request = Request.Builder().url(url).header("Authorization", "Bearer $token").build()
+        val request = Request.Builder().url(url).header("Authorization", "Bearer ${issued.token}").build()
         val call = AppState.api.client.newCall(request)
         mediaCall = call
         try {
@@ -374,8 +383,10 @@ internal class PlaybackService : Service() {
         val now = SystemClock.elapsedRealtime()
         return PlaybackStatus.armed && PlaybackStatus.connected && !job.stopped && current.id == job.lease.id &&
             current.session == job.lease.session && current.generation == job.lease.generation &&
-            now - lastServerSignal < 4000 && now < current.deadline && now < job.deadline
+            now - lastServerSignal < 4000 && now < current.deadline && now < job.deadline && credentialIsCurrent()
     }
+
+    private fun credentialIsCurrent() = credential?.let { AppState.api.isCurrent(it.scope) } == true
 
     private fun acknowledge(job: Delivery, state: String, code: String? = null) {
         socket?.send(json("v" to 1, "type" to "playback_ack",
@@ -410,7 +421,7 @@ internal class PlaybackService : Service() {
         stopAudio(reason)
         socket?.cancel()
         socket = null
-        token = ""
+        credential = null
         renewAt = Long.MAX_VALUE
         renewal = null
         renewalFetching = false

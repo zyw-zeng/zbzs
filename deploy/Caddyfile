@@ -1,0 +1,9 @@
+{
+	admin off
+}
+
+https://{$ZBZS_PUBLIC_ADDRESS} {
+	reverse_proxy {$ZBZS_EDGE_UPSTREAM:127.0.0.1:8010} {
+		header_down -X-ZBZS-Launch-ID
+	}
+}

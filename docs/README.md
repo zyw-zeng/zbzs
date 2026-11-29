@@ -7,6 +7,7 @@
 | [后端详细设计](backend-design.zh-CN.md) | `zbzs` 独立项目的当前实现依据。包括账户、配置、评论、播报、统计、接口及验收 |
 | [实施计划](implementation-roadmap.zh-CN.md) | 三端交付路径、验证边界与验收证据 |
 | [现场联调与验收](field-acceptance.zh-CN.md) | 房间预检、评论观察、USB 回录、送音时间和观众侧验收 |
+| [HTTPS 和 WSS 部署](https-deployment.zh-CN.md) | 同域 Web、Android、设备通道和私有音频的代理配置与本地回归 |
 | [产品与交互设计](live-assistant-product-design.zh-CN.md) | 管理员、直播用户、Android 的页面和操作流程 |
 | [产品与技术方案 HTML](android-live-assistant-plan.zh-CN.html) · [Markdown](android-live-assistant-plan.zh-CN.md) | 产品架构、真实弹幕接入细则和开发路线 |
 | [USB 串口通讯协议原文](串口通讯协议.md) | 用户提供的设备与 MCU CDC 帧格式及 UAC 音频输入输出方向 |

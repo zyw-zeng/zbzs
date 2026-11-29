@@ -11,6 +11,9 @@ from sqlalchemy.pool import StaticPool
 from .config import Settings, database_url
 
 
+SQLITE_WRITE = "zbzs_sqlite_write"
+
+
 class Base(DeclarativeBase):
     pass
 
@@ -46,11 +49,19 @@ def create_engine_for(settings: Settings) -> Engine:
 
     @event.listens_for(engine, "begin")
     def begin_transaction(connection):
-        connection.exec_driver_sql("BEGIN")
+        mode = "BEGIN IMMEDIATE" if connection.get_execution_options().get(SQLITE_WRITE) else "BEGIN"
+        connection.exec_driver_sql(mode)
 
     return engine
 
 
+def reserve_sqlite_writer(session: Session) -> None:
+    if session.get_bind().dialect.name == "sqlite":
+        session.connection(execution_options={SQLITE_WRITE: True})
+
+
 def get_db(request: Request) -> Iterator[Session]:
     with request.app.state.session_factory() as session:
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+            reserve_sqlite_writer(session)
         yield session

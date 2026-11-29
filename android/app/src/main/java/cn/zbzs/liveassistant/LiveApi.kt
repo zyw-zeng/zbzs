@@ -13,6 +13,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.IOException
 import java.security.KeyStore
+import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
@@ -28,8 +29,12 @@ internal fun JSONObject.text(key: String): String =
     if (isNull(key)) "" else optString(key)
 
 internal data class ApiReply(val data: JSONObject, val etag: String?)
-internal data class DeviceCredential(val token: String, val expiresIn: Long)
+internal class LoginScope(val origin: String)
+internal data class DeviceCredential(val token: String, val expiresIn: Long, val scope: LoginScope)
 internal class ApiError(val status: Int, message: String) : IOException(message)
+
+private data class LoginSession(val scope: LoginScope, val accessToken: String, val refreshToken: String,
+                                val user: JSONObject?)
 
 internal object AppState {
     lateinit var api: LiveApi
@@ -52,20 +57,12 @@ internal class LiveApi(context: Context) {
         .followSslRedirects(false)
         .build()
 
-    var origin: String
-        get() = prefs.getString("origin", "") ?: ""
-        private set(value) { prefs.edit().putString("origin", value).apply() }
-    val installationId: String = prefs.getString("installation", null)
-        ?: UUID.randomUUID().toString().also { prefs.edit().putString("installation", it).apply() }
-
+    val origin: String get() = prefs.getString("origin", "").orEmpty()
     @Volatile
-    private var accessToken = ""
-    @Volatile
-    private var refreshToken = ""
-    @Volatile
-    var user: JSONObject? = null
-        private set
-    val hasCredentials get() = refreshToken.isNotEmpty() || vault.read().isNotEmpty()
+    private var session: LoginSession? = null
+    private var loginAttempt = 0L
+    val user: JSONObject? get() = session?.user
+    val hasCredentials get() = session != null || vault.read().isNotEmpty()
 
     var lastSessionId: String
         get() = prefs.getString("active_session", "") ?: ""
@@ -73,70 +70,128 @@ internal class LiveApi(context: Context) {
 
     fun login(server: String, username: String, password: String): JSONObject {
         val candidate = normalizedOrigin(server)
+        val attempt = synchronized(this) { ++loginAttempt }
         val response = execute(candidate, "POST", "auth/login",
             json("username" to username, "password" to password, "client" to "android"))
-        if (origin != candidate) lastSessionId = ""
-        replaceSession(response.data)
-        origin = candidate
-        return user ?: throw IOException("服务器未返回账号资料")
+        val account = response.data.optJSONObject("user") ?: throw IOException("服务器未返回账号资料")
+        synchronized(this) {
+            if (attempt != loginAttempt) throw loginChanged()
+            replaceSession(LoginScope(candidate), response.data, account, clearScene = true)
+        }
+        return account
     }
 
     @Synchronized
     fun restore(): JSONObject {
-        refresh()
-        if (user == null) user = call("GET", "me").data
-        return user ?: throw IOException("服务器未返回账号资料")
+        val restoringPersistedSession = session == null
+        val restored = refresh(session)
+        val account = restored.user ?: call("GET", "me").data
+        session = (session ?: throw loginChanged()).copy(user = account)
+        if (restoringPersistedSession) migrateInstallation(restored.scope, account)
+        return account
     }
 
     fun logout() {
+        val original = synchronized(this) {
+            session ?: run {
+                clear()
+                return
+            }
+        }
         try {
-            if (accessToken.isNotEmpty()) call("POST", "auth/logout", json())
+            authenticatedCall("POST", "auth/logout", json(), expectedScope = original.scope)
         } finally {
-            clear()
+            synchronized(this) { if (isCurrent(original.scope)) clear() }
         }
     }
 
     @Synchronized
     fun clear() {
-        accessToken = ""
-        refreshToken = ""
-        user = null
-        lastSessionId = ""
+        loginAttempt++
+        clearLocalSession()
+    }
+
+    private fun clearLocalSession() {
+        session = null
         vault.clear()
     }
 
     fun call(method: String, path: String, body: JSONObject? = null, etag: String? = null,
-             idempotencyKey: String? = null): ApiReply {
-        val original = accessToken
-        try {
-            return execute(origin, method, path, body, original, etag, idempotencyKey)
-        } catch (error: ApiError) {
-            if (error.status != 401 || !hasCredentials) throw error
-            synchronized(this) {
-                if (accessToken == original) refresh()
-            }
-            return execute(origin, method, path, body, accessToken, etag, idempotencyKey)
+             idempotencyKey: String? = null): ApiReply =
+        authenticatedCall(method, path, body, etag, idempotencyKey).first
+
+    private fun authenticatedCall(method: String, path: String, body: JSONObject? = null, etag: String? = null,
+                                  idempotencyKey: String? = null, expectedScope: LoginScope? = null): Pair<ApiReply, LoginScope> {
+        val original = session ?: synchronized(this) {
+            session ?: if (expectedScope == null) refresh(null) else throw loginChanged()
         }
+        if (expectedScope != null && original.scope !== expectedScope) throw loginChanged()
+        fun send(active: LoginSession): ApiReply = try {
+            execute(active.scope.origin, method, path, body, active.accessToken, etag, idempotencyKey)
+        } catch (error: IOException) {
+            if (!isCurrent(active.scope)) throw loginChanged()
+            throw error
+        }
+        val result = try {
+            send(original)
+        } catch (error: ApiError) {
+            if (!isCurrent(original.scope)) throw loginChanged()
+            if (error.status != 401) throw error
+            val updated = synchronized(this) {
+                val latest = session ?: throw loginChanged()
+                if (latest.scope !== original.scope) throw loginChanged()
+                if (latest === original) refresh(latest) else latest
+            }
+            send(updated)
+        }
+        if (!isCurrent(original.scope)) throw loginChanged()
+        return result to original.scope
     }
 
     fun registerInstallation(): String {
-        val installation = call("POST", "app/installations",
+        val active = session ?: throw loginChanged()
+        val account = active.user ?: throw IOException("服务器未返回账号资料")
+        val key = installationKey(active.scope, account)
+        val installationId = synchronized(this) {
+            if (!isCurrent(active.scope)) throw loginChanged()
+            prefs.getString(key, null) ?: UUID.randomUUID().toString().also {
+                prefs.edit().putString(key, it).remove("installation").commit()
+            }
+        }
+        val installation = authenticatedCall("POST", "app/installations",
             json("installation_id" to installationId, "label" to Build.MODEL),
-            idempotencyKey = UUID.randomUUID().toString()).data
+            idempotencyKey = UUID.randomUUID().toString(), expectedScope = active.scope).first.data
         return installation.text("id").ifEmpty { installation.text("device_id") }
             .ifEmpty { throw IOException("服务器未返回设备登记编号") }
     }
 
-    fun deviceCredential(deviceId: String): DeviceCredential = call(
-        "POST", "app/installations/$deviceId/token", json()
-    ).data.let { data ->
-        val token = data.text("device_token")
-        val expires = data.optLong("expires_in")
+    fun deviceCredential(deviceId: String, scope: LoginScope? = null): DeviceCredential {
+        val (response, issuedScope) = authenticatedCall(
+            "POST", "app/installations/$deviceId/token", json(), expectedScope = scope)
+        val token = response.data.text("device_token")
+        val expires = response.data.optLong("expires_in")
         if (token.isEmpty() || expires <= 0) throw IOException("服务器未返回有效的设备令牌")
-        DeviceCredential(token, expires)
+        return DeviceCredential(token, expires, issuedScope)
     }
 
-    fun url(path: String) = url(origin, path)
+    fun isCurrent(scope: LoginScope): Boolean = session?.scope === scope
+
+    fun url(scope: LoginScope, path: String) = url(scope.origin, path)
+
+    private fun migrateInstallation(scope: LoginScope, account: JSONObject) {
+        val legacy = prefs.getString("installation", null) ?: return
+        val key = installationKey(scope, account)
+        val editor = prefs.edit().remove("installation")
+        if (!prefs.contains(key)) editor.putString(key, legacy)
+        editor.commit()
+    }
+
+    private fun installationKey(scope: LoginScope, account: JSONObject): String {
+        val userId = account.text("id").ifEmpty { throw IOException("服务器未返回账号编号") }
+        val profile = "${scope.origin}\n${account.text("workspace_id")}\n$userId"
+        val fingerprint = MessageDigest.getInstance("SHA-256").digest(profile.toByteArray(Charsets.UTF_8))
+        return "installation_" + Base64.encodeToString(fingerprint, Base64.URL_SAFE or Base64.NO_WRAP)
+    }
 
     private fun url(server: String, path: String) =
         "$server/api/v1/live/$path".toHttpUrlOrNull() ?: throw IOException("请配置有效的服务地址")
@@ -160,28 +215,29 @@ internal class LiveApi(context: Context) {
             bytes[0] == 192 && bytes[1] == 168
     }
 
-    private fun refresh() {
-        val token = refreshToken.ifEmpty(vault::read)
+    private fun refresh(current: LoginSession?): LoginSession {
+        val token = current?.refreshToken ?: vault.read()
         if (token.isEmpty()) throw ApiError(401, "登录会话已失效")
+        val scope = current?.scope ?: LoginScope(normalizedOrigin(origin))
         try {
-            val response = execute(origin, "POST", "auth/refresh",
-                json("refresh_token" to token, "client" to "android"))
-            replaceSession(response.data)
+            val response = execute(scope.origin, "POST", "auth/refresh", json("refresh_token" to token))
+            return replaceSession(scope, response.data, response.data.optJSONObject("user") ?: current?.user)
         } catch (error: ApiError) {
-            if (error.status == 401 || error.status == 403) clear()
+            if (error.status == 401 || error.status == 403) clearLocalSession()
             throw error
         }
     }
 
-    private fun replaceSession(data: JSONObject) {
+    private fun replaceSession(scope: LoginScope, data: JSONObject, account: JSONObject?,
+                               clearScene: Boolean = false): LoginSession {
         val token = data.text("access_token")
         val refresh = data.text("refresh_token")
         if (token.isEmpty() || refresh.isEmpty()) throw IOException("服务器返回的登录会话不完整")
-        accessToken = token
-        refreshToken = refresh
-        vault.write(refresh)
-        data.optJSONObject("user")?.let { user = it }
+        vault.write(scope.origin, refresh, clearScene)
+        return LoginSession(scope, token, refresh, account).also { session = it }
     }
+
+    private fun loginChanged() = IOException("登录已更新，请重新操作")
 
     private fun execute(server: String, method: String, path: String, body: JSONObject?,
                         bearer: String = "", etag: String? = null, key: String? = null): ApiReply {
@@ -206,13 +262,16 @@ private class TokenVault(private val prefs: android.content.SharedPreferences) {
     private val alias = "zbzs-live-refresh-v1"
     private val valueKey = "encrypted_session"
 
-    fun write(value: String) {
+    fun write(origin: String, value: String, clearScene: Boolean) {
         val encrypted = runCatching {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, key())
             Base64.encodeToString(cipher.iv + cipher.doFinal(value.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)
         }.getOrNull()
-        if (encrypted == null) clear() else prefs.edit().putString(valueKey, encrypted).commit()
+        val editor = prefs.edit().putString("origin", origin)
+        if (clearScene) editor.remove("active_session").remove("installation")
+        if (encrypted == null) editor.remove(valueKey) else editor.putString(valueKey, encrypted)
+        editor.commit()
     }
 
     fun read(): String = runCatching {
@@ -223,7 +282,7 @@ private class TokenVault(private val prefs: android.content.SharedPreferences) {
         cipher.doFinal(bytes, 12, bytes.size - 12).toString(Charsets.UTF_8)
     }.getOrElse { "" }
 
-    fun clear() { prefs.edit().remove(valueKey).commit() }
+    fun clear() { prefs.edit().remove(valueKey).remove("active_session").commit() }
 
     private fun key(): SecretKey {
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }

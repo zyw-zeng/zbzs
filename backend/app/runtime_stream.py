@@ -7,6 +7,7 @@ from sqlalchemy import func, select, update
 from starlette.concurrency import run_in_threadpool
 
 from .contracts import ApiError
+from .db import reserve_sqlite_writer
 from .models import Installation
 from .narration_runtime import current_task_content, disable_narration, finish_sentence, prepare_sentence
 from .runtime import OCCUPIED, SIGNAL_TIMEOUT, expire_active, fixture_audio, id_value, incident, invalidate, lease_deadline, room_grant, stamp
@@ -97,8 +98,9 @@ def next_play(db, row, signal, now, media):
 
 
 def tick(app, token, connection_id, incoming, marker):
-    now = datetime.now(UTC)
     with app.state.session_factory() as db:
+        reserve_sqlite_writer(db)
+        now = datetime.now(UTC)
         actor = authenticate_token(db, token, app.state.settings)
         if actor.aud != "live_device" or actor.installation_id is None:
             raise ApiError(401, "device_token_required", "需要设备令牌。")
@@ -186,8 +188,9 @@ def tick(app, token, connection_id, incoming, marker):
 
 
 def close_connection(app, connection_id):
-    now = datetime.now(UTC)
     with app.state.session_factory() as db:
+        reserve_sqlite_writer(db)
+        now = datetime.now(UTC)
         signal = db.scalar(select(DeviceSignal).where(DeviceSignal.connection_id == connection_id).with_for_update())
         if not signal:
             return

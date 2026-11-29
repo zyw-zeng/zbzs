@@ -244,7 +244,9 @@ class MainActivity : Activity() {
             submit({
                 api.login(serverAddress, usernameValue, passwordValue)
             }) {
-                passwordValue = ""
+                PlaybackService.stop(this)
+                signOut()
+                serverAddress = api.origin
                 loggedIn = true
                 currentPage = "直播"
                 reload()

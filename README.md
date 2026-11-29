@@ -4,7 +4,7 @@
 
 ## 部署真实房间试点
 
-在 Windows PowerShell 中进入 `backend`，安装 Python 3.12 的运行依赖。准备 PostgreSQL 数据库，以及固定版本 douyinLive v2.3.2 的私网下游服务。通过 HTTPS/WSS 网关向 Web 和 Android 提供访问。下游评论服务留在本机或受控私网。
+在 Windows PowerShell 中进入 `backend`，安装 Python 3.12 的运行依赖。准备 PostgreSQL 数据库，以及固定版本 douyinLive v2.3.2 的私网下游服务。通过 [Caddy HTTPS/WSS 网关](docs/https-deployment.zh-CN.md)向 Web 和 Android 提供访问。下游评论服务留在本机或受控私网。
 
 ```powershell
 cd backend

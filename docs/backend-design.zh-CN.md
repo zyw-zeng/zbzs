@@ -457,6 +457,8 @@ Android 在 `/app/sessions/{id}/controls` 请求体中附上当前读取到的�
 
 本地验收可用单主机 PostgreSQL、API 和 worker。正式部署把数据库和采集服务置于私网，经 TLS 对 Web 和 Android 提供 HTTPS/WSS。管理员首账号通过部署引导一次性建立，账户密码按 Argon2id 保存摘要。密钥由环境或密钥服务注入，浏览器和 Android 仅持有对应会话凭据。API 的 `/healthz` 仅检查进程，`/readyz` 检查数据库及迁移版本。评论来源可用性、worker 心跳和设备状态分别由内部诊断查询呈现。
 
+单机部署样例由 Caddy 在同一个 HTTPS 域名提供 Web、API、设备 WSS 和媒体下载，FastAPI 监听回环端口。Android 客户端按签发时的会话和源站使用设备凭据，续期、WSS 和音频下载沿用该源站。[HTTPS 和 WSS 部署](https-deployment.zh-CN.md)
+
 Windows 试点用 `app.launch` 将同一份本机配置传给迁移、API、worker 和运维工具。`check` 校验配置值，`migrate` 应用数据库迁移。`serve` 验证本次 API 的 `/readyz`，源模式再等待本次启动的 worker 更新心跳。退出时回收同批创建的进程。启动就绪、来源收到评论、设备送音和观众端听音分别记录。[运行手册](../README.md)
 
 worker 每两秒续写一次进程心跳，正常退出时标记停止，八秒未更新的实例显示失联。管理员运行诊断独立展示来源租约、最近收到评论的时刻、设备心跳及 USB 就绪状态。来源已连接且没有收到评论时，可以正常显示为暂无评论。故障汇总使用最近 15 分钟的固定类别，用户正文、设备原始路由和供应商凭据不进入管理视图。
