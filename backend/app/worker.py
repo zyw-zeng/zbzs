@@ -20,7 +20,8 @@ from .config import Settings
 from .db import as_utc, create_engine_for, reserve_sqlite_writer, utc_now
 from .faq_audio import FaqAudioKey, read_faq_audio
 from .models import AuthSession, Entitlement, Installation, VoiceProfile, WorkspaceSettings
-from .narration_runtime import MAX_NARRATION_MS, current_task_content, disable_narration
+from .narration_audio import NarrationAudioKey, read_narration_audio
+from .narration_runtime import MAX_NARRATION_MS, NARRATION_ORIGIN, current_task_content, disable_narration
 from .reply_decisions import ReplyDecision, current_product_evidence, determine_reply, model_question
 from .runtime import (SIGNAL_TIMEOUT, expire_active, faq_revision, id_value, incident, invalidate, lease_deadline,
                       media_directory, reply_deadline, reply_queue_blocked, room_grant)
@@ -376,6 +377,7 @@ class Generation:
     kind: str
     workspace_id: str
     faq_audio_key: FaqAudioKey | None = None
+    narration_audio_key: NarrationAudioKey | None = None
 
 
 def _faq_audio_key(db, row, task, voice) -> FaqAudioKey | None:
@@ -395,6 +397,26 @@ def _faq_audio_key(db, row, task, voice) -> FaqAudioKey | None:
         return None
     return FaqAudioKey(faq_id=faq_id, workspace_id=row.workspace_id, revision=revision, publication_epoch=epoch,
                        voice_profile_id=voice.id, provider_voice_id=voice.provider_voice_id, text=task.answer)
+
+
+def _narration_audio_key(db, row, task, voice) -> NarrationAudioKey | None:
+    if task.kind != "narration":
+        return None
+    evidence = db.scalar(select(CommentEvent.evidence).where(
+        CommentEvent.id == task.comment_id, CommentEvent.session_id == row.id,
+        CommentEvent.source == NARRATION_ORIGIN, CommentEvent.decision == "internal",
+    ))
+    if not isinstance(evidence, dict):
+        return None
+    script_id = evidence.get("script_id")
+    publication = evidence.get("publication")
+    position = evidence.get("position")
+    if (not isinstance(script_id, str) or not script_id or not publication or publication != row.narration_publication
+            or type(position) is not int or position < 0):
+        return None
+    return NarrationAudioKey(script_id=script_id, workspace_id=row.workspace_id, publication=publication,
+                             position=position, voice_profile_id=voice.id, provider_voice_id=voice.provider_voice_id,
+                             text=task.answer)
 
 
 def claim_generation(sessions, kind=None):
@@ -435,7 +457,9 @@ def claim_generation(sessions, kind=None):
         task.generation_worker = id_value()
         task.generation_expires_at = min(as_utc(task.expires_at), now + GENERATION_LEASE)
         return Generation(task.id, row.id, task.generation_worker, task.answer, voice.provider_voice_id,
-                          as_utc(task.generation_expires_at), task.kind, row.workspace_id, _faq_audio_key(db, row, task, voice))
+                          as_utc(task.generation_expires_at), task.kind, row.workspace_id,
+                          faq_audio_key=_faq_audio_key(db, row, task, voice),
+                          narration_audio_key=_narration_audio_key(db, row, task, voice))
 
 
 def finish_generation(sessions, generation, media, *, audio=None, error=None):
@@ -488,19 +512,22 @@ def finish_generation(sessions, generation, media, *, audio=None, error=None):
 
 async def synthesize(sessions, tts, media: Path, kind: str):
     cache = OrderedDict()
-    cache_profile = getattr(tts, "cache_profile", None) if kind == "reply" else None
+    cache_profile = getattr(tts, "cache_profile", None)
+    read_cache = read_faq_audio if kind == "reply" else read_narration_audio
     while True:
         generation = claim_generation(sessions, kind)
         if not generation:
             await asyncio.sleep(0.25)
             continue
-        cache_key = (generation.workspace_id, generation.provider_voice_id, generation.text)
+        narration_key = generation.narration_audio_key
+        persistent_key = generation.faq_audio_key if kind == "reply" else narration_key
+        cache_key = (generation.workspace_id, generation.provider_voice_id, generation.text, narration_key)
         try:
             audio = cache.get(cache_key)
-            if audio is None and cache_profile and generation.faq_audio_key and generation.expires_at > utc_now():
+            if audio is None and cache_profile and persistent_key and generation.expires_at > utc_now():
                 try:
                     with sessions() as db:
-                        audio = read_faq_audio(db, generation.faq_audio_key, cache_profile)
+                        audio = read_cache(db, persistent_key, cache_profile)
                 except SQLAlchemyError:
                     audio = None
             if audio is None:

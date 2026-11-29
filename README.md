@@ -76,6 +76,17 @@ $revokeApproval = '替换为撤权审批编号'
 
 每轮最多请求合成 20 条。预览的 `pending` 是这一批待处理的条数。执行后 `stored` 表示已保存，`stale` 表示期间内容或权限发生变化，`failed` 表示合成失败。音频须完整且不超过 12 秒，较长的答复可缩短后重新发布。命令会跳过已有有效音频，后续批次可继续准备剩余问答。发布新版或撤回、切换音色或合成配置后，新任务按当前设置读取缓存或实时合成。直播中的音频继续通过原有设备授权通道下发。
 
+## 开播前准备讲解稿音频
+
+商户先为房间发布讲解稿。运维沿用同一实例配置，先预览本批待处理句数，再执行预生成。命令按发布顺序准备讲解句，跳过已有有效音频。每批最多合成 20 句。合成后的单句音频须完整且不超过 4.2 秒，过长时可拆成短句后重新发布。带 `--apply` 的命令会调用已配置的语音服务。
+
+```powershell
+& $python -m app.launch --env-file .env run prewarm_narration --workspace $workspace --actor $actor --room-key $roomKey --limit 10
+& $python -m app.launch --env-file .env run prewarm_narration --workspace $workspace --actor $actor --room-key $roomKey --limit 10 --apply
+```
+
+开场准备时启用讲解，首句可写成开场白，并随整份讲解稿一起准备。场次开始后，播放按已发布时段、弹幕优先级和设备租约调度。
+
 ## 启动本地联调
 
 在单独的 PowerShell 窗口使用项目虚拟环境和本地 SQLite。测试数据库和音频放在本机忽略目录。

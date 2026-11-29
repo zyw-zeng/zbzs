@@ -255,7 +255,7 @@ FAQ 的决策记录发布版本和 `publication_epoch`。明确撤回时递增�
 - 媒体存为私有文件。任务引用 `media_id`、`sha256`、`content_type`、`size_bytes` 和 `duration_ms`。设备通过鉴权 HTTPS 下载。服务端检查设备、工作区、场次、代次和到期时间。媒体 URL 和令牌不进入业务日志。
 - worker 处理已审核 FAQ 时，按工作区、问答 ID、不可变修订、发布代次、发布答复文本、业务音色、供应商音色和合成配置指纹查询音频。指纹包含接口、模型、语速和音频编码版本。有效命中直接进入媒体交付流程，缺失或校验失败时在任务剩余有效期内实时合成。FAQ 改发、撤回和房间撤权会删除对应缓存。Android 准备阶段可播放预置测试音。端侧离线 TTS 作为后续能力，只对已验证的音色、内容和机型启用。直播时每次播放都须满足设备和租约检查。设备断线或租约保护触发时停声并通知现场人员。
 
-当前 worker 分别领取互动与讲解合成任务，避免讲解请求阻塞互动合成。讲解在一个 worker 内按工作区、音色和文本复用短音频，首次命中的内容实时合成，预备下一句时可使用已有缓存。单句实际合成超过 4.2 秒或合成失败时关闭连续讲解并记录异常。每次派发仍须校验当前场次、设备租约和发布版本。开场及讲解稿的持久化批量准备待后续交付。
+worker 分别领取互动与讲解合成任务。运维可在开播前通过 `prewarm_narration` 按已审核发布的顺序准备讲解句音频，每批最多向语音服务提交 20 句。缓存绑定工作区、讲解稿、发布批次、句序、已发布文本、音色和合成配置，单句上限 4.2 秒。普通草稿编辑保留已发布版缓存。改发、撤回或房间撤权清除相关音频。命中有效缓存时准备播放任务，未命中时实时合成。实时合成失败或超长时关闭连续讲解并记录异常。派发时按当前场次、设备租约、发布批次和每日时段核验。开场启用讲解时，已准备的首句可用作开场白。
 
 [PostgreSQL 相似度检索](https://www.postgresql.org/docs/current/pgtrgm.html) · [DeepSeek JSON 输出](https://api-docs.deepseek.com/guides/json_mode/) · [扣子工作流 API](https://docs.coze.cn/developer_guides_workflow_run) · [MiniMax 同步语音合成](https://platform.minimax.io/docs/api-reference/speech-t2a-http) · [Android TextToSpeech](https://developer.android.com/reference/android/speech/tts/TextToSpeech)
 
@@ -461,6 +461,7 @@ Android 在 `/app/sessions/{id}/controls` 请求体中附上当前读取到的�
 | `live_rooms`、`room_grants`、`live_settings` | 房间与平台标识、获准用途、有效期、默认房间、FAQ／音色引用、配置修订 | 房间 `(workspace_id, platform, room_key)` 唯一，设置每工作区一行，授权与设置更新受工作区约束 |
 | `faq_versions`、`voice_profiles` | 已发布版本、内容哈希、来源与生失效、默认音色与编码 | 发布内容不可变，旧版本留历史引用。按工作区和当前有效索引 |
 | `faq_audio` | 问答 ID、音频缓存标识、WAV 内容、SHA-256 和毫秒时长 | 每条 FAQ 最多保留一条，工作区通过所属 FAQ 确定。音频随 FAQ 删除，仅供后端生成设备任务 |
+| `narration_audio` | 讲解稿 ID、零起始句序、缓存标识、WAV 内容、SHA-256 和时长 | 每个讲解稿句序仅保留一条，最多 30 条，工作区通过所属讲解稿确定。按当前发布批次及音色验证后用于生成设备任务 |
 | `live_devices`、`live_sessions` | 安装 ID、终端账户、连接状态、当前路由、房间、平台场次、首次开始、终态、当前代次、租约所有权与设备转移恢复时间 | 安装 `(workspace_id, installation_id)` 唯一，活跃场次由局部唯一索引和申请租约事务约束。按工作区与开场时间建立索引 |
 | `comment_events`、`reply_decisions` | 最小化事件、UTC 入站、来源 ID、场次代次、决策、所引用的知识版本 | 来源 ID 有效时 `(session_id, source, source_message_id)` 唯一，决策幂等关联评论与策略版本 |
 | `playback_tasks`、`playback_receipts`、`device_commands`、`media_assets` | 阶段、类型、任务与场次代次、原送达设备、TTS 版本、到期、领取者与期限、设备回执和调度消息、资产校验值及清理时间 | 回执事件 ID 唯一，设备下发 `(device_id, seq)` 唯一，任务终态只前进。待播按状态和调度时间索引，媒体引用受任务和工作区约束。转移后的旧回执按原送达设备查询 |

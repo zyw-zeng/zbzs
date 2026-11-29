@@ -1,18 +1,18 @@
 """Private, bounded audio cache for approved FAQ publications."""
 
 import hashlib
-import io
-import json
-import re
-import wave
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 
 from sqlalchemy import CheckConstraint, ForeignKey, LargeBinary, String, and_, select
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
-from .adapters.minimax import AUDIO_CHANNELS, AudioResult, MAX_FRAMES, SAMPLE_RATE, SAMPLE_WIDTH
+from .adapters.minimax import AudioResult
+from .audio_cache import audio_fingerprint, valid_audio, verified_audio
 from .db import Base, utc_now
 from .models import Entitlement, Faq, FaqVersion, Room, RoomGrant, VoiceProfile, WorkspaceSettings, active_room_grant_filter
+
+
+MAX_FAQ_AUDIO_MS = 12000
 
 
 class FaqAudio(Base):
@@ -37,13 +37,6 @@ class FaqAudioKey:
     text: str = field(repr=False)
 
 
-def _cache_key(key: FaqAudioKey, profile: str) -> str | None:
-    if not isinstance(profile, str) or not re.fullmatch(r"[0-9a-f]{64}", profile):
-        return None
-    payload = json.dumps([profile, asdict(key)], sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
-
-
 def _eligible_faq(key: FaqAudioKey, *columns):
     now = utc_now()
     return select(*columns).select_from(Faq).join(FaqVersion, and_(
@@ -64,42 +57,20 @@ def _eligible_faq(key: FaqAudioKey, *columns):
     )
 
 
-def _valid_audio(audio: AudioResult) -> bool:
-    frame_width = SAMPLE_WIDTH * AUDIO_CHANNELS
-    if not isinstance(audio, AudioResult) or type(audio.wav) is not bytes or not 44 < len(audio.wav) <= 44 + MAX_FRAMES * frame_width:
-        return False
-    if type(audio.duration_ms) is not int:
-        return False
-    try:
-        with wave.open(io.BytesIO(audio.wav), "rb") as wav:
-            if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate(), wav.getcomptype()) != (AUDIO_CHANNELS, SAMPLE_WIDTH, SAMPLE_RATE, "NONE"):
-                return False
-            frames = wav.getnframes()
-            byte_count = frames * frame_width
-            return (0 < frames <= MAX_FRAMES and len(audio.wav) == 44 + byte_count
-                    and audio.duration_ms == (frames * 1000 + SAMPLE_RATE - 1) // SAMPLE_RATE
-                    and len(wav.readframes(frames)) == byte_count)
-    except (EOFError, OSError, wave.Error):
-        return False
-
-
 def read_faq_audio(db: Session, key: FaqAudioKey, profile: str) -> AudioResult | None:
-    fingerprint = _cache_key(key, profile)
+    fingerprint = audio_fingerprint(key, profile)
     if fingerprint is None:
         return None
     cached = db.execute(_eligible_faq(key, FaqVersion.answer, FaqAudio.wav, FaqAudio.duration_ms, FaqAudio.sha256)
                         .join(FaqAudio, FaqAudio.faq_id == Faq.id).where(FaqAudio.cache_key == fingerprint)).one_or_none()
     if cached is None or cached.answer != key.text:
         return None
-    audio = AudioResult(cached.wav, cached.duration_ms)
-    if not _valid_audio(audio) or hashlib.sha256(audio.wav).hexdigest() != cached.sha256:
-        return None
-    return audio
+    return verified_audio(cached.wav, cached.duration_ms, cached.sha256, MAX_FAQ_AUDIO_MS)
 
 
 def store_faq_audio(db: Session, key: FaqAudioKey, profile: str, audio: AudioResult) -> bool:
-    fingerprint = _cache_key(key, profile)
-    if fingerprint is None or not _valid_audio(audio):
+    fingerprint = audio_fingerprint(key, profile)
+    if fingerprint is None or not valid_audio(audio, MAX_FAQ_AUDIO_MS):
         return False
     # Publication changes and cache replacement serialize on the scoped FAQ parent.
     parent = db.scalar(select(Faq.id).where(Faq.id == key.faq_id, Faq.workspace_id == key.workspace_id).with_for_update())

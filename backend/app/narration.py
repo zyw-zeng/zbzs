@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import Field, field_validator, model_validator
-from sqlalchemy import and_, select
+from sqlalchemy import and_, delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -10,6 +10,7 @@ from .db import get_db, iso, utc_now
 from .merchant import authorized_room, owned_row
 from .models import Room
 from .mutations import idempotent, require_etag
+from .narration_audio import NarrationAudio
 from .narration_models import NarrationScript, NarrationVersion
 from .security import Principal, require_merchant
 
@@ -181,6 +182,7 @@ def publish_script(script_id: str, request: Request, principal: Principal = Depe
                                        published_at=now)
             db.add(version)
         if script.published_revision != script.draft_revision:
+            db.execute(delete(NarrationAudio).where(NarrationAudio.script_id == script.id))
             script.published_revision = script.draft_revision
             script.published_at = now
             script.updated_at = now
@@ -198,6 +200,7 @@ def withdraw_script(script_id: str, request: Request, principal: Principal = Dep
         script = owned_row(db, NarrationScript, script_id, principal.workspace_id, lock=True)
         check_version(request, script)
         if script.published_revision is not None:
+            db.execute(delete(NarrationAudio).where(NarrationAudio.script_id == script.id))
             script.published_revision = None
             script.published_at = None
             script.updated_at = utc_now()

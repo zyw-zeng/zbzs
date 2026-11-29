@@ -128,7 +128,8 @@ def prepare_sentence(db, row, now, media, fixture_audio, *, busy):
         disable_narration(db, row)
         return None
     origin = CommentEvent(id=new_id(), session_id=row.id, source=NARRATION_ORIGIN, received_at=now,
-                          text="", decision="internal", evidence={"publication": row.narration_publication,
+                          text="", decision="internal", evidence={"script_id": version.script_id,
+                          "publication": row.narration_publication,
                           "position": row.narration_position, "line_count": len(version.lines),
                           "interval_seconds": version.interval_seconds})
     task = PlaybackTask(id=new_id(), session_id=row.id, comment_id=origin.id, generation=row.generation,

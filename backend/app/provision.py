@@ -17,6 +17,8 @@ from .contracts import ApiError
 from .db import create_engine_for, iso, new_id, reserve_sqlite_writer, utc_now
 from .faq_audio import FaqAudio
 from .models import AuditEvent, Faq, Membership, Room, RoomGrant, User, VoiceProfile, Workspace
+from .narration_audio import NarrationAudio
+from .narration_models import NarrationScript
 from .runtime import invalidate_live_access
 from .security import normalize_username
 
@@ -151,11 +153,15 @@ def revoke_room(db: Session, args: argparse.Namespace, workspace_id: str) -> tup
     beforehand = grant_snapshot(grant)
     grant.revoked_at = utc_now()
     invalidate_live_access(db, workspace_id, reason="authorization_revoked", room_key=grant.room_key)
-    faq_ids = select(Faq.id).join(Room, Room.id == Faq.room_id).where(
-        Faq.workspace_id == workspace_id, Room.workspace_id == workspace_id,
+    rooms = select(Room.id).where(
+        Room.workspace_id == workspace_id,
         Room.platform == grant.platform, Room.room_key == grant.room_key,
     )
+    faq_ids = select(Faq.id).where(Faq.workspace_id == workspace_id, Faq.room_id.in_(rooms))
     db.execute(delete(FaqAudio).where(FaqAudio.faq_id.in_(faq_ids)))
+    script_ids = select(NarrationScript.id).where(NarrationScript.workspace_id == workspace_id,
+                                                   NarrationScript.room_id.in_(rooms))
+    db.execute(delete(NarrationAudio).where(NarrationAudio.script_id.in_(script_ids)))
     return grant.id, {"record_id": grant.id, "room_key": grant.room_key,
                       "authorization_ref": args.authorization_ref, "before": beforehand,
                       "after": grant_snapshot(grant)}

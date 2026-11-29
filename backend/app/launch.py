@@ -19,7 +19,7 @@ from .worker_health import WORKER_STALE_AFTER
 
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
-TOOLS = ("preflight", "provision", "retention", "prewarm_faq")
+TOOLS = ("preflight", "provision", "retention", "prewarm_faq", "prewarm_narration")
 
 
 class LaunchFailure(RuntimeError):

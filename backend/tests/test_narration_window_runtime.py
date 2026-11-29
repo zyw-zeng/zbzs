@@ -20,7 +20,8 @@ from test_worker import PLATFORM_SESSION_ID, candidate, provision, real_source_c
 def test_narration_windows_limit_task_lifetime_and_preserve_scene_progress(real_source_client, monkeypatch, window, opens, closes):
     client = real_source_client
     _, _, session_id = provision(client)
-    version = SimpleNamespace(id="published-script", lines=["第一句。", "第二句。"], interval_seconds=30, playback_window=window)
+    version = SimpleNamespace(id="published-version", script_id="published-script", lines=["第一句。", "第二句。"],
+                              interval_seconds=30, playback_window=window)
     monkeypatch.setattr(narration_runtime, "published_script", lambda _db, _row: (version, opens))
     media = client.app.state.runtime_media
     with client.app.state.session_factory.begin() as db:
