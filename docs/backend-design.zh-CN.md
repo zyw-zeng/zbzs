@@ -255,6 +255,10 @@ Web 和 Android 的「回复试算」以当前工作区的获准房间为范围�
 
 `rule` 包含 `action`、`reason_code`、可空的 `answer`、`evidence` 和 `expires_at`。以 `speak` 标记已命中已审原文，以 `handoff` 标记待人工处理。`model` 含工作区 `mode`、状态和 `candidate_topics`。状态为 `not_applicable`、`disabled`、`forbidden`、`model_sensitive_input`、`no_candidate` 或 `eligible`。仅 `eligible` 返回按当前候选排序的主题，且仍需实际模型选择与现场条件的单独验证。
 
+商户网页的「批量试算」在同一个房间授权、读快照和 `as_of` 下复用上述规则。每批可提交 1 至 20 条 `{text,expect}`。`expect.kind` 为 `answer`、`handoff` 或 `candidate`。`answer` 按已审原文匹配 `value`，最多 1000 字。`handoff` 按规则的转人工动作判断，无需提供 `value`，该结果可与本地候选同时出现。`candidate` 要求 `value` 等于候选列表中的主题，最多 80 字。答复和主题统一换行后逐字比较。候选召回和规则匹配分别计数。
+
+批量响应使用从 1 开始的 `index` 关联请求顺序。每条返回 `passed`、`rule` 和 `model`。`summary` 含 `total`、`passed` 及 `by_kind` 分类的同名计数。试算输入仅用于本次判定，返回值用于核对发布内容。请求过程只读，刷新后按当前授权和发布状态重新检查。
+
 商户单场的「漏答复盘」独立分页，筛选与该场来源一致且决策动作是 `handoff` 的 `no_match` 和 `model_abstained`。回复抑制、送音失败、来源未核实和模型异常继续通过决策或异常记录排查。已清理的正文返回 `null`。商户自己填写去除个人信息的标准问题和已核实答复，再调用现有 `POST /faq` 保存到原房间。保存时按当前房间授权校验，同一保存请求用原幂等键重试。发布是独立的版本操作，已有评论的决策继续按原记录展示。
 
 仅在规则未命中、评论来源和时间可核对、商户已启用且房间另有外部模型许可时，worker 才提交模型分类。问题必须明确提到一个候选商品。只取商品名后长度受限的中文问句，筛除常见联系方式、订单、地址和敏感业务词。候选最多八个，只传本次编号、主题和关键词。观众身份、内部资料 ID、原始评论帧与已审答复原文留在服务端。歧义和被筛除的内容记录原因并转人工。
@@ -464,6 +468,7 @@ P50、P95 采用最近秩法。把有效时延从小到大排序，分别读取�
 | `GET/POST /rooms` | 查看当前工作区已添加的房间及授权状态，或按 `room_key` 和 `label` 加入房间。有效授权附带 `allow_playback` 和 `authorization_window`。无有效授权时这两个字段为空。添加时再次查询有效授权。旧客户端可传已有授权记录的内部 ID `authorization_ref` |
 | `POST /rooms/{room_id}/source-check` | Web 和 Android 商户显式检查本工作区已授权房间。请求体为空或 `{}`。授权仅允许观察时也可调用。响应包含 `room_id`、检查结束时间 `as_of`、`observation_seconds`、`source_probe`、`source_observation`，以及可空的 `observation`。响应不可缓存 |
 | `POST /rooms/{room_id}/reply-preview` | Web 和 Android 商户提交 `{text}`，在本工作区且仍获准的房间试算。返回 `room_id`、UTC `as_of`、`allow_playback`、规则结果 `rule` 及模型候选状态 `model`。响应为 `private, no-store` |
+| `POST /rooms/{room_id}/reply-evaluation` | 商户提交 `{cases}`，同一工作区和获准房间。返回 `room_id`、UTC `as_of`、`allow_playback`、`summary` 以及按提交顺序排列的 `results`。响应为 `private, no-store` |
 | `GET/POST /faq`、`GET/PATCH /faq/{id}`、`POST /faq/{id}/publish`、`POST /faq/{id}/withdraw` | 两端读取／创建草稿、编辑、发布和撤回。详情返回独立 `ETag`。编辑及发布状态变更使用 `If-Match`，发布和撤回用幂等键重试 |
 | `GET/POST /knowledge`、`GET/PATCH /knowledge/{id}`、`POST /knowledge/{id}/publish`、`POST /knowledge/{id}/withdraw` | 两端按房间维护商品资料。草稿和生效快照分别返回版本及到期时间。写入以 `If-Match` 防并发覆盖，创建和发布状态操作按幂等键重试 |
 | `GET/POST /narration`、`GET/PATCH /narration/{id}`、`POST /narration/{id}/publish`、`POST /narration/{id}/withdraw` | 两端按房间维护有序讲解稿、轮间等待和每日时段。`playback_window` 和 `published_playback_window` 为 `null` 或含 `start`、`end` 的对象，时间为 `HH:mm` 且起止不同。`PATCH` 传 `null` 清除草稿时段。编辑及发布状态操作使用 `If-Match`，创建与发布状态操作按幂等键重试 |
