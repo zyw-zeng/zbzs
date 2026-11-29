@@ -227,12 +227,13 @@ class MainActivity : Activity() {
         page.heading("直播助手", 36)
         page.description("使用商户账号登录，准备直播间和 USB 设备。")
         status(page)
-        val server = page.field("服务地址", serverAddress, "https://服务地址", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+        val server = if (BuildConfig.DEBUG) page.field("服务地址", serverAddress, "https://服务地址",
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI) else null
         val username = page.field("账号", usernameValue, "请输入商户账号")
         val password = page.field("密码", passwordValue, "请输入密码",
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
         page.action(if (busy) "正在连接…" else "登录") {
-            serverAddress = server.text.toString()
+            server?.let { serverAddress = it.text.toString() }
             usernameValue = username.text.toString().trim()
             passwordValue = password.text.toString()
             if (usernameValue.isEmpty() || passwordValue.isEmpty()) {
@@ -242,7 +243,7 @@ class MainActivity : Activity() {
             }
             getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(password.windowToken, 0)
             submit({
-                api.login(serverAddress, usernameValue, passwordValue)
+                api.login(usernameValue, passwordValue, server?.let { serverAddress })
             }) {
                 PlaybackService.stop(this)
                 signOut()
@@ -251,9 +252,10 @@ class MainActivity : Activity() {
                 currentPage = "直播"
                 reload()
             }
-        }
+        }.isEnabled = !busy && api.canLogin
+        if (!api.canLogin) page.description(SERVICE_ORIGIN_REQUIRED)
         page.action("离线 USB 自检", false) {
-            serverAddress = server.text.toString()
+            server?.let { serverAddress = it.text.toString() }
             usernameValue = username.text.toString().trim()
             passwordValue = ""
             localDiagnostics = true
@@ -1619,9 +1621,10 @@ class MainActivity : Activity() {
         }
 
     private fun LinearLayout.action(label: String, primary: Boolean = true,
-                                    alwaysEnabled: Boolean = false, invoke: () -> Unit) {
-        addView(button(label, primary, invoke).apply { if (alwaysEnabled) isEnabled = true },
-            LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(9) })
+                                    alwaysEnabled: Boolean = false, invoke: () -> Unit): Button {
+        val action = button(label, primary, invoke).apply { if (alwaysEnabled) isEnabled = true }
+        addView(action, LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(9) })
+        return action
     }
 
     private fun button(label: String, primary: Boolean, invoke: () -> Unit) = Button(this).apply {

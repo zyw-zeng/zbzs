@@ -39,7 +39,13 @@ curl.exe --fail --silent --show-error "$origin/readyz"
 
 ## Android 服务地址与验收
 
-在 Android 登录页的「服务地址」填写站点 HTTPS 根地址，如 `https://live.example.com`。服务地址只填协议、域名和需要时的端口。应用据此构造同域 HTTPS API、私有音频和 WSS 设备通道地址。
+发布方将实际站点 HTTPS 根地址传给 Android 发布构建。站点使用协议、域名和需要时的端口。Gradle 属性 `zbzs.serviceOrigin` 优先于环境变量 `ZBZS_ANDROID_ORIGIN`。
+
+```powershell
+$env:ZBZS_ANDROID_ORIGIN = 'https://live.example.com'
+```
+
+正式版连接已配置的站点，登录页只收集商户账号和密码。应用据此构造同域 HTTPS API、私有音频和 WSS 设备通道地址。旧版安装若保存了其他站点的会话，升级后需要重新登录。调试版仍可在登录页调整服务地址。
 
 在目标 Android 设备上使用匹配该域名、系统可验证的证书链。遇到证书警告时先核对服务器名、证书链、有效期与设备时间，修复后再试。保留浏览器与 Android 的证书校验。
 

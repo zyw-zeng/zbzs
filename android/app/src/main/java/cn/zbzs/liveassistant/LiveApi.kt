@@ -12,6 +12,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.IOException
+import java.net.URI
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.util.UUID
@@ -33,6 +34,50 @@ internal class LoginScope(val origin: String)
 internal data class DeviceCredential(val token: String, val expiresIn: Long, val scope: LoginScope)
 internal class ApiError(val status: Int, message: String) : IOException(message)
 
+internal const val SERVICE_ORIGIN_REQUIRED = "此安装包未配置服务地址，请联系部署方。"
+
+internal class ServiceOriginPolicy(configured: String, private val debug: Boolean) {
+    val configuredOrigin = if (debug) "" else restoreHttpsOrigin(configured).orEmpty()
+    val canLogin: Boolean get() = debug || configuredOrigin.isNotEmpty()
+
+    fun loginOrigin(debugAddress: String): String = if (debug) normalizedOrigin(debugAddress) else
+        configuredOrigin.ifEmpty { throw IOException(SERVICE_ORIGIN_REQUIRED) }
+
+    fun restoreOrigin(saved: String): String? = if (debug) {
+        runCatching { normalizedOrigin(saved) }.getOrNull()
+    } else {
+        restoreHttpsOrigin(saved)?.takeIf { it == configuredOrigin }
+    }
+
+    private fun restoreHttpsOrigin(address: String): String? {
+        val uri = runCatching { URI(address.trim()) }.getOrNull() ?: return null
+        if (!uri.scheme.equals("https", ignoreCase = true) || uri.host?.contains('%') != false || uri.rawUserInfo != null ||
+            uri.rawPath !in listOf("", "/") || uri.rawQuery != null || uri.rawFragment != null ||
+            (uri.port != -1 && uri.port !in 1..65535) ||
+            uri.rawAuthority != (if (uri.port == -1) uri.host else "${uri.host}:${uri.port}")) return null
+        return runCatching { normalizedOrigin(address) }.getOrNull()
+    }
+
+    private fun normalizedOrigin(address: String): String {
+        val url = address.trim().toHttpUrlOrNull() ?: throw IOException("请输入完整的服务地址")
+        if (url.username.isNotEmpty() || url.password.isNotEmpty() ||
+            url.encodedPath != "/" || url.query != null || url.fragment != null
+        ) throw IOException("服务地址只填写协议、主机和端口")
+        if (url.scheme != "https" && !(debug && localHost(url.host))) {
+            throw IOException("请使用 HTTPS 服务地址。调试版可用本机或局域网 HTTP 地址")
+        }
+        return url.toString().removeSuffix("/")
+    }
+
+    private fun localHost(host: String): Boolean {
+        if (host == "localhost" || host == "::1") return true
+        val bytes = host.split('.').mapNotNull(String::toIntOrNull)
+        if (bytes.size != 4 || bytes.any { it !in 0..255 } || host.any { !it.isDigit() && it != '.' }) return false
+        return bytes[0] in listOf(10, 127) || bytes[0] == 172 && bytes[1] in 16..31 ||
+            bytes[0] == 192 && bytes[1] == 168
+    }
+}
+
 private data class LoginSession(val scope: LoginScope, val accessToken: String, val refreshToken: String,
                                 val user: JSONObject?)
 
@@ -49,6 +94,7 @@ internal object AppState {
 internal class LiveApi(context: Context) {
     private val prefs = context.getSharedPreferences("live_assistant", Context.MODE_PRIVATE)
     private val vault = TokenVault(prefs)
+    private val originPolicy = ServiceOriginPolicy(BuildConfig.SERVICE_ORIGIN, BuildConfig.DEBUG)
     val client = OkHttpClient.Builder()
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
@@ -57,19 +103,27 @@ internal class LiveApi(context: Context) {
         .followSslRedirects(false)
         .build()
 
-    val origin: String get() = prefs.getString("origin", "").orEmpty()
+    private val storedOrigin: String get() = runCatching { prefs.getString("origin", "") }.getOrNull().orEmpty()
+    val origin: String get() = if (BuildConfig.DEBUG) storedOrigin else originPolicy.configuredOrigin
+    val canLogin: Boolean get() = originPolicy.canLogin
     @Volatile
     private var session: LoginSession? = null
     private var loginAttempt = 0L
     val user: JSONObject? get() = session?.user
     val hasCredentials get() = session != null || vault.read().isNotEmpty()
 
+    init {
+        if (!BuildConfig.DEBUG && originPolicy.restoreOrigin(storedOrigin) == null) {
+            clearLocalSession(dropOrigin = true)
+        }
+    }
+
     var lastSessionId: String
         get() = prefs.getString("active_session", "") ?: ""
         set(value) { prefs.edit().putString("active_session", value).apply() }
 
-    fun login(server: String, username: String, password: String): JSONObject {
-        val candidate = normalizedOrigin(server)
+    fun login(username: String, password: String, debugAddress: String? = null): JSONObject {
+        val candidate = originPolicy.loginOrigin(debugAddress.orEmpty())
         val attempt = synchronized(this) { ++loginAttempt }
         val response = execute(candidate, "POST", "auth/login",
             json("username" to username, "password" to password, "client" to "android"))
@@ -111,9 +165,9 @@ internal class LiveApi(context: Context) {
         clearLocalSession()
     }
 
-    private fun clearLocalSession() {
+    private fun clearLocalSession(dropOrigin: Boolean = false) {
         session = null
-        vault.clear()
+        vault.clear(dropOrigin)
     }
 
     fun call(method: String, path: String, body: JSONObject? = null, etag: String? = null,
@@ -196,29 +250,13 @@ internal class LiveApi(context: Context) {
     private fun url(server: String, path: String) =
         "$server/api/v1/live/$path".toHttpUrlOrNull() ?: throw IOException("请配置有效的服务地址")
 
-    private fun normalizedOrigin(server: String): String {
-        val url = server.trim().toHttpUrlOrNull() ?: throw IOException("请输入完整的服务地址")
-        if (url.username.isNotEmpty() || url.password.isNotEmpty() ||
-            url.encodedPath != "/" || url.query != null || url.fragment != null
-        ) throw IOException("服务地址只填写协议、主机和端口")
-        if (url.scheme != "https" && !(BuildConfig.DEBUG && localHost(url.host))) {
-            throw IOException("请使用 HTTPS 服务地址。调试版可用本机或局域网 HTTP 地址")
-        }
-        return url.toString().removeSuffix("/")
-    }
-
-    private fun localHost(host: String): Boolean {
-        if (host == "localhost" || host == "::1") return true
-        val bytes = host.split('.').mapNotNull(String::toIntOrNull)
-        if (bytes.size != 4 || bytes.any { it !in 0..255 } || host.any { !it.isDigit() && it != '.' }) return false
-        return bytes[0] in listOf(10, 127) || bytes[0] == 172 && bytes[1] in 16..31 ||
-            bytes[0] == 192 && bytes[1] == 168
-    }
-
     private fun refresh(current: LoginSession?): LoginSession {
+        val scope = current?.scope ?: LoginScope(originPolicy.restoreOrigin(storedOrigin) ?: run {
+            clearLocalSession(dropOrigin = !BuildConfig.DEBUG)
+            throw ApiError(401, "登录会话已失效")
+        })
         val token = current?.refreshToken ?: vault.read()
         if (token.isEmpty()) throw ApiError(401, "登录会话已失效")
-        val scope = current?.scope ?: LoginScope(normalizedOrigin(origin))
         try {
             val response = execute(scope.origin, "POST", "auth/refresh", json("refresh_token" to token))
             return replaceSession(scope, response.data, response.data.optJSONObject("user") ?: current?.user)
@@ -282,7 +320,11 @@ private class TokenVault(private val prefs: android.content.SharedPreferences) {
         cipher.doFinal(bytes, 12, bytes.size - 12).toString(Charsets.UTF_8)
     }.getOrElse { "" }
 
-    fun clear() { prefs.edit().remove(valueKey).remove("active_session").commit() }
+    fun clear(dropOrigin: Boolean) {
+        val editor = prefs.edit().remove(valueKey).remove("active_session")
+        if (dropOrigin) editor.remove("origin").remove("installation")
+        editor.commit()
+    }
 
     private fun key(): SecretKey {
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }

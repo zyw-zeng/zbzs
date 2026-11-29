@@ -1,9 +1,25 @@
+import java.net.URI
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
+
+val serviceAddress = providers.gradleProperty("zbzs.serviceOrigin")
+    .orElse(providers.environmentVariable("ZBZS_ANDROID_ORIGIN"))
+    .orElse("").get().trim()
+val serviceOrigin = if (serviceAddress.isEmpty()) "" else {
+    val uri = runCatching { URI(serviceAddress) }.getOrNull()
+    check(uri != null && uri.scheme.equals("https", ignoreCase = true) && uri.host?.contains('%') == false &&
+        uri.rawUserInfo == null && uri.rawPath in listOf("", "/") && uri.rawQuery == null &&
+        uri.rawFragment == null && (uri.port == -1 || uri.port in 1..65535) &&
+        uri.rawAuthority == (if (uri.port == -1) uri.host else "${uri.host}:${uri.port}")) {
+        "zbzs.serviceOrigin / ZBZS_ANDROID_ORIGIN 必须是 HTTPS 根地址，只能包含协议、主机和可选端口。"
+    }
+    URI("https", null, uri.host, if (uri.port == 443) -1 else uri.port, null, null, null).toASCIIString()
+}
+
 android {
     namespace = "cn.zbzs.liveassistant"
     compileSdk = 36
@@ -15,6 +31,7 @@ android {
         targetSdk = 36
         versionCode = 1
         versionName = "0.1.0"
+        buildConfigField("String", "SERVICE_ORIGIN", "\"$serviceOrigin\"")
     }
     buildFeatures { buildConfig = true }
     compileOptions {
