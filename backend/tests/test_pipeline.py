@@ -1,7 +1,10 @@
 from datetime import timedelta
 from uuid import uuid4
 
+from sqlalchemy import select
+
 from app.db import utc_now
+from app.models import RoomGrant
 from app.narration_runtime import NARRATION_ORIGIN
 from app.runtime_models import CommentEvent, DeviceSignal, LiveSession, PlaybackReceipt, PlaybackTask
 from test_runtime import data, login, send
@@ -33,6 +36,7 @@ def test_empty_pipeline_requires_android_and_scopes_reports(real_source_client):
     web_other = login(client, other["username"], other["initial_password"], "web")
     assert send(client, "GET", path, android_other).status_code == 404
     assert send(client, "GET", path, web_other).status_code == 401
+    assert send(client, "GET", f"/app/sessions/{session_id}", android_other).status_code == 404
     assert send(client, "GET", f"/reports/sessions/{session_id}", web_other).status_code == 404
 
 
@@ -115,3 +119,82 @@ def test_pipeline_uses_only_observed_same_device_stages_and_excludes_text(real_s
     detail = data(admin_reply)
     assert detail["pipeline"]["traces"] == snapshot["traces"] and "comment_decisions" not in detail
     assert "private-" not in admin_reply.text
+
+
+def test_live_playback_snapshot_fences_old_tasks_and_keeps_history_read_only(real_source_client):
+    client = real_source_client
+    android, _, session_id = provision(client)
+    sessions = client.app.state.session_factory
+    other_device = data(send(client, "POST", "/app/installations", android, {
+        "installation_id": str(uuid4()), "label": "另一终端",
+    }), 201)["id"]
+    now = utc_now()
+    with sessions.begin() as db:
+        scene = db.get(LiveSession, session_id)
+        scene.status = "active"
+        scene.generation = 1
+        scene.started_at = now - timedelta(minutes=1)
+        scene.platform_session_id = PLATFORM_SESSION_ID
+        scene.source_owner, scene.lease_id = str(uuid4()), str(uuid4())
+        scene.source_expires_at = scene.lease_expires_at = now + timedelta(minutes=1)
+        device_id = scene.device_id
+        db.add(DeviceSignal(device_id=device_id, workspace_id=scene.workspace_id, connection_id=str(uuid4()),
+                            seen_at=now, usb_ready=True, route="USB"))
+        tasks = []
+        for status, generation, age in (("ready", 1, 60), ("playing", 0, 60),
+                                        ("accepted", 1, -1), ("completed", 1, 60)):
+            event = CommentEvent(id=str(uuid4()), session_id=session_id, source="douyinlive", text="private-comment",
+                                 received_at=now - timedelta(seconds=3), decision="queued")
+            db.add(event)
+            db.flush()
+            task = PlaybackTask(id=str(uuid4()), session_id=session_id, comment_id=event.id, status=status,
+                                generation=generation, kind="reply", answer="private-answer",
+                                faq_revision=1, config_revision=1, created_at=event.received_at,
+                                expires_at=now + timedelta(seconds=age), audio_sha256="", audio_size=0, duration_ms=0)
+            db.add(task)
+            tasks.append(task.id)
+        db.flush()
+        for task_id, ack_device, sequence, status, offset in (
+            (tasks[3], device_id, 1, "completed", -2),
+            (tasks[3], other_device, 1, "playing", -1),
+            (tasks[3], device_id, 2, "stopped", 60),
+            (tasks[1], device_id, 1, "playing", -1),
+        ):
+            db.add(PlaybackReceipt(event_id=str(uuid4()), task_id=task_id, device_id=ack_device, ack_seq=sequence,
+                                   status=status, received_at=now + timedelta(seconds=offset)))
+
+    path = f"/app/sessions/{session_id}"
+    report = f"/reports/sessions/{session_id}"
+    snapshot = data(send(client, "GET", path, android))["playback"]
+    assert snapshot == {
+        "as_of": snapshot["as_of"], "available": True, "pending_tasks": 1, "current_task_kind": None,
+        "current_task_status": None, "last_receipt_status": "completed",
+        "last_receipt_at": (now - timedelta(seconds=2)).isoformat(),
+    }
+    detail = data(send(client, "GET", report, android))
+    assert detail["pipeline"]["last_receipt_at"] == (now - timedelta(seconds=1)).isoformat()
+    assert detail["pipeline"]["playback"]["last_receipt_at"] == snapshot["last_receipt_at"]
+
+    for gate in ("shadow", "route", "heartbeat", "lease", "source", "grant", "generation"):
+        with sessions.begin() as db:
+            scene = db.get(LiveSession, session_id)
+            signal = db.get(DeviceSignal, device_id)
+            grant = db.scalars(select(RoomGrant).where(RoomGrant.workspace_id == scene.workspace_id)).one()
+            scene.mode = "shadow" if gate == "shadow" else "attended"
+            signal.usb_ready = gate != "route"
+            signal.seen_at = utc_now() - timedelta(seconds=5 if gate == "heartbeat" else 0)
+            scene.lease_expires_at = now - timedelta(seconds=1) if gate == "lease" else now + timedelta(minutes=1)
+            scene.source_expires_at = now - timedelta(seconds=1) if gate == "source" else now + timedelta(minutes=1)
+            grant.allow_playback = gate != "grant"
+            if gate == "generation":
+                scene.status = "paused"
+                scene.generation += 1
+        detail = data(send(client, "GET", report, android))
+        fenced = detail["pipeline"]["playback"]
+        assert fenced == {
+            "as_of": fenced["as_of"], "available": False, "pending_tasks": 0,
+            "current_task_kind": None, "current_task_status": None, "last_receipt_status": None, "last_receipt_at": None,
+        }
+        assert detail["pipeline"]["last_receipt_at"] == (now - timedelta(seconds=1)).isoformat()
+        with sessions() as db:
+            assert db.get(LiveSession, session_id).status == ("paused" if gate == "generation" else "active")

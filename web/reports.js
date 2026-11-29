@@ -37,6 +37,14 @@ const traceStates = {
   queued: '排队中', generating: '合成中', ready: '音频就绪', dispatched: '已下发', accepted: '设备已接收',
   playing: '设备送音中', completed: '设备已完成送音', expired: '任务已过期', stopped: '任务已停止', failed: '任务失败',
 };
+const livePlaybackStages = {
+  dispatched: '已下发，等待 Android 接收', accepted: 'Android 已接收，等待开始送音', playing: 'Android 正在送音',
+};
+const playbackKinds = { reply: '弹幕回复', narration: '直播讲解' };
+const inactivePlayback = {
+  ready: '场次尚未开始。', starting: '场次正在准备。', paused: '场次已暂停。', stopping: '场次正在停止。',
+  ended: '场次已结束。', stopped: '场次已停止。', failed: '场次已失败。', interrupted: '场次已中断。',
+};
 const traceDecisions = { ...decisionLabels, queued: '允许入队', shadow: '影子观察', handoff: '转人工',
   model_pending: '等待模型筛选', duplicate_question: '重复问题，已跳过' };
 const pipelineSourceStates = { connected: ['active', '已连接'], starting: ['starting', '连接中'], expired: ['expired', '租约过期'], inactive: ['', '未连接'], fixture: ['', '联调来源'] };
@@ -55,6 +63,37 @@ function pipelineTime(value) {
 function pipelineBadge(labels, state) {
   const [variant, label] = Object.hasOwn(labels, state) ? labels[state] : ['', '未知'];
   return pill(variant, label);
+}
+
+function playbackStatusSection(scene, refreshWarning) {
+  const panel = el('section', { class: 'stack', 'data-playback-status': true },
+    el('h3', {}, '当前播报状态'), refreshWarning);
+  const pipeline = scene.pipeline;
+  const playback = pipeline?.playback;
+  const time = pipelineTime(playback?.as_of);
+  if (scene.status !== 'active') {
+    panel.append(empty(inactivePlayback[scene.status] || '场次当前状态暂无记录。'));
+  } else if (scene.mode === 'shadow') {
+    panel.append(empty('影子模式仅记录和评估评论。'));
+  } else if (scene.mode !== 'attended' || playback?.available !== true || !time) {
+    const unavailable = pipeline?.device_state === 'stale' ? '设备心跳已过期，当前送音待确认。' : '当前播报状态暂不可确认。';
+    panel.append(empty(unavailable));
+  } else {
+    const stage = livePlaybackStages[playback.current_task_status];
+    const kind = playbackKinds[playback.current_task_kind] || '播报任务';
+    const pending = Number.isInteger(playback.pending_tasks) && playback.pending_tasks >= 0
+      ? `待播 ${number(playback.pending_tasks)} 条` : '待播条数暂无记录';
+    const receipt = traceStates[playback.last_receipt_status];
+    const receiptAt = pipelineTime(playback.last_receipt_at);
+    panel.append(el('div', { class: 'notice stack' },
+      el('div', { class: 'actions' }, el('strong', {}, stage ? `${kind} · ${stage}` : '暂无在途播报任务'), pill('', pending)),
+      el('p', { class: 'muted small' }, receipt && receiptAt ? `最近设备回执 ${receipt} · ${receiptAt}` : '当前场次代次暂无设备回执。')));
+  }
+  if (time && scene.status === 'active' && scene.mode === 'attended') {
+    const generation = Number.isInteger(scene.generation) ? `当前场次代次 ${number(scene.generation)} · ` : '';
+    panel.append(el('p', { class: 'muted small' }, `${generation}快照 ${time} · 北京时间`));
+  }
+  return panel;
 }
 
 function traceCard(trace, index) {
@@ -223,6 +262,8 @@ export async function renderReports(container, api, mode, { overview = false, us
   async function detail(id, roomName) {
     const refreshDetail = button('刷新详情', readDetail, 'btn-small');
     const error = errorArea();
+    const playbackWarning = el('p', { class: 'notice warning', role: 'status', hidden: true },
+      '当前播报待确认。下方保留上次成功读取的快照。');
     const body = el('div', { class: 'stack' }, empty('正在读取场次…'));
     const detailView = el('div', { class: 'stack' }, el('div', { class: 'actions' }, refreshDetail), error, body);
     showDialog(roomName || '场次详情', detailView);
@@ -238,18 +279,20 @@ export async function renderReports(container, api, mode, { overview = false, us
         const { data } = await api(`${prefix}/sessions/${encodeURIComponent(id)}`);
         if (!detailView.closest('dialog')?.open) return;
         const incidents = data.incidents || [];
+        playbackWarning.hidden = true;
         body.replaceChildren(facts([
           ...(admin ? [['商户', data.workspace_name]] : []), ['直播间', data.room_label], ['开场时间', datetime(data.started_at)],
           ['结束时间', datetime(data.ended_at)], ['状态', pill(data.status, data.status === 'active' ? '运行中' : null)], ['已播答复', number(data.reply_count)],
           ...(data.narration_count != null ? [['已播讲解', number(data.narration_count)]] : []),
           ['异常次数', number(data.incident_count)], ['终端', data.device_id], ['平台场次', data.platform_session_id],
-        ]), pipelineSection(data.pipeline), el('h3', {}, '运行异常'),
+        ]), ...(!admin ? [playbackStatusSection(data, playbackWarning)] : []), pipelineSection(data.pipeline), el('h3', {}, '运行异常'),
         incidents.length ? table(['异常类型', '发生时间'], incidents.map((event) => [incidentName(event.code), datetime(event.occurred_at)])) : empty('本场暂无异常记录。'),
         ...(!admin ? [decisionSection(data.comment_decisions)] : []));
         shown = true;
       } catch (failure) {
         if (detailView.closest('dialog')?.open && failure.name !== 'AbortError') {
           if (!shown) body.replaceChildren();
+          else if (!admin) playbackWarning.hidden = false;
           error.textContent = message(failure);
           error.hidden = false;
         }

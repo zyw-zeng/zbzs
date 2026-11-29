@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.Editable
 import android.text.InputType
 import android.text.TextUtils
@@ -80,6 +81,12 @@ class MainActivity : Activity() {
     private var createSessionKey: ActionKey? = null
     private var deviceStatus: TextView? = null
     private var sessionStatus: TextView? = null
+    private var currentPlaybackStatus: TextView? = null
+    private var playbackWaiting: TextView? = null
+    private var playbackReceipt: TextView? = null
+    private var livePlayback: LivePlaybackSnapshot? = null
+    private var playbackRequestedAt: Long? = null
+    private var liveViewEpoch = 0
     private var routeStatus: TextView? = null
     private var commentPanel: LinearLayout? = null
     private var recentComments: List<RecentComment>? = null
@@ -100,20 +107,24 @@ class MainActivity : Activity() {
                 currentPage == "直播" && available.text("status") !in terminalStates
             ) {
                 refreshingSession = true
+                val requestEpoch = liveViewEpoch
+                val requestedAt = SystemClock.elapsedRealtime()
                 jobs.execute {
                     val result = runCatching {
                         api.call("GET", "app/sessions/${available.text("id")}").data
                     }
                     main.post {
                         refreshingSession = false
-                        if (isDestroyed || busy || session !== available) return@post
+                        if (isDestroyed || busy || session !== available || requestEpoch != liveViewEpoch) return@post
                         result.onSuccess { updated ->
                             val changed = available.text("status") != updated.text("status") ||
                                 available.optBoolean("narration_enabled") != updated.optBoolean("narration_enabled")
-                            acceptSession(updated)
-                            if (changed) render()
+                            acceptSession(updated, requestedAt)
+                            if (changed) render() else updateStatus()
                             refreshComments()
                         }.onFailure { error ->
+                            playbackRequestedAt = null
+                            updateStatus()
                             if (error is ApiError && (error.status == 401 || error.status == 403)) {
                                 handleError(error)
                                 render()
@@ -145,6 +156,8 @@ class MainActivity : Activity() {
 
     override fun onStop() {
         main.removeCallbacks(statusPoll)
+        liveViewEpoch++
+        playbackRequestedAt = null
         trialAllowed = false
         usb.stop()
         super.onStop()
@@ -176,6 +189,9 @@ class MainActivity : Activity() {
         background.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         deviceStatus = null
         sessionStatus = null
+        currentPlaybackStatus = null
+        playbackWaiting = null
+        playbackReceipt = null
         routeStatus = null
         commentPanel = null
         val signedIn = loggedIn
@@ -194,6 +210,10 @@ class MainActivity : Activity() {
                     val item = button(tab, currentPage == tab) {
                         failure = ""
                         notice = ""
+                        if (tab != currentPage) {
+                            liveViewEpoch++
+                            playbackRequestedAt = null
+                        }
                         currentPage = tab
                         render()
                         if (tab == "直播") refreshComments()
@@ -333,6 +353,10 @@ class MainActivity : Activity() {
             heading("场次与送音", 18)
             sessionStatus = description("")
             deviceStatus = description("")
+            heading("当前播报", 16)
+            currentPlaybackStatus = description("")
+            playbackWaiting = description("")
+            playbackReceipt = description("")
             if (active) {
                 if (live.text("mode") == "attended") {
                     val narrationEnabled = live.optBoolean("narration_enabled")
@@ -1280,15 +1304,39 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun acceptSession(value: JSONObject) {
+    private fun acceptSession(value: JSONObject, requestedAt: Long? = null) {
         val id = value.text("id")
-        if (id.isEmpty()) return
+        if (id.isEmpty()) {
+            playbackRequestedAt = null
+            return
+        }
         val changedSession = session?.text("id") != id
         if (changedSession) clearComments()
+        if (changedSession || session?.optLong("generation") != value.optLong("generation")) {
+            livePlayback = null
+            playbackRequestedAt = null
+        }
         session = value
+        acceptPlaybackSnapshot(value.optJSONObject("playback"), requestedAt)
         api.lastSessionId = if (value.text("status") in terminalStates) "" else id
         if (value.text("status") in terminalStates && PlaybackStatus.armed) PlaybackService.stop(this)
         if (changedSession) refreshComments()
+    }
+
+    private fun acceptPlaybackSnapshot(value: JSONObject?, requestedAt: Long?) {
+        val asOf = value?.text("as_of")?.let { runCatching { OffsetDateTime.parse(it).toInstant() }.getOrNull() }
+        val pending = value?.optInt("pending_tasks", -1) ?: -1
+        val previous = livePlayback?.asOf
+        if (value == null || asOf == null || pending < 0 || (previous != null && asOf < previous)) {
+            playbackRequestedAt = null
+            return
+        }
+        // An equal timestamp must not refresh an earlier snapshot after a failed or delayed poll.
+        if (asOf == previous) return
+        livePlayback = LivePlaybackSnapshot(asOf, value.optBoolean("available"), pending,
+            value.text("current_task_kind"), value.text("current_task_status"),
+            value.text("last_receipt_status"), value.text("last_receipt_at"))
+        playbackRequestedAt = requestedAt
     }
 
     private fun refreshComments(manual: Boolean = false) {
@@ -1599,6 +1647,23 @@ class MainActivity : Activity() {
             (route.input?.productName?.toString() ?: "未检测到") +
             "\n回送测试  " + if (VerifiedRoute.matches(route)) "已通过" else "待验证"
         val active = session
+        currentPlaybackStatus?.let { status ->
+            val snapshot = livePlayback
+            val age = playbackRequestedAt?.let { SystemClock.elapsedRealtime() - it }
+            val presentation = livePlaybackText(snapshot, active?.text("mode").orEmpty(), active?.text("status").orEmpty(),
+                PlaybackStatus.connected, PlaybackStatus.armed, age)
+            status.text = presentation.current
+            playbackWaiting?.apply {
+                visibility = if (presentation.waiting == null) View.GONE else View.VISIBLE
+                val asOf = presentation.asOf?.let { DIAGNOSTIC_TIME.format(it.atZone(ZoneId.systemDefault())) }
+                text = listOfNotNull(presentation.waiting, asOf?.let { "快照时间 $it" }).joinToString(" · ")
+            }
+            val receipt = deviceReceiptLabel(snapshot?.receiptStatus.orEmpty())
+            val time = snapshot?.receiptAt?.let(::diagnosticTime)
+            val receiptLabel = if (presentation.waiting == null && time != null) "最近已知设备回执" else "最近设备回执"
+            playbackReceipt?.text = if (receipt != null && time != null) "$receiptLabel  $receipt · $time"
+                else "最近设备回执  暂无记录"
+        }
         sessionStatus?.text = when (active?.text("status")) {
             "ready" -> "已准备"
             "starting" -> "正在核验开播与设备"
@@ -1692,6 +1757,9 @@ class MainActivity : Activity() {
         passwordValue = ""
         deviceId = ""
         session = null
+        livePlayback = null
+        playbackRequestedAt = null
+        liveViewEpoch++
         clearComments()
         config = null
         pendingModelMode = null

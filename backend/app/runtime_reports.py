@@ -174,9 +174,9 @@ def report_detail(db, session_id, workspace_id):
 
 @reports_router.get("/reports/sessions/{session_id}")
 def merchant_detail(session_id: str, request: Request, db: Db, actor: Merchant):
-    return success(request, report_detail(db, session_id, actor.workspace_id))
+    return success(request, report_detail(db, session_id, actor.workspace_id), headers={"Cache-Control": "private, no-store"})
 
 
 @reports_router.get("/admin/analytics/sessions/{session_id}")
 def admin_detail(session_id: str, request: Request, db: Db, actor: Admin):
-    return success(request, report_detail(db, session_id, None))
+    return success(request, report_detail(db, session_id, None), headers={"Cache-Control": "private, no-store"})

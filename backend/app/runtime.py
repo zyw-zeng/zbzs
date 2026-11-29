@@ -21,8 +21,9 @@ from .contracts import ApiError, success
 from .db import get_db
 from .models import Installation, Room, WorkspaceSettings, get_active_room_grant
 from .narration_runtime import NARRATION_ORIGIN, current_task_content, disable_narration, enable_narration, narration_current
+from .playback_snapshot import playback_snapshot
 from .reply_decisions import ReplyDecision, determine_reply
-from .runtime_contracts import utc
+from .runtime_contracts import OPEN_TASKS, SIGNAL_TIMEOUT, utc
 from .runtime_models import CommentEvent, DeviceSignal, LiveIncident, LiveSession, PlaybackTask, RuntimeRequest
 from .runtime_source_config import SourceConfig
 from .security import Principal, authenticate_token, require_android, require_device
@@ -33,9 +34,7 @@ Android = Annotated[Principal, Depends(require_android)]
 Device = Annotated[Principal, Depends(require_device)]
 Key = Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=128)]
 OCCUPIED = ("starting", "active", "paused", "stopping")
-OPEN_TASKS = ("queued", "generating", "ready", "dispatched", "accepted", "playing")
 LEASE_DURATION = timedelta(seconds=6)
-SIGNAL_TIMEOUT = timedelta(seconds=4)
 SOURCE_START_TIMEOUT = timedelta(seconds=12)
 TASK_LIFETIME = timedelta(seconds=12)
 DUPLICATE_QUESTION_WINDOW = timedelta(seconds=8)
@@ -198,18 +197,24 @@ def current_session(device_id: str, request: Request, db: Db, actor: Android):
         LiveSession.device_id == device_id, LiveSession.workspace_id == actor.workspace_id,
         LiveSession.user_id == actor.user_id, LiveSession.status.in_(OCCUPIED),
     ).with_for_update())
+    view = None
     if row:
-        expire_active(db, row, datetime.now(UTC))
+        now = datetime.now(UTC)
+        expire_active(db, row, now)
+        if row.status in OCCUPIED:
+            view = {**session_view(row), "playback": playback_snapshot(db, row, now)}
         db.commit()
-    return success(request, session_view(row) if row and row.status in OCCUPIED else None)
+    return success(request, view, headers={"Cache-Control": "private, no-store"})
 
 
 @router.get("/app/sessions/{session_id}")
 def get_session(session_id: str, request: Request, db: Db, actor: Android):
     row = session_for(db, actor, session_id, lock=True)
-    expire_active(db, row, datetime.now(UTC))
+    now = datetime.now(UTC)
+    expire_active(db, row, now)
+    view = {**session_view(row), "playback": playback_snapshot(db, row, now)}
     db.commit()
-    return success(request, session_view(row))
+    return success(request, view, headers={"Cache-Control": "private, no-store"})
 
 
 @router.get("/app/sessions/{session_id}/comments")

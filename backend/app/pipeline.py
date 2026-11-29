@@ -9,6 +9,7 @@ from .contracts import success
 from .db import as_utc, utc_now
 from .narration_runtime import NARRATION_ORIGIN
 from .operations import source_state
+from .playback_snapshot import playback_snapshot
 from .runtime import Android, Db, SIGNAL_TIMEOUT, session_for, stamp
 from .runtime_models import CommentEvent, DeviceSignal, PlaybackReceipt, PlaybackTask
 
@@ -86,6 +87,7 @@ def pipeline_snapshot(db, scene):
         "usb_ready": bool(device_state == "online" and signal.usb_ready),
         "last_device_at": stamp(signal.seen_at) if signal else None,
         "last_comment_at": stamp(events[0].received_at) if events else None, "last_receipt_at": stamp(last_receipt_at),
+        "playback": playback_snapshot(db, scene, now),
         "traces": [trace_view(event, stages, now) for event in events],
     }
 

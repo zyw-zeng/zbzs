@@ -199,6 +199,8 @@ worker 通过 `FOR UPDATE SKIP LOCKED` 领取到期前的可执行任务，记�
 
 任务阶段 `queued → generating → ready → dispatched` 持久化。终端状态通过 `playback_receipts` 记录 `accepted`、`playing`、`completed`、`stopped`、`failed`、`expired`。同任务、同设备和同 `ack_seq` 唯一，重复 ACK 返回原结果。序号回退、终态覆盖、设备、场次或代次不符的回执不推进状态。晚到的旧代次回执可留作诊断。接口响应「已受理」表示命令已落库。场次收束时用 `stop_confirmation=device_ack` 或 `lease_expired` 区分终端确认停声与租约到期。
 
+Android 场控和 Web 单场送音链路使用同一 `playback` 快照。快照内 `as_of` 为服务端 UTC 采样时间。仅有效值守场次有当前队列，须通过当前代次、房间播报授权、来源与设备租约以及新鲜的 USB 就绪上报校验。有效时 `available=true`，`pending_tasks` 统计未过期的排队、合成中、就绪任务，含互动回复和讲解。`current_task_status` 为 `dispatched`、`accepted` 或 `playing`，`current_task_kind` 为 `reply` 或 `narration`。`last_receipt_status` 和 `last_receipt_at` 取同场、同代次、同设备的最新有效回执。快照只包含状态与时间。场次暂停、授权失效或设备掉线时 `available=false`，队列及回执字段返回空值或零占位。历史送音时间线仍可查阅。
+
 设备保存任务 ID 及已开始或已完成回执。任务派发前可以重试，派发后只在终端能确认从未开始且任务仍有效时重发同一 ID。播放状态未知时标记异常，避免再次播出。`live_incidents` 记录失联、源异常、租约过期与收束原因。重启时以 PostgreSQL 当前状态和终端记录核对，已中断场次由 Android 手工确认后重新启用新场次。
 
 时间戳统一用 UTC RFC 3339，服务端记录 `received_at`、场次状态变化、任务签发、租约与 ACK 接收时间。问答任务从评论入站计算开始播放截止，首轮配置 12 秒。设备用服务端有效期与本地单调时钟检测超时，租约上限受服务资格及源授权截止约束。`completed` 记录终端报告的送音完成，观众侧可听单独验收。分析「已播答复」仅计算回复类任务去重后的完成回执。
@@ -234,7 +236,7 @@ FAQ 的决策记录发布版本和 `publication_epoch`。明确撤回时递增�
 ### 7.2 排队与截止时间
 
 - 单设备只播放一条。人工急停优先于互动问答，互动问答优先于已审讲解。问答在讲解句末插入，播完从下一有效句恢复。人工接管、换场或授权失效立即取消当前自动语音和待播任务。
-- 每场待播上限为 5 条。相同场次和代次内，从原回复任务入队起的 8 秒内，问题、已审依据、答复和音色一致时合并。原任务可继续执行或已完成时，重复评论保留并标记为 `duplicate_question`。问题比较忽略首尾空白、大小写及连续空白的长度。失败或过期任务不再参与合并。评论入站 12 秒内未开始播放则丢弃，队列等待、供应商调用和设备下载共用截止时间。
+- 每场允许同时存在最多 5 条未过期且未完成的互动回复任务，已下发的回复也计入上限。讲解使用独立的单句准备流程。相同场次和代次内，从原回复任务入队起的 8 秒内，问题、已审依据、答复和音色一致时合并。原任务可继续执行或已完成时，重复评论保留并标记为 `duplicate_question`。问题比较忽略首尾空白、大小写及连续空白的长度。失败或过期任务不再参与合并。评论入站 12 秒内未开始播放则丢弃，队列等待、供应商调用和设备下载共用截止时间。
 - 已缓存 FAQ 从入站到开始送音的 P95 目标 ≤3 秒，动态回复目标 ≤6 秒。动态预算按事件校验及排队 0.4 秒、检索改写 1.2 秒、TTS 2.0 秒、下发及设备准备 0.8 秒、句末切入等待 1.6 秒分配。讲解切成可在该预算内让位的句段。
 - 外部请求只在剩余预算足够时发起。超时先用同一版本的有效缓存或已审模板，无法回退则静默并记录原因。按路径记录入站、决策、合成、设备接单、开始送音及独立观众端可听，关注 P50、P95 和过期比例。
 
@@ -389,13 +391,13 @@ Android 在确认音轨开始送音时记录 `playing`，按播放位置确认�
 | `GET/POST /knowledge`、`GET/PATCH /knowledge/{id}`、`POST /knowledge/{id}/publish`、`POST /knowledge/{id}/withdraw` | 两端按房间维护商品资料。草稿和生效快照分别返回版本及到期时间。写入以 `If-Match` 防并发覆盖，创建和发布状态操作按幂等键重试 |
 | `GET/POST /narration`、`GET/PATCH /narration/{id}`、`POST /narration/{id}/publish`、`POST /narration/{id}/withdraw` | 两端按房间维护有序讲解稿、轮间等待和每日时段。`playback_window` 和 `published_playback_window` 为 `null` 或含 `start`、`end` 的对象，时间为 `HH:mm` 且起止不同。`PATCH` 传 `null` 清除草稿时段。编辑及发布状态操作使用 `If-Match`，创建与发布状态操作按幂等键重试 |
 | `GET /voice-profiles` | 商户读取工作区可用音色及显示名 |
-| `GET /reports/{summary,trends,sessions,exceptions}`、`GET /reports/sessions/{id}` | 商户查看自身报表。`range_days=7` 或 `30`，支持可选 `room_id`，汇总、趋势和下钻采用同一过滤与口径。单场返回最近 20 条 `comment_decisions` |
+| `GET /reports/{summary,trends,sessions,exceptions}`、`GET /reports/sessions/{id}` | 商户查看自身报表。`range_days=7` 或 `30`，支持可选 `room_id`，汇总、趋势和下钻采用同一过滤与口径。单场返回最近 20 条 `comment_decisions`，`pipeline.playback` 为当前送音快照 |
 | `GET /reports/device-status` | 商户读取当前工作区 `online_devices`、`usb_ready_devices`、`latest_online_at` 和 `as_of`。快照独立于日期和房间筛选。没有在线设备时 `latest_online_at` 为空 |
 | `POST /app/installations` | Android 登录后按工作区和安装标识幂等登记并获取独立设备身份。登记设备后仍须取得场次短期播放租约 |
 | `GET /app/installations` | 商户 Web 和 Android 按 `limit`、`cursor` 查看本人及当前工作区的设备。每项返回服务端设备 ID、名称、登记时间、停用时间、`online`／`offline`／`revoked` 状态及 USB 就绪。分页返回 `next_cursor` 和 `as_of` |
 | `POST /app/installations/{id}/revoke` | 商户携带幂等键与 `reason` 停用本人安装。返回停用后的设备。现有设备令牌失效，重新登记相同安装或申请令牌返回 `403 installation_revoked` |
 | `POST /app/installations/{id}/token` | Android 用仍有效的商户会话为该安装实例取得或续领设备短期令牌。校验安装归属、状态和凭据版本，响应不可缓存 |
-| `POST /app/sessions`、`GET /app/sessions/{id}` | Android 创建准备中的场次或读取状态。请求指定授权 `room_id`、登记 `device_id` 和允许的 `mode`。读取分别返回会话、平台场次、评论源、USB 及设备租约状态 |
+| `POST /app/sessions`、`GET /app/sessions/{id}`、`GET /app/sessions/current?device_id=…` | Android 创建准备中的场次或读取状态。创建指定授权 `room_id`、登记 `device_id` 和允许的 `mode`。读取返回场次数据及 `playback` 快照，当前设备没有占用中的场次时 `current` 返回空 |
 | `GET /app/sessions/{id}/comments` | Android 查询当前工作区的最近评论。响应包含接收时间、处理状态、`action`、`reason_code` 和 `evidence` |
 | `GET /app/sessions/{id}/diagnostics` | Android 查看本工作区场次的来源、设备及最近 5 条评论到播报的时间线。Web 商户和管理员在各自场次明细中读取同一快照 |
 | `POST /app/sessions/{id}/controls` | Android 发送 `start`、`pause`、`resume`、`takeover`、`stop`、`narration_on` 或 `narration_off`，校验状态与 `expected_generation`。仅值守场次可在创建时设置 `narration_enabled`，或在已启动的场次切换讲解。`start`、`stop` 异步返回 `202`。抖音开停播由授权开播端负责 |

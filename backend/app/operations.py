@@ -10,6 +10,7 @@ from .contracts import success
 from .db import as_utc, utc_now
 from .models import Workspace
 from .runtime import Db, OCCUPIED, OPEN_TASKS, SIGNAL_TIMEOUT, stamp
+from .runtime_contracts import WAITING_TASKS
 from .runtime_models import CommentEvent, DeviceSignal, LiveIncident, LiveSession, PlaybackReceipt, PlaybackTask, RuntimeWorker
 from .security import Principal, require_admin
 from .worker_health import WORKER_STALE_AFTER
@@ -18,7 +19,6 @@ from .worker_health import WORKER_STALE_AFTER
 operations_router = APIRouter()
 Admin = Annotated[Principal, Depends(require_admin)]
 FAULT_WINDOW = timedelta(minutes=15)
-WAITING = ("queued", "generating", "ready")
 FAULT_GROUPS = {
     "source_faults": (
         "source_lease_expired", "source_disconnected", "source_unavailable", "source_offline", "source_ended",
@@ -63,7 +63,7 @@ def summary_snapshot(db, now):
     active = select(func.count()).select_from(LiveSession).where(LiveSession.status == "active")
     devices = select(func.count()).select_from(DeviceSignal).where(DeviceSignal.seen_at > now - SIGNAL_TIMEOUT)
     waiting = select(func.count()).select_from(PlaybackTask).join(LiveSession, LiveSession.id == PlaybackTask.session_id).where(
-        LiveSession.status == "active", matching_tasks(now), PlaybackTask.status.in_(WAITING),
+        LiveSession.status == "active", matching_tasks(now), PlaybackTask.status.in_(WAITING_TASKS),
     )
     active_count, device_count, waiting_count = db.execute(select(
         active.scalar_subquery(), devices.scalar_subquery(), waiting.scalar_subquery(),
@@ -78,7 +78,7 @@ def summary_snapshot(db, now):
 
 def scene_tasks(db, ids, now):
     partition = PlaybackTask.session_id
-    waiting = PlaybackTask.status.in_(WAITING)
+    waiting = PlaybackTask.status.in_(WAITING_TASKS)
     ranked = select(
         PlaybackTask.session_id, PlaybackTask.kind, PlaybackTask.status,
         func.sum(case((waiting, 1), else_=0)).over(partition_by=partition).label("pending"),
