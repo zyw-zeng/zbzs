@@ -34,6 +34,9 @@ from .worker_health import publish_heartbeats
 
 
 SOURCE_LEASE = timedelta(seconds=5)
+SOURCE_MAINTENANCE_INTERVAL = 1.0
+SOURCE_REVERIFY_INTERVAL = 30.0
+SOURCE_EVIDENCE_MAX_AGE = timedelta(seconds=35)
 COMMENT_MAX_AGE = timedelta(seconds=8)
 GENERATION_LEASE = timedelta(seconds=9)
 MODEL_BUDGET = timedelta(seconds=2.5)
@@ -103,7 +106,7 @@ def authorization(db, row, now):
     return grant, min(as_utc(controller.expires_at), as_utc(entitlement.valid_until)), None
 
 
-def maintain_source(sessions, subscription, platform_session_id=None):
+def maintain_source(sessions, subscription, platform_session_id=None, *, evidence_expires_at=None):
     with sessions.begin() as db:
         reserve_sqlite_writer(db)
         now = utc_now()
@@ -115,6 +118,13 @@ def maintain_source(sessions, subscription, platform_session_id=None):
             invalidate(db, row, "paused", reason=reason)
             incident(db, row, reason, now)
             return False
+        source_deadline = now + SOURCE_LEASE
+        if evidence_expires_at is not None:
+            source_deadline = min(source_deadline, evidence_expires_at)
+            if source_deadline <= now:
+                invalidate(db, row, "paused", reason="source_lease_expired")
+                incident(db, row, "source_lease_expired", now)
+                return False
         if platform_session_id and row.platform_session_id not in (None, platform_session_id):
             invalidate(db, row, "ended", reason="platform_session_changed")
             row.ended_at = now
@@ -126,9 +136,9 @@ def maintain_source(sessions, subscription, platform_session_id=None):
             row.started_at = row.started_at or now
             if row.mode == "attended":
                 row.lease_id = id_value()
-                row.lease_expires_at = lease_deadline(now, valid_until, grant, now + SOURCE_LEASE)
+                row.lease_expires_at = lease_deadline(now, valid_until, grant, source_deadline)
         if row.status == "active":
-            row.source_expires_at = now + SOURCE_LEASE
+            row.source_expires_at = source_deadline
         return True
 
 
@@ -334,42 +344,79 @@ async def classify_comments(sessions, selector):
             finish_model_decision(sessions, job, candidate_id=choice)
 
 
+async def probe_source(adapter, live_id):
+    checked = await adapter.probe(live_id)
+    return (checked, utc_now() + SOURCE_EVIDENCE_MAX_AGE,
+            asyncio.get_running_loop().time() + SOURCE_REVERIFY_INTERVAL)
+
+
 async def read_source(sessions, adapter, subscription, *, model_available=False):
     if not maintain_source(sessions, subscription):
         return
     try:
-        probe = await adapter.probe(subscription.live_id)
+        probe, evidence_expires_at, next_probe_at = await probe_source(adapter, subscription.live_id)
         if not probe.online or not probe.platform_session_id:
             source_failure(sessions, subscription, f"source_{probe.status}")
             return
         stream = adapter.events(subscription.live_id, confirmed_platform_session_id=probe.platform_session_id,
                                 freshness_since=utc_now())
         loop = asyncio.get_running_loop()
-        next_check = loop.time() + 1
+        next_check = loop.time() + SOURCE_MAINTENANCE_INTERVAL
+        source_online = False
         async with aclosing(stream):
-            pending = asyncio.create_task(anext(stream))
+            pending_frame = asyncio.create_task(anext(stream))
+            pending_probe = None
             try:
                 while True:
-                    done, _ = await asyncio.wait({pending}, timeout=max(0, next_check - loop.time()))
+                    if source_online and pending_probe is None and loop.time() >= next_probe_at:
+                        pending_probe = asyncio.create_task(probe_source(adapter, subscription.live_id))
+                    tasks = {pending_frame}
+                    wake_at = next_check
+                    if pending_probe is not None:
+                        tasks.add(pending_probe)
+                    elif source_online:
+                        wake_at = min(wake_at, next_probe_at)
+                    done, _ = await asyncio.wait(tasks, timeout=max(0, wake_at - loop.time()))
+
+                    item = pending_frame.result() if pending_frame in done else None
+                    if isinstance(item, RoomStatus) and item.status != "online":
+                        source_failure(sessions, subscription, f"source_{item.status}")
+                        return
+
+                    if pending_probe in done:
+                        try:
+                            checked, evidence_expires_at, next_probe_at = pending_probe.result()
+                        except (SourceUnavailable, ValueError):
+                            source_failure(sessions, subscription, "source_unavailable")
+                            return
+                        pending_probe = None
+                        if not checked.online or not checked.platform_session_id:
+                            source_failure(sessions, subscription, f"source_{checked.status}")
+                            return
+                        if not maintain_source(sessions, subscription, checked.platform_session_id,
+                                               evidence_expires_at=evidence_expires_at):
+                            return
+
                     if loop.time() >= next_check:
-                        if not maintain_source(sessions, subscription):
+                        if not maintain_source(sessions, subscription, evidence_expires_at=evidence_expires_at):
                             return
-                        next_check = loop.time() + 1
-                    if not done:
+                        next_check = loop.time() + SOURCE_MAINTENANCE_INTERVAL
+                    if item is None:
                         continue
-                    item = pending.result()
                     if isinstance(item, RoomStatus):
-                        if item.status != "online":
-                            source_failure(sessions, subscription, f"source_{item.status}")
-                            return
-                        if not maintain_source(sessions, subscription, probe.platform_session_id):
-                            return
+                        if not source_online:
+                            if not maintain_source(sessions, subscription, probe.platform_session_id,
+                                                   evidence_expires_at=evidence_expires_at):
+                                return
+                            source_online = True
                     else:
                         record_comment(sessions, subscription, item, model_available=model_available)
-                    pending = asyncio.create_task(anext(stream))
+                    pending_frame = asyncio.create_task(anext(stream))
             finally:
-                pending.cancel()
-                await asyncio.gather(pending, return_exceptions=True)
+                remaining = (pending_frame,) if pending_probe is None else (pending_frame, pending_probe)
+                for pending in remaining:
+                    pending.cancel()
+                await asyncio.gather(*remaining, return_exceptions=True)
     except StopAsyncIteration:
         source_failure(sessions, subscription, "source_disconnected")
     except (SourceUnavailable, ValueError):

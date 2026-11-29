@@ -91,6 +91,8 @@ CLI 可用 `--planned-minutes` 检查从本次读取授权起的计划时段。�
 
 连接成功表示传输就绪。实际开始消费须核对活跃直播间、平台场次与授权。状态不明或连接中断时暂停派发，由现场 Android 主动恢复，worker 再次核对同一平台场次。检测到换场先作废旧租约和等待任务。API 与 worker 使用 `ZBZS_DOUYINLIVE_WS_URL`、`ZBZS_DOUYINLIVE_HTTP_URL`、`ZBZS_DOUYINLIVE_API_KEY` 配置固定的下游连接。应用只接受房间标识。运行方式见[项目启动手册](../README.md)。
 
+首次收到该连接的在线确认后，运行中的房间每 30 秒用独立 HTTP 请求复核平台场次。每房同时最多进行一次复核，WebSocket 继续处理评论与状态消息。来源租约仍按 5 秒短租约续期，最晚至最近一次成功 HTTP 核验后的第 35 秒。重复在线通知和无评论的连接不延长这段证据有效期。复核确认换场时结束旧场，保留原平台场次和历史，旧代次任务及媒体失效。复核发现房间离线、状态不明或请求失败时暂停，并沿用现有原因。 [固定版本房间探测实现](https://github.com/jwwsjlm/douyinLive/blob/v2.3.2/internal/server/http_api.go#L339-L382)
+
 商户可以在 Web 或 Android 手动检查已授权房间的弹幕接入。后端先通过 HTTP 核对房间状态与平台场次，在线时打开短时 WebSocket，收到 `ROOM_ONLINE` 后才观察同场评论。最多观察 10 秒，优先返回能证明发生在本次检查期间的评论。只有旧帧或时间待核验的评论时，单独显示该结果。探测只返回状态、接收时间和来源时间。启动和结束检查分别核对登录和房间授权，临时连接结束时释放。检查不创建助播场次、播报任务或评论历史。固定版本在同一房间及凭据下复用上游连接，回收逻辑会保留仍有订阅者的房间。[douyinLive v2.3.2 房间复用](https://github.com/jwwsjlm/douyinLive/blob/v2.3.2/internal/server/room_manager.go#L430-L481) · [连接回收](https://github.com/jwwsjlm/douyinLive/blob/v2.3.2/internal/server/room.go#L288-L350)
 
 标准评论先记录后决策。`source_message_id` 与 `source_at` 在固定版本、确切字段和单位已核对时填写。`received_at` 在后端读帧时记录 UTC，用于内部处理预算。可靠来源 ID 作为场次内幂等键。来源缺少稳定消息 ID 时，保留观察记录和独立事件 ID。昵称、头像和原始帧排除在默认留存外。Android 通过 `GET /api/v1/live/app/sessions/{id}/comments` 查看本工作区的最近评论、接收时间和处理结果。
