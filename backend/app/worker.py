@@ -130,8 +130,9 @@ def maintain_source(sessions, subscription, platform_session_id=None):
 
 
 def record_comment(sessions, subscription, event: CommentCandidate, *, model_available=False):
-    now = utc_now()
     with sessions.begin() as db:
+        reserve_sqlite_writer(db)
+        now = utc_now()
         row = owned_row(db, subscription, now)
         if not row or row.status != "active" or event.platform_session_id != row.platform_session_id:
             return

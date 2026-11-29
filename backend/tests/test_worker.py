@@ -2,19 +2,21 @@ import asyncio
 import hashlib
 import io
 import wave
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from threading import Event
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from app import worker
 from app.adapters.douyinlive import CommentCandidate, RoomProbe, RoomStatus
 from app.adapters.minimax import AudioResult
 from app.config import Settings
-from app.db import as_utc, utc_now
+from app.db import as_utc, reserve_sqlite_writer, utc_now
 from app.main import create_app
 from app.provision import main as provision_command
 from app.runtime_models import CommentEvent, DeviceSignal, LiveIncident, LiveSession, PlaybackTask
@@ -78,6 +80,46 @@ def provision(client, *, mode="attended"):
 def candidate(message_id, source_at, text=QUESTION):
     # Assert the worker validates the timestamp even if the adapter reports freshness.
     return CommentCandidate(text, message_id, source_at, utc_now(), PLATFORM_SESSION_ID, True)
+
+
+def test_sqlite_comment_waits_for_competing_writer(real_source_client):
+    client = real_source_client
+    android, _, session_id = provision(client, mode="shadow")
+    data(send(client, "POST", f"/app/sessions/{session_id}/controls", android, {
+        "action": "start", "expected_generation": 0,
+    }), 202)
+    sessions = client.app.state.session_factory
+    subscription = worker.claim_source(sessions)
+    assert subscription and worker.maintain_source(sessions, subscription, PLATFORM_SESSION_ID)
+    engine = client.app.state.engine
+    ready_to_release = Event()
+
+    def note_writer_attempt(_connection, _cursor, statement, *_):
+        if statement == "BEGIN IMMEDIATE":
+            ready_to_release.set()
+
+    def record():
+        try:
+            worker.record_comment(sessions, subscription, candidate("concurrent", utc_now()))
+        finally:
+            ready_to_release.set()
+
+    event.listen(engine, "before_cursor_execute", note_writer_attempt)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            with sessions.begin() as device_transaction:
+                reserve_sqlite_writer(device_transaction)
+                ready_to_release.clear()
+                # Keep the device writer held until ingest requests its own write lock or fails.
+                job = executor.submit(record)
+                assert ready_to_release.wait(5)
+            job.result(timeout=5)
+    finally:
+        event.remove(engine, "before_cursor_execute", note_writer_attempt)
+
+    with sessions() as db:
+        comment = db.scalars(select(CommentEvent).where(CommentEvent.session_id == session_id)).one()
+        assert (comment.source_message_id, comment.reason_code) == ("concurrent", "shadow_mode")
 
 
 @pytest.mark.parametrize("ending", ["stop", "usb_loss", "platform_rollover", "authorization_revoke", "web_revoke", "web_downgrade"])
