@@ -6,11 +6,9 @@ import json
 import subprocess
 import sys
 import time
-from concurrent.futures import Future
 from contextlib import ExitStack
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
-from threading import Thread
 
 from sqlalchemy import text, update
 from sqlalchemy.engine import make_url
@@ -19,7 +17,7 @@ from sqlalchemy.orm import Session
 
 from .adapters.douyinlive import DouyinLiveAdapter, ServiceProbe
 from .config import Settings
-from .db import as_utc, create_engine_for, new_id, utc_now
+from .db import as_utc, create_engine_for, new_id, start_database_call, utc_now
 from .launch_config import LaunchConfigError, load_environment, validate_environment
 from .runtime_models import RuntimeWorker
 from .worker_health import WORKER_STALE_AFTER
@@ -101,19 +99,6 @@ def worker_heartbeat_state(engine, identity):
             return "stale" if row.stopped_at is not None or seen_at <= now - WORKER_STALE_AFTER else "online"
     except SQLAlchemyError:
         return "unknown"
-
-
-def start_database_call(name, operation):
-    result = Future()
-
-    def run():
-        try:
-            result.set_result(operation())
-        except Exception as error:
-            result.set_exception(error)
-
-    Thread(target=run, name=name, daemon=True).start()
-    return result
 
 
 def start_worker_heartbeat_check(engine, identity):

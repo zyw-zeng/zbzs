@@ -1,5 +1,7 @@
 from collections.abc import Iterator
+from concurrent.futures import Future
 from datetime import UTC, datetime
+from threading import Thread
 from uuid import uuid4
 
 from fastapi import Request
@@ -32,6 +34,19 @@ def iso(value: datetime | None) -> str | None:
 
 def new_id() -> str:
     return str(uuid4())
+
+
+def start_database_call(name, operation):
+    result = Future()
+
+    def run():
+        try:
+            result.set_result(operation())
+        except Exception as error:
+            result.set_exception(error)
+
+    Thread(target=run, name=name, daemon=True).start()
+    return result
 
 
 def create_engine_for(settings: Settings) -> Engine:

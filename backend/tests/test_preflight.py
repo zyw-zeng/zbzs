@@ -1,6 +1,8 @@
 import asyncio
 import json
+import socket
 from datetime import timedelta
+from threading import Event, Thread
 from types import SimpleNamespace
 
 import pytest
@@ -22,6 +24,48 @@ def test_preflight_reports_missing_environment_without_network(monkeypatch, caps
     outcome = json.loads(capsys.readouterr().out)
     assert outcome["checks"]["database"] == "missing"
     assert outcome["checks"]["source_probe"] == "not_checked"
+
+
+def test_preflight_stops_waiting_for_a_stalled_postgres_handshake(monkeypatch, capsys):
+    from app import preflight
+
+    connected, release_peer, peer_closed = Event(), Event(), Event()
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(4)
+        port = listener.getsockname()[1]
+
+        def hold_handshake():
+            with listener.accept()[0]:
+                connected.set()
+                release_peer.wait(3)
+            peer_closed.set()
+
+        peer = Thread(target=hold_handshake, daemon=True)
+        peer.start()
+        monkeypatch.setenv("ZBZS_DATABASE_URL", f"postgresql://test_user:test_password@127.0.0.1:{port}/preflight")
+        monkeypatch.setenv("ZBZS_DOUYINLIVE_HTTP_URL", "http://127.0.0.1:9")
+        monkeypatch.setenv("ZBZS_DOUYINLIVE_WS_URL", "ws://127.0.0.1:9")
+        monkeypatch.setenv("ZBZS_DOUYINLIVE_API_KEY", "test-source-key")
+        monkeypatch.setattr(preflight, "DATABASE_CHECK_TIMEOUT_SECONDS", 0.9, raising=False)
+
+        async def unexpected_probe(*_args, **_options):
+            pytest.fail("An unconfirmed database cannot authorize a room probe")
+
+        monkeypatch.setattr(DouyinLiveAdapter, "probe", unexpected_probe)
+        try:
+            assert preflight.main(["--workspace", "worker-merchant", "--room-key", ROOM_KEY, "--probe-source"]) == 2
+            assert connected.is_set() and not peer_closed.is_set()
+        finally:
+            release_peer.set()
+            peer.join(4)
+
+    result = capsys.readouterr()
+    outcome = json.loads(result.out)
+    assert outcome["checks"]["database"] == "unavailable"
+    assert outcome["checks"]["source_probe"] == "not_checked" and outcome["observation"] is None
+    assert "test_password" not in result.out + result.err
 
 
 def test_preflight_distinguishes_unmigrated_database_from_unavailable(monkeypatch, capsys, tmp_path):
