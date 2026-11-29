@@ -249,6 +249,69 @@ def test_real_source_heartbeat_keeps_controller_deadline_on_wire_and_in_database
                 assert db.get(LiveSession, scene_id).status == "paused"
 
 
+def test_media_requires_fresh_device_route_before_the_socket_can_cancel(real_source_client, monkeypatch):
+    client = real_source_client
+    android, device, session_id = provision(client)
+    state = client.app.state
+    sessions = state.session_factory
+    clock = utc_now()
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(clock.timestamp(), tz)
+
+    monkeypatch.setattr(runtime, "datetime", FrozenDateTime)
+    monkeypatch.setattr(runtime_stream, "datetime", FrozenDateTime)
+    monkeypatch.setattr(worker, "utc_now", lambda: clock)
+    hold_tick = Event()
+    tick_waiting = Event()
+    release_tick = Event()
+    tick = runtime_stream.tick
+
+    def delay_socket_tick(*args, **kwargs):
+        if hold_tick.is_set():
+            tick_waiting.set()
+            assert release_tick.wait(10)
+        return tick(*args, **kwargs)
+
+    monkeypatch.setattr(runtime_stream, "tick", delay_socket_tick)
+    path = f"/app/sessions/{session_id}"
+    with client.websocket_connect(PREFIX + "/devices/stream", headers={"Authorization": f"Bearer {device}"}) as stream:
+        stream.send_json({"v": 1, "type": "hello", "payload": {"usb_ready": True, "route": "USB"}})
+        assert stream.receive_json()["payload"]["status"] == "idle"
+        data(send(client, "POST", path + "/controls", android, {"action": "start", "expected_generation": 0}), 202)
+        assert stream.receive_json()["payload"]["status"] == "starting"
+        source = worker.claim_source(sessions)
+        assert worker.maintain_source(sessions, source, PLATFORM_SESSION_ID)
+        assert stream.receive_json()["payload"]["status"] == "active"
+        worker.record_comment(sessions, source, candidate("fresh-route-required", clock))
+        generation = worker.claim_generation(sessions)
+        worker.finish_generation(sessions, generation, state.runtime_media, audio=sample_audio())
+        play = stream.receive_json()
+        assert play["type"] == "play" and play["task_id"] == generation.task_id
+        media = f"/devices/media/{generation.task_id}?task_id={generation.task_id}"
+
+        hold_tick.set()
+        try:
+            assert tick_waiting.wait(5)
+            clock += runtime.SIGNAL_TIMEOUT - timedelta(milliseconds=1)
+            assert send(client, "GET", media, device).status_code == 200
+            clock += timedelta(milliseconds=1)
+            scene = data(send(client, "GET", path, android))
+            assert scene["status"] == "active" and not scene["playback"]["available"]
+            denied = send(client, "GET", media, device)
+            assert denied.status_code == 404
+            assert denied.json()["error"]["code"] == "media_not_available"
+            with sessions() as db:
+                assert db.get(PlaybackTask, generation.task_id).status == "dispatched"
+        finally:
+            release_tick.set()
+
+        cancel = stream.receive_json()
+        assert cancel["type"] == "cancel" and cancel["payload"]["status_reason_code"] == "device_heartbeat_timeout"
+
+
 def candidate(message_id, source_at, text=QUESTION):
     # Assert the worker validates the timestamp even if the adapter reports freshness.
     return CommentCandidate(text, message_id, source_at, utc_now(), PLATFORM_SESSION_ID, True)

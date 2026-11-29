@@ -628,6 +628,8 @@ def playback_session(db, session_id, device, now, *, lock=False):
     grant = room_grant(db, row, now)
     if row.status != "active" or row.mode != "attended" or not row.lease_id or not row.lease_expires_at or utc(row.lease_expires_at) <= now or not grant or not grant.allow_playback:
         return None
+    if not device_route_ready(db, row.workspace_id, row.device_id, now):
+        return None
     return row
 
 

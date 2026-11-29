@@ -419,6 +419,8 @@ Android 将房间与默认设置同步、场次恢复、音色列表和问答列
 
 设备通道保留心跳进入处理时的时间，取得设备和场次行锁后按当前时间检查心跳与来源及播放租约。等待锁期间到期的租约按既有暂停规则撤销。该轮以零剩余租期通知设备停声，并终止原代次的待播任务。旧心跳的记录时间随原上报保留。
 
+设备下载私有音频时也须有四秒窗口内的 USB 就绪上报。若旧 WebSocket 尚未处理超时，音频请求仍会在该条件失效后返回 `404 media_not_available`。下载失败保持只读，场次暂停和旧任务清理由设备通道负责。
+
 每次设备同步和续租取六秒时限、原控制会话、设备的签名令牌及底层登录、商户资格、房间授权与来源租约中最早的截止时间。独立设备登录继续受同场控制会话约束。控制会话失效或超期后，服务端终止有效租约，媒体下载也复核原控制会话。设备在原截止前成功续签且仍在有效现场租约内时，可及时收到更新的 `lease`，使用同一场次、代次和租约编号。
 
 回执在取得任务锁后检查场次租约及起播截止，合法回执的 `received_at` 使用原入站处理时间。派发任务前按实际派发时点再次检查租约。同步帧先告知本轮新派发之前的序号，再发送新任务，剩余有效时长按实际决策时点计算。
@@ -614,7 +616,7 @@ P50、P95 采用最近秩法。把有效时延从小到大排序，分别读取�
 | `GET /reports/playback-latency`、`GET /admin/analytics/playback-latency` | 查询回复送音时延。返回 `as_of`、`window_start`、`window_end`、按 `source` 分组的 `items` 及有任务的 `days`。每组含 `reply_tasks`、`sample_count`、`expired_without_play_count`、`p50_ms` 和 `p95_ms`。单场诊断中的 `reply_latency` 使用同一结构 |
 | `POST /app/sessions/{id}/controls` | Android 发送 `start`、`pause`、`resume`、`takeover`、`stop`、`narration_on` 或 `narration_off`，校验状态与 `expected_generation`。仅值守场次可在创建时设置 `narration_enabled`，或在已启动的场次切换讲解。`start`、`stop` 异步返回 `202`。抖音开停播由授权开播端负责 |
 | `WSS /devices/stream` | 完整路径为 `/api/v1/live/devices/stream`。设备令牌建连，传输播放、取消、租约及 ACK。详细消息见第 8 节 |
-| `GET /devices/media/{id}?task_id=…` | 设备凭令牌下载任务对应的私有音频。下载前核对设备、工作区、有效租约、任务代次和期限 |
+| `GET /devices/media/{id}?task_id=…` | 设备凭令牌下载任务对应的私有音频。下载前核对设备、工作区、有效租约、USB 就绪心跳、任务代次和期限 |
 
 Android 场次读取和控制响应、商户与管理员的单场详情、管理员运行诊断提供可空的 `status_reason_code`。存量场次或没有已知原因时为 `null`，界面使用通用提示。响应只发送已定义的原因码。
 
