@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 
 from .adapters.douyinlive import DouyinLiveAdapter, ServiceProbe
 from .config import Settings
-from .db import as_utc, create_engine_for, new_id, start_database_call, utc_now
+from .db import as_utc, create_engine_for, new_id, start_background_call, utc_now
 from .launch_config import LaunchConfigError, load_environment, validate_environment
 from .runtime_models import RuntimeWorker
 from .worker_health import WORKER_STALE_AFTER
@@ -109,23 +109,32 @@ def start_worker_heartbeat_check(engine, identity):
             # A diagnostic read failure cannot interrupt the API supervisor.
             return identity, "unknown"
 
-    return start_database_call("zbzs-worker-heartbeat", read)
+    return start_background_call("zbzs-worker-heartbeat", read)
 
 
-def worker_ready_check(engine, identity):
+def poll_readiness(start_check, is_ready=bool):
     pending = None
 
     def check():
         nonlocal pending
         if pending is None:
-            pending = start_worker_heartbeat_check(engine, identity)
+            pending = start_check()
         if not pending.done():
             return False
-        observed_id, state = pending.result()
-        pending = None
-        return observed_id == identity and state == "online"
+        completed, pending = pending, None
+        return is_ready(completed.result())
 
     return check
+
+
+def api_ready_check(host, port, identity):
+    # A peer can continually send partial headers and avoid the socket inactivity timeout.
+    return poll_readiness(lambda: start_background_call("zbzs-api-readiness", lambda: api_is_ready(host, port, identity)))
+
+
+def worker_ready_check(engine, identity):
+    return poll_readiness(lambda: start_worker_heartbeat_check(engine, identity),
+                          lambda result: result == (identity, "online"))
 
 
 def mark_worker_stopped(engine, identity):
@@ -138,7 +147,7 @@ def mark_worker_stopped(engine, identity):
                        .values(stopped_at=utc_now()))
 
     try:
-        start_database_call("zbzs-worker-stop-record", record).result(timeout=WORKER_STOP_RECORD_SECONDS)
+        start_background_call("zbzs-worker-stop-record", record).result(timeout=WORKER_STOP_RECORD_SECONDS)
     except (TimeoutError, SQLAlchemyError):
         print("后台进程已退出，暂未确认停止记录。心跳状态将按到期时间更新。", file=sys.stderr)
 
@@ -249,7 +258,7 @@ def serve(config, args):
     try:
         api = spawn("uvicorn", ["app.main:app", "--host", args.host, "--port", str(args.port)],
                     {**config.environment, "ZBZS_LAUNCH_API_ID": api_id})
-        wait_ready(api, lambda: api_is_ready(args.host, args.port, api_id), args.startup_timeout, "API")
+        wait_ready(api, api_ready_check(args.host, args.port, api_id), args.startup_timeout, "API")
         if config.mode == "source":
             url = make_url(config.environment["ZBZS_DATABASE_URL"])
             if url.get_backend_name() == "postgresql":

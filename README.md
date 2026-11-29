@@ -39,7 +39,7 @@ if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 
 源模式首次就绪后，启动器持续检查本批 worker。worker 退出，或进程仍在但连续两次确认心跳已失效时，启动器回收旧进程并从 6 秒后开始重试，连续失败时逐次增加等待，最长 60 秒。API 进程继续运行。排查时按 `worker_exited` 或 `worker_heartbeat_stalled` 区分原因，并用 `worker_restart_scheduled`、`worker_restart_failed` 和 `worker_restarted` 对照管理页的 worker 编号。旧来源租约到期后，值守场次暂停并废弃旧任务。新 worker 就绪后，由现场人员在 Android 核对并手动恢复。API 进程提前退出时，启动器结束同批进程并返回失败。[停声与恢复验收](docs/field-acceptance.zh-CN.md#4-验证停声)
 
-worker 首次启动和更换时，心跳查询在后台进行，启动器仍按 `--startup-timeout` 判断是否就绪，并继续检查 API 是否已退出。回收 worker 后最多等待 2 秒确认停止记录，数据库连接阻塞时按心跳到期更新诊断。另行执行的迁移有自己的运行时间。
+API 就绪请求和 worker 心跳查询在后台进行。启动器按 `--startup-timeout` 等待各进程就绪，同时检查子进程是否已退出。请求尚未完成时，就绪期限仍然有效。回收 worker 后最多等待 2 秒确认停止记录，数据库连接阻塞时按心跳到期更新诊断。另行执行的迁移有自己的运行时间。
 
 填写自定义 `ZBZS_MINIMAX_ENDPOINT` 时使用有效的 HTTPS 地址，并将 API 密钥单独填入 `ZBZS_MINIMAX_API_KEY`。启动检查报告错误时只显示变量名。开播检查中的语音服务配置表示地址、密钥和模型通过本地校验，供应商访问及音色权限通过试听确认。仅观察评论的试点可先留空语音凭据。
 

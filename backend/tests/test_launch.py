@@ -1,7 +1,8 @@
 import json
+import socket
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from datetime import timedelta
-from threading import Event
+from threading import Event, Thread
 from types import SimpleNamespace
 
 import httpx
@@ -175,6 +176,61 @@ def test_launch_check_uses_only_owned_api_ready_signal(monkeypatch):
 
     monkeypatch.setattr(launch, "HTTPConnection", Http)
     assert not launch.api_is_ready("0.0.0.0", 8010, "expected-instance")
+
+
+def test_launcher_reaps_its_child_when_readiness_headers_never_finish(monkeypatch, tmp_path):
+    from app import launch
+
+    started_response = Event()
+    release_peer = Event()
+
+    class Child:
+        returncode = None
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            self.returncode = 0
+
+        def wait(self, timeout):
+            assert self.returncode is not None
+
+    child = Child()
+    monkeypatch.setattr(launch, "spawn", lambda *_args: child)
+    config = SimpleNamespace(mode="demo", environment={}, sqlite_path=None, media_dir=tmp_path)
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(4)
+
+        def send_partial_response():
+            with listener.accept()[0] as peer:
+                peer.recv(1024)
+                try:
+                    peer.sendall(b"HTTP/1.1 200 OK\r\nX-Slow: ")
+                    started_response.set()
+                    while not release_peer.wait(0.10):
+                        peer.sendall(b"1")
+                except OSError:
+                    pass
+
+        responder = Thread(target=send_partial_response, daemon=True)
+        responder.start()
+        args = launch.options(["serve", "--verify-only", "--startup-timeout", "1",
+                               "--port", str(listener.getsockname()[1])])
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            pending = executor.submit(launch.serve, config, args)
+            try:
+                assert started_response.wait(4)
+                assert pending in wait([pending], timeout=2)[0], "partial HTTP headers still block the startup deadline"
+                with pytest.raises(launch.LaunchFailure, match="API"):
+                    pending.result()
+                assert child.poll() == 0 and responder.is_alive()
+            finally:
+                release_peer.set()
+                responder.join(3)
 
 
 def test_launcher_stops_api_when_worker_never_reports_ready(monkeypatch, tmp_path):

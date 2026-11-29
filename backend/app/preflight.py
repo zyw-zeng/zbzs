@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session
 from .adapters.douyinlive import TIMESTAMP_PROXIMITY_SECONDS, CommentCandidate, DouyinLiveAdapter, RoomStatus, SourceUnavailable
 from .authorization_window import AuthorizationWindow, authorization_plan, authorization_window
 from .config import Settings
-from .db import as_utc, create_engine_for, iso, start_database_call, utc_now
+from .db import as_utc, create_engine_for, iso, start_background_call, utc_now
 from .models import Entitlement, Membership, Room, User, VoiceProfile, WorkspaceSettings, get_active_room_grant
 from .runtime_source_config import SourceConfig
 from .schema import current_revision
@@ -107,7 +107,7 @@ def database_checks(args, checks, now) -> RoomAuthorizationSnapshot | None:
         return read_database_checks(args, result, now), result
 
     try:
-        scope, result = start_database_call("zbzs-preflight-database", read).result(timeout=DATABASE_CHECK_TIMEOUT_SECONDS)
+        scope, result = start_background_call("zbzs-preflight-database", read).result(timeout=DATABASE_CHECK_TIMEOUT_SECONDS)
     except TimeoutError:
         checks.update(dict.fromkeys(DATABASE_CHECKS, "not_checked"), database="unavailable")
         return None

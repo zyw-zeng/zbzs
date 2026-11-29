@@ -36,7 +36,7 @@ def new_id() -> str:
     return str(uuid4())
 
 
-def start_database_call(name, operation):
+def start_background_call(name, operation):
     result = Future()
 
     def run():
