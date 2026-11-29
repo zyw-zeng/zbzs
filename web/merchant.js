@@ -188,7 +188,7 @@ export async function renderSettings(container, api, user, signal, { faqId, audi
   let firstRoomPage;
   let roomRevision = 0;
   let voices = voiceProfiles(voicesAnswer);
-  let linkedRoomUnavailable = Boolean(audioRoomId && !rooms.some((room) => room.id === audioRoomId && room.authorized));
+  let linkedRoomId = audioRoomId;
   const version = notice('');
   const roomList = el('div');
   const firstRoomStatus = el('div', { class: 'stack' });
@@ -212,12 +212,13 @@ export async function renderSettings(container, api, user, signal, { faqId, audi
   const replyEvaluation = button('批量试算', () =>
     showReplyEvaluation(api, rooms, chooseRoom.value || settings.default_room_id, signal), 'btn-small');
   const roomOptions = () => rooms.filter((room) => room.authorized).map((room) => [room.id, room.label || room.room_key]);
+  const linkedRoom = () => rooms.find((room) => room.id === linkedRoomId && room.authorized);
   const knowledge = knowledgePanel(api, () => rooms, () => settings.default_room_id);
   const readiness = audioReadinessPanel(api,
-    () => linkedRoomUnavailable ? null : rooms.find((room) => room.id === (chooseRoom.value || settings.default_room_id)),
+    () => linkedRoomId ? linkedRoom() : rooms.find((room) => room.id === (chooseRoom.value || settings.default_room_id)),
     refreshReadinessScope, signal, () => settings.revision);
-  const linkNotice = notice('此链接中的直播间当前未绑定或无有效授权。请在常用回复中选择其他房间。', 'notice warning');
-  if (linkedRoomUnavailable) readiness.element.prepend(linkNotice);
+  const linkNotice = notice('此链接中的直播间当前未绑定或无有效授权。请刷新房间授权，或在常用回复中选择其他房间。', 'notice warning');
+  readiness.element.prepend(linkNotice);
   const narration = narrationPanel(api, () => rooms, () => settings.default_room_id, readiness.load);
 
   function updateVersion() {
@@ -263,9 +264,11 @@ export async function renderSettings(container, api, user, signal, { faqId, audi
   }
 
   function refreshRoomControls(selectedRoom = settings.default_room_id) {
-    const filtered = chooseRoom.value;
+    const linked = linkedRoom();
+    const filtered = linkedRoomId ? linked?.id ?? '' : chooseRoom.value;
     settingRoom.replaceChildren(...options([['', '未设置'], ...roomOptions()], selectedRoom ?? ''));
     chooseRoom.replaceChildren(...options([['', '全部房间'], ...roomOptions()], filtered));
+    linkNotice.hidden = !linkedRoomId || Boolean(linked);
     replyPreview.disabled = replyEvaluation.disabled = !rooms.some((room) => room.authorized);
     if (rooms.length) {
       roomList.replaceChildren(table(['直播间', '授权', '操作'], rooms.map((room) => [room.label || room.room_key,
@@ -595,8 +598,8 @@ export async function renderSettings(container, api, user, signal, { faqId, audi
   }
 
   chooseRoom.addEventListener('change', () => {
-    linkedRoomUnavailable = false;
-    linkNotice.remove();
+    linkedRoomId = '';
+    linkNotice.hidden = true;
     loadFaq();
     readiness.load();
   });
@@ -606,7 +609,6 @@ export async function renderSettings(container, api, user, signal, { faqId, audi
   }, { once: true });
   updateVersion();
   refreshRoomControls();
-  if (audioRoomId && !linkedRoomUnavailable) chooseRoom.value = audioRoomId;
   refreshVoiceControl();
   const roomPanel = panel('授权直播间', '默认房间用于下一场。', el('div', { class: 'stack' },
     el('div', { class: 'surface-body stack' }, saveSetting('默认直播间', '保存默认房间', settingRoom, 'default_room_id'),
