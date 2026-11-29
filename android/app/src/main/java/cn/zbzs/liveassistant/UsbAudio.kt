@@ -315,6 +315,7 @@ internal class UsbAudio(context: Context) {
             if (record.state != AudioRecord.STATE_INITIALIZED || !record.setPreferredDevice(input)) {
                 throw IOException("无法选定 USB 麦克风")
             }
+            if (!stillValid()) throw IOException("回送测试已取消")
             record.startRecording()
             if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) throw IOException("无法开始 USB 录音")
             val inputDeadline = SystemClock.elapsedRealtime() + 750
