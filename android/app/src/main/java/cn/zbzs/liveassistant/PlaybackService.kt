@@ -87,6 +87,10 @@ internal class PlaybackService : Service() {
     private var connecting = false
     private var lastSequence: Long? = null
     private var lastFinished = "尚无送音记录"
+    private var noticeIssue: PlaybackNotice? = null
+    private var lastNotice: PlaybackNotice? = null
+    private var noticeUsbReady = false
+    private val notificationManager by lazy { getSystemService(NotificationManager::class.java) }
     private val websocketClient by lazy { AppState.api.client.newBuilder().pingInterval(5, TimeUnit.SECONDS).build() }
 
     private val heartbeat = object : Runnable {
@@ -99,16 +103,20 @@ internal class PlaybackService : Service() {
                     return
                 }
                 current == null -> connect()
-                !credentialIsCurrent() -> disconnected("登录已更新，设备通道已关闭")
+                !credentialIsCurrent() -> disconnected("登录已更新，设备通道已关闭", PLAYBACK_LOGIN_CHECK)
                 (!PlaybackStatus.connected || lease != null) && lastServerSignal > 0 &&
                     now - lastServerSignal > 4000 -> disconnected("设备通道超时")
                 PlaybackStatus.connected -> {
                     val currentLease = lease
-                    if (currentLease != null && now >= currentLease.deadline) stopAudio("播放租约已到期")
+                    if (currentLease != null && now >= currentLease.deadline) {
+                        stopAudio("播放租约已到期")
+                        noticeIssue = PLAYBACK_LEASE_EXPIRED
+                    }
                     current.send(routeMessage("heartbeat").toString())
                     if (now >= renewAt && !renewalFetching) requestRenewal(current)
                 }
             }
+            updateNotification()
             main.postDelayed(this, 2000)
         }
     }
@@ -117,9 +125,15 @@ internal class PlaybackService : Service() {
         super.onCreate()
         AppState.initialize(this)
         audio = UsbAudio(this)
+        notificationManager.createNotificationChannel(
+            NotificationChannel(NOTIFICATION_CHANNEL, "直播送音", NotificationManager.IMPORTANCE_LOW))
         observer = audio.observe {
-            if (PlaybackStatus.armed && !VerifiedRoute.matches(audio.route())) stopAudio("USB 音频路由已更换")
+            if (PlaybackStatus.armed && !VerifiedRoute.matches(audio.route())) {
+                stopAudio("USB 音频路由已更换")
+                noticeIssue = PLAYBACK_USB_CHECK
+            }
             socket?.takeIf { PlaybackStatus.connected }?.send(routeMessage("route_status").toString())
+            updateNotification()
         }
     }
 
@@ -138,9 +152,11 @@ internal class PlaybackService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        if (PlaybackStatus.running && device != requested) disconnected("已切换安装实例")
+        if (PlaybackStatus.running && device != requested) disconnected("已切换安装实例", null)
         device = requested
-        startForeground(NOTIFICATION_ID, notification())
+        val content = notificationContent()
+        startForeground(NOTIFICATION_ID, notification(content))
+        lastNotice = content
         PlaybackStatus.running = true
         runningService = this
         if (!PlaybackStatus.connected) PlaybackStatus.description = "正在连接设备通道"
@@ -213,6 +229,8 @@ internal class PlaybackService : Service() {
                 }.onFailure {
                     PlaybackStatus.description = "获取设备凭据失败，可返回登录后重试"
                     PlaybackStatus.armed = false
+                    noticeIssue = PLAYBACK_LOGIN_CHECK
+                    updateNotification()
                 }
             }
         }
@@ -252,15 +270,17 @@ internal class PlaybackService : Service() {
 
     private fun routeMessage(type: String): JSONObject {
         val route = audio.route()
+        val usbReady = VerifiedRoute.matches(route)
+        noticeUsbReady = usbReady
         return json("v" to 1, "type" to type, "payload" to json(
-            "usb_ready" to VerifiedRoute.matches(route),
+            "usb_ready" to usbReady,
             "route" to route.label.ifEmpty { "USB 未连接" }
         ))
     }
 
     private fun receive(text: String) {
         if (!credentialIsCurrent()) {
-            disconnected("登录已更新，设备通道已关闭")
+            disconnected("登录已更新，设备通道已关闭", PLAYBACK_LOGIN_CHECK)
             return
         }
         if (text.length > 16000) return
@@ -273,23 +293,33 @@ internal class PlaybackService : Service() {
                 val time = parseTime(payload.text("server_time")) ?: return
                 lastServerSignal = SystemClock.elapsedRealtime()
                 PlaybackStatus.connected = true
-                if (event.text("type") == "sync") lastSequence = payload.optLong("last_seq", 0)
+                if (event.text("type") == "sync") {
+                    lastSequence = payload.optLong("last_seq", 0)
+                    noticeIssue = playbackSceneNotice(payload.text("status"), payload.text("status_reason_code"))
+                }
                 val leaseId = event.text("lease_id")
                 val sessionId = event.text("session_id")
                 val generation = event.optLong("generation", -1)
                 val remaining = payload.optLong("remaining_ms", 0L)
                 if (leaseId.isEmpty() || sessionId.isEmpty() || generation < 0 || remaining <= 350) {
-                    if (lease != null || deliveries.current != null) stopAudio("播放权限已撤销")
+                    if (lease != null || deliveries.current != null) {
+                        stopAudio("播放权限已撤销")
+                        if (noticeIssue == null) noticeIssue = PLAYBACK_STOP_REVIEW
+                    }
                     lease = null
                 } else {
                     val previous = lease
                     if (previous != null && (previous.id != leaseId || previous.generation != generation ||
-                            previous.session != sessionId)) stopAudio("播放代次已切换")
+                            previous.session != sessionId)) {
+                        stopAudio("播放代次已切换")
+                        if (noticeIssue == null) noticeIssue = PLAYBACK_STOP_REVIEW
+                    }
                     lease = Lease(leaseId, sessionId, generation, lastServerSignal + minOf(remaining, 6000) - 350,
                         time, lastServerSignal)
                 }
                 PlaybackStatus.description = if (PlaybackStatus.armed) "设备通道已连接 · $lastFinished"
                     else "设备通道已连接 · 等待手动开始或恢复"
+                updateNotification()
             }
             "cancel" -> {
                 val currentLease = lease
@@ -312,6 +342,9 @@ internal class PlaybackService : Service() {
                     socket?.send(json("v" to 1, "type" to "stop_ack", "session_id" to eventSession,
                         "generation" to generation).toString())
                 }
+                noticeIssue = payload?.let { playbackSceneNotice(it.text("status"), it.text("status_reason_code")) }
+                    ?: PLAYBACK_STOP_REVIEW
+                updateNotification()
             }
             "play" -> startDelivery(event)
         }
@@ -471,7 +504,7 @@ internal class PlaybackService : Service() {
         audio.stop()
     }
 
-    private fun disconnected(reason: String) {
+    private fun disconnected(reason: String, notice: PlaybackNotice? = PLAYBACK_LINK_LOST) {
         PlaybackStatus.connectionVersion.incrementAndGet()
         stopAudio(reason)
         socket?.cancel()
@@ -485,6 +518,9 @@ internal class PlaybackService : Service() {
         lastSequence = null
         connecting = false
         PlaybackStatus.connected = false
+        noticeUsbReady = false
+        noticeIssue = notice
+        updateNotification()
     }
 
     private fun armCurrentConnection(requested: String, approval: SceneActivationApproval) {
@@ -492,6 +528,9 @@ internal class PlaybackService : Service() {
             !credentialIsCurrent() || AppState.api.installationRevoked || !PlaybackStatus.matchesApproval(approval) ||
             !VerifiedRoute.matches(audio.route())) return
         PlaybackStatus.armed = true
+        noticeUsbReady = true
+        noticeIssue = null
+        updateNotification()
     }
 
     private fun stopRevokedInstallation() {
@@ -501,20 +540,37 @@ internal class PlaybackService : Service() {
         stopSelf()
     }
 
-    private fun notification(): Notification {
-        val channel = "usb_playback"
-        getSystemService(NotificationManager::class.java).createNotificationChannel(
-            NotificationChannel(channel, "直播送音", NotificationManager.IMPORTANCE_LOW))
+    private fun notificationContent(): PlaybackNotice {
+        val connected = PlaybackStatus.connected
+        val issued = credential
+        val issue = if (AppState.api.loginScope == null || issued != null && !AppState.api.isCurrent(issued.scope)) {
+            PLAYBACK_LOGIN_CHECK
+        } else noticeIssue
+        return playbackNotificationContent(connected, connected && noticeUsbReady,
+            PlaybackStatus.armed, lease?.let { SystemClock.elapsedRealtime() < it.deadline } == true, issue)
+    }
+
+    private fun updateNotification() {
+        if (runningService !== this) return
+        val content = notificationContent()
+        if (content == lastNotice) return
+        notificationManager.notify(NOTIFICATION_ID, notification(content))
+        lastNotice = content
+    }
+
+    private fun notification(content: PlaybackNotice): Notification {
         val launch = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val stop = PendingIntent.getService(this, 1, Intent(this, PlaybackService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        return Notification.Builder(this, channel)
+        return Notification.Builder(this, NOTIFICATION_CHANNEL)
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setContentTitle("直播助手")
-            .setContentText("USB 音频设备通道已启动")
+            .setContentText(content.summary)
+            .setStyle(Notification.BigTextStyle().bigText("${content.summary}\n${content.detail}"))
             .setContentIntent(launch)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
             .addAction(Notification.Action.Builder(null, "本机急停", stop).build())
             .build()
     }
@@ -528,6 +584,7 @@ internal class PlaybackService : Service() {
 
     companion object {
         private const val ACTION_STOP = "cn.zbzs.liveassistant.LOCAL_STOP"
+        private const val NOTIFICATION_CHANNEL = "usb_playback"
         private const val NOTIFICATION_ID = 11
         private var runningService: PlaybackService? = null
         private fun parseTime(value: String) = runCatching { Instant.parse(value).toEpochMilli() }.getOrNull()
@@ -549,9 +606,14 @@ internal class PlaybackService : Service() {
         }
 
         fun disarm() {
+            val wasArmed = PlaybackStatus.armed
             PlaybackStatus.stopVersion.incrementAndGet()
             PlaybackStatus.armed = false
-            runningService?.stopAudio("已停止本机送音")
+            runningService?.apply {
+                stopAudio("已停止本机送音")
+                if (wasArmed) noticeIssue = PLAYBACK_STOP_REVIEW
+                updateNotification()
+            }
         }
     }
 }
