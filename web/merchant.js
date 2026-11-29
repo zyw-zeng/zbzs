@@ -229,7 +229,7 @@ export async function renderSettings(container, api, user, signal, { faqId, audi
   const knowledge = knowledgePanel(api, () => rooms, () => settings.default_room_id);
   const readiness = audioReadinessPanel(api,
     () => linkedRoomId ? linkedRoom() : rooms.find((room) => room.id === (chooseRoom.value || settings.default_room_id)),
-    refreshReadinessScope, signal, () => settings.revision);
+    refreshReadinessScope, signal, () => settings.revision, user);
   const linkNotice = notice('此链接中的直播间当前未绑定或无有效授权。请刷新房间授权，或在常用回复中选择其他房间。', 'notice warning');
   readiness.element.prepend(linkNotice);
   const narration = narrationPanel(api, () => rooms, () => settings.default_room_id, readiness.load);

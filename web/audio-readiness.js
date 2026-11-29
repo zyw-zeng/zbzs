@@ -9,6 +9,7 @@ const unavailable = {
 const contentNames = { faq: '常用回复', narration: '讲解短句' };
 const resultCounts = ['pending', 'stored', 'cached', 'stale', 'failed'];
 const preparationWaitDeadlineMs = 40_000;
+const attemptsByAccount = new WeakMap();
 
 function preparedCount(group, name, unit) {
   if (!group.published) return `暂无已发布的${name}`;
@@ -24,13 +25,14 @@ function preparationError(error) {
   return '暂时无法确认本批结果。可以用原请求查询，避免重复提交。';
 }
 
-export function audioReadinessPanel(api, getRoom, refreshScope, signal, getSettingsRevision) {
+export function audioReadinessPanel(api, getRoom, refreshScope, signal, getSettingsRevision, account) {
   const refresh = button('刷新音频状态', () => load(undefined, true), 'btn-small');
   const body = el('div', { class: 'surface-body stack' });
   const element = panel('音频准备状态', '跟随常用回复的直播间筛选，未筛选时显示默认直播间。', body, refresh);
   element.id = 'audio-readiness';
   element.tabIndex = -1;
-  const attempts = new Map();
+  const attempts = attemptsByAccount.get(account) || new Map();
+  attemptsByAccount.set(account, attempts);
   let sequence = 0;
   let snapshot = null;
   let invalidateDialog;
@@ -212,8 +214,10 @@ export function audioReadinessPanel(api, getRoom, refreshScope, signal, getSetti
           Number.isSafeInteger(preparation.settings_revision) && preparation.batch_limit === 3) {
         const actions = Object.entries(contentNames).flatMap(([kind, name]) => {
           const key = JSON.stringify([room.id, preparation.settings_revision, kind]);
-          return data[kind].prepared < data[kind].published || attempts.has(key)
-            ? [button(`准备${name}音频`, () => confirmPreparation(room, data, kind, key), 'btn-small')] : [];
+          const pending = attempts.get(key);
+          const label = pending ? (pending.rejected ? `重试准备${name}音频` : `查询${name}准备结果`) : `准备${name}音频`;
+          return pending || data[kind].prepared < data[kind].published
+            ? [button(label, () => confirmPreparation(room, data, kind, key), 'btn-small')] : [];
         });
         if (actions.length) body.append(el('div', { class: 'actions' }, actions));
       }
