@@ -11,21 +11,28 @@ function submitButton(label, danger = false) {
   return el('button', { type: 'submit', class: `btn ${danger ? 'btn-danger' : 'btn-primary'}` }, label);
 }
 
-function secretDialog(title, password, onClose) {
+function secretDialog(title, account, detailHref) {
+  const password = account.initial_password;
+  const identity = facts([['登录账号', account.username], ['商户名称', account.workspace_name]]);
+  const detail = detailHref && el('a', { href: detailHref, class: 'btn' }, '查看账号详情');
+  const done = button('完成', closeDialog, 'btn-primary');
   if (!password) {
-    showDialog(title, el('div', { class: 'stack' }, notice('服务端已确认该操作完成。若需获取新密码，请重新发起密码重置。'), button('完成', () => { closeDialog(); onClose(); }, 'btn-primary')));
+    showDialog(title, el('div', { class: 'stack' }, identity,
+      notice('服务端已确认操作完成。初始密码仅随首次成功响应返回。需要新密码时，请在账号详情重置。'),
+      el('div', { class: 'actions' }, detail, done)));
     return;
   }
   const feedback = el('span', { class: 'muted small', role: 'status' });
   const secret = el('p', { class: 'secret' }, password);
-  showDialog(title, el('div', { class: 'stack' }, notice('初始密码只在本次结果中显示。请通过约定渠道交付给商户。'),
+  showDialog(title, el('div', { class: 'stack' }, identity, notice('初始密码只在本次结果中显示。请通过约定渠道交付给商户。'),
     secret, el('div', { class: 'actions' }, button('复制密码', async () => {
       try { await navigator.clipboard.writeText(secret.textContent); feedback.textContent = '已复制'; }
       catch { feedback.textContent = '请选中密码后手动复制。'; }
-    }), button('完成', () => { closeDialog(); onClose(); }, 'btn-primary'), feedback)));
+    }), detail, done, feedback)));
 }
 
-function showCreate(api, refresh) {
+function showCreate(api, { refresh, accountHref, signal }) {
+  if (signal.aborted) return;
   const username = el('input', { required: true, minlength: '3', maxlength: '64', autocomplete: 'off', name: 'username' });
   const workspace = el('input', { required: true, maxlength: '100', name: 'workspace_name' });
   const valid = el('input', { type: 'date', required: true, min: businessDay(), name: 'valid_until' });
@@ -33,20 +40,72 @@ function showCreate(api, refresh) {
   const error = errorArea();
   const form = el('form', { class: 'form' }, field('登录账号', username), field('商户名称', workspace),
     field('服务有效期', valid, '所选日期当天有效，按北京时间计算。'), error, submit);
-  let fingerprint, key;
-  form.addEventListener('submit', (event) => {
-    event.preventDefault();
-    run(submit, error, async () => {
-      const body = { username: username.value.trim(), workspace_name: workspace.value.trim(), valid_until: valid.value };
-      const next = JSON.stringify(body);
-      if (next !== fingerprint) { fingerprint = next; key = idempotencyKey(); }
-      const { data } = await api('/admin/users', { method: 'POST', body, headers: { 'Idempotency-Key': key } });
-      if (!form.closest('dialog')?.open) return;
-      secretDialog('账号已创建', data.initial_password, () => {});
-      await refresh();
-    });
-  });
+  let attempt;
+  let busy = false;
+  let uncertain = false;
   showDialog('创建用户', form);
+  const dialog = form.closest('dialog');
+  const dismiss = dialog.querySelector('#dialog-close');
+  const attached = () => !signal.aborted && dialog.open && form.isConnected;
+
+  function updateControls() {
+    for (const input of [username, workspace, valid]) input.disabled = busy || uncertain;
+    submit.disabled = dismiss.disabled = busy;
+    submit.textContent = uncertain ? (busy ? '正在确认…' : '确认开户结果') : (busy ? '正在创建…' : '创建用户');
+  }
+
+  function preventCancel(event) {
+    if (busy && attached()) event.preventDefault();
+  }
+
+  function dispose() {
+    dismiss.disabled = false;
+    dialog.removeEventListener('cancel', preventCancel);
+    dialog.removeEventListener('close', closed);
+    signal.removeEventListener('abort', dispose);
+  }
+
+  function closed() {
+    if (!attached()) dispose();
+  }
+
+  dialog.addEventListener('cancel', preventCancel);
+  dialog.addEventListener('close', closed);
+  signal.addEventListener('abort', dispose, { once: true });
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (busy || !attached()) return;
+    const body = uncertain ? attempt.body : {
+      username: username.value.trim(), workspace_name: workspace.value.trim(), valid_until: valid.value,
+    };
+    const fingerprint = JSON.stringify(body);
+    if (attempt?.fingerprint !== fingerprint) attempt = { body, fingerprint, key: idempotencyKey() };
+    busy = true;
+    error.hidden = true;
+    updateControls();
+    const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
+    try {
+      const { data } = await api('/admin/users', { method: 'POST', body, signal: requestSignal,
+        headers: { 'Idempotency-Key': attempt.key } });
+      requestSignal.throwIfAborted();
+      if (!attached()) return;
+      if (!data?.id || !data.username) throw new Error('开户回执缺少账号信息。');
+      dispose();
+      secretDialog('账号已创建', data, accountHref(data.id));
+      await refresh();
+    } catch (errorValue) {
+      if (!attached()) return;
+      const failure = requestSignal.reason ?? errorValue;
+      uncertain = !Number.isInteger(failure.status) || failure.status >= 500 || failure.status === 408;
+      error.textContent = uncertain
+        ? '暂未确认是否成功开户。可用原资料确认开户结果。若关闭，请先在用户管理中按登录账号查找。'
+        : message(failure);
+      error.hidden = false;
+    } finally {
+      busy = false;
+      if (attached()) updateControls();
+    }
+  });
 }
 
 const userStatuses = [['', '全部状态'], ['due_soon', '14 天内待续期'], ['active', '有效'], ['expired', '已到期'], ['disabled', '已停用']];
@@ -62,6 +121,7 @@ function userListFilters(search) {
 
 export function renderUsers(container, api, routeSearch, signal) {
   let variant = userListFilters(routeSearch);
+  const accountHref = (id) => `#/admin/users/${encodeURIComponent(id)}${query(variant)}`;
   const search = el('input', { type: 'search', maxlength: '100', placeholder: '登录账号或商户名称', name: 'q', value: variant.q });
   const status = el('select', { name: 'status' }, options(userStatuses, variant.status));
   const submit = submitButton('查询');
@@ -122,7 +182,7 @@ export function renderUsers(container, api, routeSearch, signal) {
       if (!rows.length) { results.replaceChildren(empty('没有符合条件的用户。')); return; }
       results.replaceChildren(table(['登录账号', '商户', '有效期', '状态', '最近活动', '操作'], rows.map((user) => [
         user.username, user.workspace_name, validityDay(user.valid_until) || '—', pill(user.status), datetime(user.last_activity_at),
-        el('a', { href: `#/admin/users/${encodeURIComponent(user.id)}${query(variant)}` }, '查看详情'),
+        el('a', { href: accountHref(user.id) }, '查看详情'),
       ])));
       if (data.next_cursor) {
         moreButton = button('加载更多', () => load(data.next_cursor), 'btn-small');
@@ -153,7 +213,8 @@ export function renderUsers(container, api, routeSearch, signal) {
   form.addEventListener('submit', (event) => { event.preventDefault(); apply(variant.user_id); });
   signal.addEventListener('abort', () => request?.abort(), { once: true });
   drawScope();
-  container.replaceChildren(heading('用户管理', '开通商户并管理账号资格。', button('创建用户', () => showCreate(api, () => load()), 'btn-primary')),
+  container.replaceChildren(heading('用户管理', '开通商户并管理账号资格。',
+    button('创建用户', () => showCreate(api, { refresh: load, accountHref, signal }), 'btn-primary')),
     el('section', { class: 'surface' }, form, scope, results, feedback, footer));
   return load();
 }
@@ -262,7 +323,7 @@ export async function renderUser(container, api, id, routeSearch) {
         if (text !== priorReason) { priorReason = text; key = idempotencyKey(); }
         const { data } = await api(`${path}/${action}`, { method: 'POST', body: { reason: text }, headers: { 'Idempotency-Key': key } });
         if (!form.closest('dialog')?.open) return;
-        if (action === 'reset-password') secretDialog('密码已重置', data.initial_password, () => {});
+        if (action === 'reset-password') secretDialog('密码已重置', data);
         else closeDialog();
         await reloadAccount();
       });
