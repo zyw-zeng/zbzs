@@ -138,6 +138,7 @@ class MainActivity : Activity() {
     private var passwordDialog: AlertDialog? = null
     private var replyPreviewDialog: AlertDialog? = null
     private var loopbackAttempt: UsbLoopbackVerification.Attempt? = null
+    private val loopbackPermission = UsbLoopbackPermission<LoginScope>()
     @Volatile private var trialAllowed = false
     @Volatile private var voicePreview: VoicePreviewRequest? = null
     private var voicePreviewRoute: AudioDeviceCallback? = null
@@ -1707,13 +1708,24 @@ class MainActivity : Activity() {
         render()
     }
 
+    private fun loopbackPageVisible(): Boolean = if (loggedIn) currentPage == "设备" else localDiagnostics
+
     private fun requestUsbLoopback() {
+        if (busy || !loopbackPageVisible()) return
+        val visit = foregroundAuth.foregroundVisit ?: return
+        val scope = api.loginScope
+        if (loggedIn && (scope == null || !foregroundAuth.ownsLogin(scope))) return
         if (deviceChannelOpen()) {
             failure = "请先关闭设备通道，并确认抖音已释放麦克风后再验证。"
             render()
         } else if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), RECORD_PERMISSION)
-        } else verifyUsbLoopback()
+            if (loopbackPermission.begin(scope, visit, PlaybackStatus.stopVersion.get())) {
+                requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), RECORD_PERMISSION)
+            }
+        } else {
+            loopbackPermission.cancel()
+            verifyUsbLoopback()
+        }
     }
 
     private fun accountPage(page: LinearLayout) {
@@ -2571,8 +2583,7 @@ class MainActivity : Activity() {
     }
 
     private fun verifyUsbLoopback() {
-        val devicePageVisible = if (loggedIn) currentPage == "设备" else localDiagnostics
-        if (busy || !devicePageVisible || foregroundAuth.foregroundVisit == null ||
+        if (busy || !loopbackPageVisible() || foregroundAuth.foregroundVisit == null ||
             checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
         if (deviceChannelOpen()) {
             failure = "请先关闭设备通道，并确认抖音已释放麦克风后再验证。"
@@ -2604,6 +2615,7 @@ class MainActivity : Activity() {
     }
 
     private fun cancelLoopback() {
+        loopbackPermission.cancel()
         val attempt = loopbackAttempt ?: return
         loopbackAttempt = null
         VerifiedRoute.cancel(attempt)
@@ -4376,7 +4388,12 @@ class MainActivity : Activity() {
         super.onRequestPermissionsResult(requestCode, permissions, results)
         if (requestCode == NOTIFICATION_PERMISSION) deviceConnectionRequest?.let(::connectDevice)
         if (requestCode == RECORD_PERMISSION) {
-            if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) verifyUsbLoopback()
+            val scope = api.loginScope
+            if (!loopbackPermission.take(scope, foregroundAuth.foregroundVisit, PlaybackStatus.stopVersion.get()) ||
+                busy || !loopbackPageVisible() || deviceChannelOpen() ||
+                loggedIn && (scope == null || !foregroundAuth.ownsLogin(scope))) return
+            val result = results.firstOrNull() ?: return
+            if (result == PackageManager.PERMISSION_GRANTED) verifyUsbLoopback()
             else {
                 failure = "请授予录音权限，以验证 USB 麦克风回送。"
                 render()

@@ -22,6 +22,29 @@ internal fun usbRecoveryStep(channelOpen: Boolean, connected: Boolean, usbVerifi
     else -> UsbRecoveryStep.CONNECT_CHANNEL
 }
 
+internal class UsbLoopbackPermission<Scope : Any> {
+    private class Request<Scope>(val scope: Scope?, val visit: Long, val stopVersion: Int, var cancelled: Boolean = false)
+    private var request: Request<Scope>? = null
+
+    fun begin(scope: Scope?, visit: Long, stopVersion: Int): Boolean {
+        if (request != null) return false
+        request = Request(scope, visit, stopVersion)
+        return true
+    }
+
+    fun cancel() {
+        // Keep the request slot until Android returns its callback for this permission code.
+        request?.cancelled = true
+    }
+
+    fun take(scope: Scope?, visit: Long?, stopVersion: Int): Boolean {
+        val requested = request ?: return false
+        request = null
+        return !requested.cancelled && requested.scope === scope && requested.visit == visit &&
+            requested.stopVersion == stopVersion
+    }
+}
+
 internal class UsbLoopbackInputRoute(private val expectedDeviceId: Int) {
     @Volatile private var changed = false
 
