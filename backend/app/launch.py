@@ -7,6 +7,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import Future
+from contextlib import ExitStack
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 from threading import Thread
@@ -181,12 +182,32 @@ def check_source_service(environment) -> ServiceProbe:
     return asyncio.run(adapter.probe_service())
 
 
+def verify_media_storage(directory: Path) -> None:
+    probe_id = new_id()
+    source = directory / f"{probe_id}.{new_id()}.tmp"
+    target = directory / f"{probe_id}.wav"
+    sample = b"zbzs-private-media-check"
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        with ExitStack() as cleanup:
+            with source.open("xb") as probe:
+                cleanup.callback(source.unlink, missing_ok=True)
+                probe.write(sample)
+            with target.open("xb"):
+                cleanup.callback(target.unlink, missing_ok=True)
+            source.replace(target)
+            if target.read_bytes() != sample:
+                raise OSError("Media write did not round-trip")
+    except OSError:
+        raise LaunchFailure("私有音频目录无法完成文件读写检查，请核对 ZBZS_MEDIA_DIR 及目录权限。") from None
+
+
 def serve(config, args):
     if args.migrate and run_module("app.schema", [], config.environment):
         raise LaunchFailure("数据库迁移失败，服务未启动。")
     if config.sqlite_path:
         config.sqlite_path.parent.mkdir(parents=True, exist_ok=True)
-    config.media_dir.mkdir(parents=True, exist_ok=True)
+    verify_media_storage(config.media_dir)
     api_id = new_id()
     api = worker = worker_id = worker_engine = None
     heartbeat_check = None

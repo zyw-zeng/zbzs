@@ -149,6 +149,8 @@ SQLite、临时 PostgreSQL 17.12 和实际 ASGI 设备 WebSocket 验证了可信
 
 Windows 临时 SQLite 演示配置启动 API。模拟来源配置在 SQLite 与 PostgreSQL 17.12 上启动 API 和独立 worker，并验证退出后释放端口和更新所用的 worker 停止记录。当前现场缺实例配置、有效授权房间和已连接 Android，现有回环采集服务只完成健康检查。
 
+Windows 启动演练验证了私有音频目录配置为普通文件时，`check` 仍可校验配置，而 `serve --verify-only` 会在启动子进程前提示目录错误。换成可用的专用目录后，实际 API 和 worker 依次就绪，退出后端口关闭且测试文件已清理。定向测试覆盖写入和替换故障，以及目录中已有音频的保留。[运行手册](../README.md)
+
 在 Windows 分别用临时 SQLite 与 PostgreSQL 17.12 演练源模式运行中 worker 强制退出。实际启动器启动了 API、原 worker 和替换 worker。评论和设备通过本机 HTTP 与 WebSocket 模拟。旧 worker 退出后保持同一 API 和设备通道，来源租约到期，旧 WAV 失效。新 worker 更新心跳后，手动恢复得到新代次和租约，随后只有新评论形成有效完成回执。触发启动器的 Ctrl+C 中断处理后，两个 worker 均有停止记录，本次子进程均已退出。[现场演练](field-acceptance.zh-CN.md#4-验证停声)
 
 在 Windows 与临时 PostgreSQL 17.12 中，另用一个只写入首次心跳的测试进程演练进程存活但心跳停止。启动器确认失联后终止该进程，等待首轮退避，由实际替换 worker 以新编号更新心跳。演练期间同一 API 实例的 118 次 `/readyz` 检查均返回 200，退出时本批三个子进程均已回收。定向测试覆盖数据库暂不可读、心跳边界、异步读取及连续失联判断。[失联恢复验收](field-acceptance.zh-CN.md#4-验证停声)

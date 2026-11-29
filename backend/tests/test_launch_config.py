@@ -128,3 +128,59 @@ def test_rejects_unsafe_or_ambiguous_startup_configuration_without_revealing_val
     with pytest.raises(LaunchConfigError, match=part) as raised:
         validate_environment({**base, **overrides}, backend_dir=tmp_path)
     assert "db-test-secret" not in str(raised.value)
+
+
+@pytest.mark.parametrize("failure_mode", ["write", "replace"])
+def test_serve_refuses_unusable_private_media_before_starting_children(monkeypatch, tmp_path, failure_mode):
+    from app import launch
+
+    media = tmp_path / "media"
+    media.mkdir()
+    existing = media / "original.wav"
+    existing.write_bytes(b"existing file")
+    original_open = Path.open
+    original_replace = Path.replace
+
+    def open_file(path, mode="r", *args, **kwargs):
+        if path.parent == media and mode == "xb":
+            raise PermissionError("private diagnostic from storage")
+        return original_open(path, mode, *args, **kwargs)
+
+    def replace_file(path, target):
+        if path.parent == media:
+            assert Path(target).parent == media
+            raise OSError("private diagnostic from storage")
+        return original_replace(path, target)
+
+    if failure_mode == "write":
+        monkeypatch.setattr(Path, "open", open_file)
+    else:
+        monkeypatch.setattr(Path, "replace", replace_file)
+    monkeypatch.setattr(launch, "spawn", lambda *_args: pytest.fail("API started before validating private media"))
+    configuration = validate_environment({**DEMO, "ZBZS_MEDIA_DIR": str(media)}, backend_dir=tmp_path)
+    with pytest.raises(launch.LaunchFailure, match="ZBZS_MEDIA_DIR") as rejected:
+        launch.serve(configuration, launch.options(["serve", "--verify-only"]))
+    assert "private diagnostic" not in str(rejected.value)
+    assert list(media.iterdir()) == [existing] and existing.read_bytes() == b"existing file"
+
+
+def test_media_storage_probes_real_task_filename_lengths_and_removes_only_its_files(monkeypatch, tmp_path):
+    from app import launch
+
+    media = tmp_path / "media"
+    media.mkdir()
+    existing = media / "original.wav"
+    existing.write_bytes(b"existing file")
+    actual_replace = Path.replace
+    names = []
+
+    def record_replacement(path, target):
+        if path.parent == media:
+            names.append((len(path.name), path.suffix, len(target.name), target.suffix))
+            assert target.parent == media and target.is_file()
+        return actual_replace(path, target)
+
+    monkeypatch.setattr(Path, "replace", record_replacement)
+    launch.verify_media_storage(media)
+    assert names == [(77, ".tmp", 40, ".wav")]
+    assert list(media.iterdir()) == [existing] and existing.read_bytes() == b"existing file"

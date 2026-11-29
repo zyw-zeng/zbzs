@@ -711,7 +711,7 @@ SQLite 联调中，评论入库和设备通道先取得写事务，再读场次�
 
 单机部署样例由 Caddy 在同一个 HTTPS 域名提供 Web、API、设备 WSS 和媒体下载，FastAPI 监听回环端口。Android 客户端按签发时的会话和源站使用设备凭据，续期、WSS 和音频下载沿用该源站。[HTTPS 和 WSS 部署](https-deployment.zh-CN.md)
 
-Windows 试点用 `app.launch` 将同一份本机配置传给迁移、API、worker 和运维工具。`check` 校验配置值，`migrate` 应用数据库迁移。`serve` 验证本次 API 的 `/readyz`，源模式再等待本次启动的 worker 更新心跳。退出时回收同批创建的进程。启动就绪、来源收到评论、设备送音和观众端听音分别记录。[运行手册](../README.md)
+Windows 试点用 `app.launch` 将同一份本机配置传给迁移、API、worker 和运维工具。`check` 校验配置值，`migrate` 应用数据库迁移。`serve` 在启动 API 和 worker 前验证 `ZBZS_MEDIA_DIR`，在同一目录中独占创建测试文件，按生成任务的命名长度演练原子替换、读回及清理。无法完成任一步时，以退出码 2 提示核对目录和运行权限。通过后验证本次 API 的 `/readyz`，源模式再等待本次启动的 worker 更新心跳。退出时回收同批创建的进程。启动就绪、来源收到评论、设备送音和观众端听音分别记录。[运行手册](../README.md)
 
 首次接入可显式执行 `check --probe-source`，在同一 5 秒内核对下游发布标签 `v2.3.2`、只读 HTTP API 的认证和评论能力，以及配置所指 WebSocket 地址的实际保护入口。WebSocket 检查发送空房间路径的升级请求，匿名应答 401，携带正确密钥的应答 400。该请求在下游获取房间前结束。已授权房间的开播状态和实际评论通过现场预检观察。[评论服务部署](douyinlive-deployment.zh-CN.md)
 
