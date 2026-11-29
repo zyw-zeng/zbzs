@@ -17,11 +17,10 @@ from .adapters.douyinlive import CommentCandidate, DouyinLiveAdapter, RoomStatus
 from .config import Settings
 from .db import as_utc, create_engine_for, iso, utc_now
 from .models import Entitlement, Membership, Room, User, VoiceProfile, WorkspaceSettings, get_active_room_grant
-from .runtime_models import RuntimeWorker
 from .runtime_source_config import SourceConfig
 from .schema import current_revision
 from .security import normalize_username
-from .worker_health import WORKER_STALE_AFTER
+from .worker_health import fresh_worker_capabilities
 
 
 def options_for_check(argv):
@@ -78,15 +77,13 @@ def database_checks(args, checks, now):
                 room = db.scalar(select(Room.id).where(Room.workspace_id == workspace_id, Room.platform == "douyin",
                                                        Room.room_key == args.room_key))
                 checks["room_binding"] = "ready" if room else "missing"
-                workers = list(db.scalars(select(RuntimeWorker.tts_configured).where(
-                    RuntimeWorker.stopped_at.is_(None), RuntimeWorker.seen_at > now - WORKER_STALE_AFTER,
-                )))
-                checks["worker"] = "online" if workers else "offline"
+                worker_online, tts_configured = fresh_worker_capabilities(db, now)
+                checks["worker"] = "online" if worker_online else "offline"
                 if args.mode == "attended":
                     settings = db.get(WorkspaceSettings, workspace_id)
                     voice = db.get(VoiceProfile, settings.voice_profile_id) if settings and settings.voice_profile_id else None
                     checks["voice"] = "ready" if voice and voice.enabled and voice.workspace_id == workspace_id else "missing"
-                    checks["tts"] = "configured" if any(workers) else "not_configured"
+                    checks["tts"] = "configured" if tts_configured else "not_configured"
         finally:
             engine.dispose()
     except (SQLAlchemyError, ValueError, OSError, ImportError):

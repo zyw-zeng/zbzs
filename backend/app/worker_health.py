@@ -2,6 +2,7 @@ import asyncio
 import logging
 from datetime import timedelta
 
+from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from .db import new_id, utc_now
@@ -11,6 +12,16 @@ from .runtime_models import RuntimeWorker
 HEARTBEAT_INTERVAL = 2.0
 WORKER_STALE_AFTER = timedelta(seconds=8)
 logger = logging.getLogger(__name__)
+
+
+def fresh_worker_capabilities(db, now) -> tuple[bool, bool]:
+    online, tts_configured = db.execute(
+        select(func.count(), func.count().filter(RuntimeWorker.tts_configured.is_(True)))
+        .select_from(RuntimeWorker)
+        .where(RuntimeWorker.stopped_at.is_(None), RuntimeWorker.seen_at > now - WORKER_STALE_AFTER,
+               RuntimeWorker.seen_at <= now)
+    ).one()
+    return bool(online), bool(tts_configured)
 
 
 async def publish_heartbeats(sessions, *, tts_configured: bool, model_configured: bool, identity: str | None = None) -> None:

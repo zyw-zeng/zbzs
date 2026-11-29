@@ -98,6 +98,7 @@ class MainActivity : Activity() {
     private var commentsFailed = false
     private var diagnosticDialog: AlertDialog? = null
     private var audioReadinessDialog: AlertDialog? = null
+    private var startReadinessDialog: AlertDialog? = null
     private var roomDialog: AlertDialog? = null
     private var transferDialog: AlertDialog? = null
     @Volatile private var trialAllowed = false
@@ -163,6 +164,7 @@ class MainActivity : Activity() {
         main.removeCallbacks(statusPoll)
         liveViewEpoch++
         audioReadinessDialog?.dismiss()
+        startReadinessDialog?.dismiss()
         playbackRequestedAt = null
         trialAllowed = false
         usb.stop()
@@ -172,6 +174,7 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         diagnosticDialog?.dismiss()
         audioReadinessDialog?.dismiss()
+        startReadinessDialog?.dismiss()
         roomDialog?.dismiss()
         transferDialog?.dismiss()
         jobs.shutdown()
@@ -221,6 +224,7 @@ class MainActivity : Activity() {
                         if (tab != currentPage) {
                             liveViewEpoch++
                             audioReadinessDialog?.dismiss()
+                            startReadinessDialog?.dismiss()
                             playbackRequestedAt = null
                         }
                         currentPage = tab
@@ -316,6 +320,9 @@ class MainActivity : Activity() {
                         it.text("status") !in terminalStates } == true
                 }
             }
+            if (roomId.isNotEmpty() && live.text("status") in listOf("ready", "paused")) {
+                card.action("开播检查", false) { checkSceneStart(live) }
+            }
         } else if (rooms.isEmpty()) {
             card.description("工作区还没有可用的授权房间。管理员完成授权后，刷新共享配置。")
         } else {
@@ -339,26 +346,28 @@ class MainActivity : Activity() {
 
                 override fun onNothingSelected(parent: AdapterView<*>?) = Unit
             }
-            card.action("准备并启动助播") {
-                if (showRevokedInstallation()) return@action
-                val room = rooms.getOrNull(roomChoice.selectedItemPosition) ?: return@action
+            fun currentTarget(): LiveStartTarget? {
+                if (!roomChoice.isAttachedToWindow || session?.let { it.text("status") !in terminalStates } == true) {
+                    return null
+                }
+                val room = rooms.getOrNull(roomChoice.selectedItemPosition) ?: return null
                 val mode = if (modeChoice.selectedItemPosition == 1) "attended" else "shadow"
-                selectedRoom = room.text("id")
-                selectedMode = mode
-                if (mode == "attended" && !PlaybackStatus.connected) {
-                    failure = "请在设备页连接设备通道并确认 USB 路由。"
-                    render()
-                    return@action
-                }
-                if (mode == "attended" && !verifiedUsb()) {
-                    failure = "请在设备页完成 USB 麦克风回送测试。"
-                    render()
-                    return@action
-                }
-                confirm("确认本场直播", "请确认抖音已在所选房间开播。此操作启动助播。") {
-                    createAndStart(room.text("id"), mode, mode == "attended" && narrationChoice.isChecked)
-                }
+                return LiveStartTarget(room.text("id"), mode, mode == "attended" && narrationChoice.isChecked)
             }
+            fun checkSelection(confirmStart: Boolean) {
+                val target = currentTarget() ?: return
+                val label = rooms.getOrNull(roomChoice.selectedItemPosition)?.text("label").orEmpty()
+                val start: (() -> Unit)? = if (confirmStart) {
+                    {
+                        selectedRoom = target.roomId
+                        selectedMode = target.mode
+                        createAndStart(target.roomId, target.mode, target.narrationEnabled)
+                    }
+                } else null
+                showStartReadiness(target, label, ::currentTarget, start)
+            }
+            card.action("准备并启动助播") { checkSelection(confirmStart = true) }
+            card.action("开播检查", false) { checkSelection(confirmStart = false) }
             card.action("设为下次默认房间", false) {
                 val chosen = rooms.getOrNull(roomChoice.selectedItemPosition) ?: return@action
                 val id = chosen.text("id")
@@ -400,7 +409,7 @@ class MainActivity : Activity() {
                     }
                 }
                 when (live.text("status")) {
-                    "ready" -> action("启动本场助播") { startOrResume(live, "start") }
+                    "ready" -> action("启动本场助播") { checkSceneStart(live, confirmStart = true) }
                     "paused" -> action("恢复助播") {
                         startOrResume(live, "resume")
                     }.isEnabled = !busy && !awaitingDeviceTransfer(live)
@@ -414,6 +423,7 @@ class MainActivity : Activity() {
                 }
             }
             action("本机急停", false, alwaysEnabled = true) {
+                startReadinessDialog?.dismiss()
                 trialAllowed = false
                 PlaybackService.stop(this@MainActivity)
                 usb.stop()
@@ -1374,10 +1384,11 @@ class MainActivity : Activity() {
 
     private fun startOrResume(live: JSONObject, action: String) {
         if (showRevokedInstallation()) return
+        val deviceProblem = startDeviceProblem(live.text("mode") == "attended")
         failure = when {
             pendingTransfer != null -> "请先核对上次换机结果。"
             action == "resume" && awaitingDeviceTransfer(live) -> "旧设备停声保护期尚未结束，请等待场次状态更新。"
-            live.text("mode") == "attended" && (!PlaybackStatus.connected || !verifiedUsb()) -> "请在设备页验证 USB 回送并连接设备通道。"
+            deviceProblem != null -> deviceProblem
             else -> {
                 issue(action, armAfter = true)
                 return
@@ -1408,8 +1419,11 @@ class MainActivity : Activity() {
             createSessionKey = null
             selectedNarration = false
             val accepted = acceptSession(created)
-            if (accepted && startedAtEpoch == PlaybackStatus.stopVersion.get()) issue("start", armAfter = mode == "attended")
-            else render()
+            if (accepted && startedAtEpoch == PlaybackStatus.stopVersion.get()) startOrResume(created, "start")
+            else {
+                if (accepted) notice = "已保留待启动场次，重新确认后可启动助播。"
+                render()
+            }
         }
     }
 
@@ -1473,8 +1487,10 @@ class MainActivity : Activity() {
         if (changedSession || session?.text("room_id") != value.text("room_id") ||
             value.text("status") in terminalStates && session?.text("status") !in terminalStates) {
             audioReadinessDialog?.dismiss()
+            startReadinessDialog?.dismiss()
         }
         if (changedSession || session?.optLong("generation") != value.optLong("generation")) {
+            startReadinessDialog?.dismiss()
             livePlayback = null
             playbackRequestedAt = null
         }
@@ -1497,6 +1513,7 @@ class MainActivity : Activity() {
         createSessionKey = null
         diagnosticDialog?.dismiss()
         audioReadinessDialog?.dismiss()
+        startReadinessDialog?.dismiss()
         clearComments()
         notice = "场次已由其他设备或登录会话接管，本机已退出场控。"
     }
@@ -1561,6 +1578,155 @@ class MainActivity : Activity() {
                 if (wasLoading || previouslyFailed != commentsFailed || previous != recentComments) renderComments()
             }
         }
+    }
+
+    private fun checkSceneStart(live: JSONObject, confirmStart: Boolean = false) {
+        fun targetFor(value: JSONObject) = LiveStartTarget(value.text("room_id"), value.text("mode"),
+            value.text("mode") == "attended" && value.optBoolean("narration_enabled"))
+        val target = targetFor(live)
+        val id = live.text("id")
+        val phase = live.text("status")
+        val generation = live.optLong("generation")
+        if (id.isEmpty() || phase !in listOf("ready", "paused") || confirmStart && phase != "ready") return
+        val start: (() -> Unit)? = if (confirmStart) { { startOrResume(live, "start") } } else null
+        showStartReadiness(target, live.text("room_label"), {
+            session?.takeIf { it.text("id") == id && it.text("status") == phase &&
+                it.optLong("generation") == generation && sceneUsesLocalDevice(deviceId, it.text("device_id")) }
+                ?.let(::targetFor)
+        }, start)
+    }
+
+    private fun showStartReadiness(target: LiveStartTarget, roomLabel: String, currentTarget: () -> LiveStartTarget?,
+                                   onConfirm: (() -> Unit)? = null) {
+        val user = api.user ?: return
+        if (target.roomId.isEmpty() || target.mode !in listOf("shadow", "attended") || currentTarget() != target) return
+        startReadinessDialog?.dismiss()
+        val userId = user.text("id")
+        val workspaceId = user.text("workspace_id")
+        val origin = api.origin
+        val localId = deviceId
+        val epoch = liveViewEpoch
+        val stopVersion = PlaybackStatus.stopVersion.get()
+        val path = target.path(localId)
+        val content = linear().apply { setPadding(dp(22), dp(6), dp(22), dp(10)) }
+        content.heading(roomLabel.ifEmpty { target.roomId }, 16)
+        content.description(if (target.attended) "值守播报" else "影子观察")
+        val local = linear().also { content.addView(it) }
+        val remote = linear().apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+        content.addView(remote)
+        val feedback = content.description("").apply {
+            visibility = View.GONE
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            setTextColor(ERROR)
+        }
+        val dialog = AlertDialog.Builder(this).setTitle("开播检查")
+            .setView(ScrollView(this).apply { addView(content) })
+            .setNeutralButton("刷新", null).apply {
+                if (onConfirm == null) setPositiveButton("关闭", null)
+                else setPositiveButton("确认启动助播", null).setNegativeButton("取消", null)
+            }.create()
+
+        fun showingCurrentTarget() = startReadinessDialog === dialog && dialog.isShowing && !isDestroyed && loggedIn &&
+            currentPage == "直播" && epoch == liveViewEpoch && deviceId == localId && currentTarget() == target
+
+        fun sameAccount(): Boolean = api.origin == origin && api.user?.let {
+            it.text("id") == userId && it.text("workspace_id") == workspaceId
+        } == true
+
+        fun isCurrent() = showingCurrentTarget() && sameAccount() &&
+            (onConfirm == null || stopVersion == PlaybackStatus.stopVersion.get())
+
+        fun paintLocal() {
+            local.removeAllViews()
+            local.heading("本机检查", 16)
+            if (api.installationRevoked) local.description(INSTALLATION_REVOKED_MESSAGE).setTextColor(ERROR)
+            if (target.attended) {
+                local.description(if (verifiedUsb()) "USB 回送 · 已通过" else "USB 回送 · 请在设备页完成麦克风回送测试。")
+                local.description(if (PlaybackStatus.connected) "设备通道 · 已连接" else "设备通道 · 请在设备页连接。")
+            } else local.description("影子观察无需 USB 回送或设备通道。")
+        }
+
+        dialog.setOnDismissListener { if (startReadinessDialog === dialog) startReadinessDialog = null }
+        dialog.setOnShowListener {
+            val refresh = dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
+            val start = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            fun load() {
+                if (!isCurrent()) {
+                    dialog.dismiss()
+                    return
+                }
+                refresh.isEnabled = false
+                if (onConfirm != null) start.isEnabled = false
+                feedback.visibility = View.GONE
+                paintLocal()
+                remote.removeAllViews()
+                remote.description("正在读取服务端检查…")
+                commentJobs.execute {
+                    val result = runCatching { api.call("GET", path).data }
+                    main.post {
+                        val error = result.exceptionOrNull()
+                        if (showingCurrentTarget() && (sameAccount() || api.user == null) && error is ApiError &&
+                            (error.status == 401 || error.status == 403 && !api.hasCredentials)) {
+                            dialog.dismiss()
+                            handleError(error)
+                            render()
+                            return@post
+                        }
+                        if (!isCurrent()) {
+                            if (dialog.isShowing) dialog.dismiss()
+                            return@post
+                        }
+                        refresh.isEnabled = true
+                        if (onConfirm != null) start.isEnabled = true
+                        paintLocal()
+                        remote.removeAllViews()
+                        remote.heading("服务端检查", 16)
+                        val snapshot = result.getOrNull()?.takeIf {
+                            it.text("room_id") == target.roomId && it.text("mode") == target.mode
+                        }
+                        val time = snapshot?.text("as_of")?.let(::diagnosticTime)
+                        val checks = snapshot?.optJSONObject("checks")
+                        val lines = checks?.let { liveStartReadinessLines(it::text) }
+                        if (time != null && lines != null) {
+                            lines.forEach { remote.description(it) }
+                            remote.description("读取时间  $time")
+                        } else {
+                            remote.description("暂时无法读取开播检查。旧版服务可能不提供该接口，可刷新后重试。")
+                                .setTextColor(ERROR)
+                        }
+                        if (onConfirm != null) {
+                            val knownFixture = time != null && lines != null && checks?.text("source") == "fixture"
+                            remote.description(if (knownFixture) "确认后进入本地联调。" else
+                                "请先在抖音确认所选房间已开播。确认后，服务端仍会在启动助播时校验房间和设备。")
+                        }
+                    }
+                }
+            }
+            if (onConfirm != null) start.setOnClickListener {
+                if (!isCurrent()) {
+                    dialog.dismiss()
+                    return@setOnClickListener
+                }
+                val problem = when {
+                    busy -> "请等待当前操作完成后重试。"
+                    pendingTransfer != null -> "请先核对上次换机结果。"
+                    api.installationRevoked -> INSTALLATION_REVOKED_MESSAGE
+                    else -> startDeviceProblem(target.attended)
+                }
+                if (problem != null) {
+                    paintLocal()
+                    feedback.text = problem
+                    feedback.visibility = View.VISIBLE
+                    return@setOnClickListener
+                }
+                dialog.dismiss()
+                onConfirm()
+            }
+            refresh.setOnClickListener { load() }
+            load()
+        }
+        startReadinessDialog = dialog
+        dialog.show()
     }
 
     private fun showAudioReadiness(roomId: String, roomLabel: String, roomIsCurrent: () -> Boolean) {
@@ -1958,6 +2124,11 @@ class MainActivity : Activity() {
 
     private fun verifiedUsb(): Boolean = VerifiedRoute.matches(usb.route())
 
+    private fun startDeviceProblem(attended: Boolean): String? {
+        val connected = deviceId.isNotEmpty() && PlaybackStatus.connected
+        return liveStartDeviceProblem(attended, connected, attended && connected && verifiedUsb())
+    }
+
     private fun showRevokedInstallation(): Boolean {
         if (!api.installationRevoked) return false
         render()
@@ -2036,6 +2207,7 @@ class MainActivity : Activity() {
     private fun signOut() {
         diagnosticDialog?.dismiss()
         audioReadinessDialog?.dismiss()
+        startReadinessDialog?.dismiss()
         roomDialog?.dismiss()
         transferDialog?.dismiss()
         loggedIn = false

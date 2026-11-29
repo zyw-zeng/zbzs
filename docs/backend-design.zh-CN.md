@@ -271,6 +271,8 @@ Web 和 Android 商户可按房间读取音频准备快照。已发布数按当�
 
 Android 正式版由发布方在构建时配置 HTTPS 根地址，商户只输入账号和密码。保存的会话来源须与正式版地址一致才能续期。调试版可在登录页指定联调地址，离线 USB 自检在两种版本上均可使用。
 
+Android「开播检查」针对当前所选房间和模式，显示本机 USB 回送测试、设备通道以及服务端的授权、评论源配置、worker、语音及讲解状态。首次启动把同一份检查放进开播确认。读取失败时明确提示快照不可用，确认开播仍由现有接口核验授权、设备及模式。真实抖音场次由 worker 在开场时核对，独立观众端按现场步骤确认收音。
+
 ```json
 {
   "v": 1,
@@ -411,6 +413,7 @@ P50、P95 采用最近秩法。把有效时延从小到大排序，分别读取�
 | `GET /app/installations` | 商户 Web 和 Android 按 `limit`、`cursor` 查看本人及当前工作区的设备。每项返回服务端设备 ID、名称、登记时间、停用时间、`online`／`offline`／`revoked` 状态及 USB 就绪。分页返回 `next_cursor` 和 `as_of` |
 | `POST /app/installations/{id}/revoke` | 商户携带幂等键与 `reason` 停用本人安装。返回停用后的设备。现有设备令牌失效，重新登记相同安装或申请令牌返回 `403 installation_revoked` |
 | `POST /app/installations/{id}/token` | Android 用仍有效的商户会话为该安装实例取得或续领设备短期令牌。校验安装归属、状态和凭据版本，响应不可缓存 |
+| `GET /app/rooms/{room_id}/start-readiness` | Android 读取开播准备状态。提交 `mode=shadow` 或 `attended`、可选的本机 `device_id` 和 `narration_enabled`。仅查询本人工作区房间、本人安装和配置状态，外部资源 ID 返回 `404`。响应包含 `room_id`、模式、UTC `as_of` 和 `checks`，不可缓存 |
 | `POST /app/sessions`、`GET /app/sessions/{id}`、`GET /app/sessions/current?device_id=…` | Android 创建准备中的场次或读取状态。创建指定授权 `room_id`、登记 `device_id` 和允许的 `mode`。读取返回场次数据及 `playback` 快照，当前设备没有占用中的场次时 `current` 返回空 |
 | `GET /app/sessions/transferable?device_id=…` | Android 读取同账户、同工作区可接手的值守场次。仅返回与目标安装不同、已开场且当前房间仍允许播报的运行或暂停场次 |
 | `POST /app/sessions/{id}/device-transfer` | Android 提交备用机 `device_id`、当前 `expected_generation` 和幂等键。成功返回同一场次的新代次、已暂停状态和 `transfer_ready_at`。旧控制会话收到 `409 session_controller_changed`，备用机过早恢复返回 `409 device_transfer_wait` |
@@ -418,6 +421,8 @@ P50、P95 采用最近秩法。把有效时延从小到大排序，分别读取�
 | `GET /app/sessions/{id}/diagnostics` | Android 查看本工作区场次的来源、设备及最近 5 条评论到播报的时间线。Web 商户和管理员在各自场次明细中读取同一快照 |
 | `GET /reports/playback-latency`、`GET /admin/analytics/playback-latency` | 查询回复送音时延。返回 `as_of`、`window_start`、`window_end`、按 `source` 分组的 `items` 及有任务的 `days`。每组含 `reply_tasks`、`sample_count`、`expired_without_play_count`、`p50_ms` 和 `p95_ms`。单场诊断中的 `reply_latency` 使用同一结构 |
 | `POST /app/sessions/{id}/controls` | Android 发送 `start`、`pause`、`resume`、`takeover`、`stop`、`narration_on` 或 `narration_off`，校验状态与 `expected_generation`。仅值守场次可在创建时设置 `narration_enabled`，或在已启动的场次切换讲解。`start`、`stop` 异步返回 `202`。抖音开停播由授权开播端负责 |
+
+开播检查中的 `room_authorization` 表示房间当前许可，`source` 表示配置类型，`timestamp` 表示值守所需来源时间配置。`worker`、`tts` 使用新鲜的进程心跳，`voice` 核对本工作区启用的默认音色，`device` 核对安装与最新 USB 上报，`narration` 核对选中的开场讲解是否已发布。影子模式或本地联调不适用的项目返回 `not_required` 或 `not_requested`。本地联调开启讲解时仍检查默认音色。请求只读取本机配置和数据库，现场评论与观众听音另行验证。
 | `WSS /devices/stream` | 完整路径为 `/api/v1/live/devices/stream`。设备令牌建连，传输播放、取消、租约及 ACK。详细消息见第 8 节 |
 | `GET /devices/media/{id}?task_id=…` | 设备凭令牌下载任务对应的私有音频。下载前核对设备、工作区、有效租约、任务代次和期限 |
 

@@ -556,6 +556,7 @@ def configure_runtime(app: FastAPI) -> None:
     from .pipeline import pipeline_router
     from .runtime_reports import reports_router
     from .runtime_stream import stream_router
+    from .start_readiness import start_readiness_router
 
     app.state.runtime_fixture = bool(app.state.settings.dev_mode and app.state.settings.fixture_source)
     app.state.runtime_source = SourceConfig.from_env()
@@ -566,6 +567,7 @@ def configure_runtime(app: FastAPI) -> None:
     app.include_router(reports_router, prefix="/api/v1/live")
     app.include_router(operations_router, prefix="/api/v1/live")
     app.include_router(pipeline_router, prefix="/api/v1/live")
+    app.include_router(start_readiness_router, prefix="/api/v1/live")
     web = Path(__file__).resolve().parents[2] / "web"
     if (web / "index.html").is_file():
         app.mount("/", StaticFiles(directory=web, html=True), name="web")
