@@ -20,7 +20,8 @@ from sqlalchemy.orm import Session
 from .contracts import ApiError, success
 from .db import get_db
 from .models import (
-    AuditEvent, Installation, Room, RoomGrant, User, Workspace, WorkspaceSettings, active_room_grant_filter, get_active_room_grant,
+    AuditEvent, AuthSession, Installation, Room, RoomGrant, User, Workspace, WorkspaceSettings,
+    active_room_grant_filter, get_active_room_grant,
 )
 from .narration_runtime import (
     NARRATION_ORIGIN, current_task_content, default_voice_is_enabled, disable_narration, enable_narration, enabled_voice,
@@ -394,7 +395,8 @@ def transfer_session_device(session_id: str, payload: DeviceTransfer, request: R
 @router.post("/app/sessions/{session_id}/controls")
 def control_session(session_id: str, payload: Control, request: Request, db: Db, actor: Android, key: Key):
     operation = "session:" + session_id
-    starting = payload.action in {"start", "resume"}
+    action = payload.action
+    starting = action in {"start", "resume"}
     actor = lock_scene_writer(db, actor, request, lock_workspace=starting)
     device = None
     if starting:
@@ -404,17 +406,35 @@ def control_session(session_id: str, payload: Control, request: Request, db: Db,
     row = session_for(db, actor, session_id, lock=True)
     if row.user_id != actor.user_id:
         raise ApiError(403, "session_control_forbidden", "该场次由其他成员控制。")
-    if row.transfer_ready_at and row.controller_session_id != actor.session_id:
-        raise ApiError(409, "session_controller_changed", "场次已转移，请使用接管设备控制。")
+    now = datetime.now(UTC)
+    transferred_control_mismatch = row.transfer_ready_at is not None and row.controller_session_id != actor.session_id
+    if transferred_control_mismatch:
+        controller_changed = ApiError(409, "session_controller_changed", "场次已转移，请使用接管设备控制。")
+        if row.status not in {"paused", "stopping", "ended"}:
+            raise controller_changed
+        previous = db.get(AuthSession, row.controller_session_id)
+        if previous is not None and previous.revoked_at is None and utc(previous.expires_at) > now:
+            raise controller_changed
+        if action != "stop":
+            if row.status == "paused":
+                raise ApiError(409, "session_controller_expired",
+                               "原场次的控制登录已失效。请先结束助播，再准备并手动启动新场次。")
+            raise controller_changed
+        # An end-only retry belongs to the login that made it. Keep the original controller on the scene.
+        operation = f"transferred_end:{row.id}:{actor.session_id}"
     record, digest = prior_request(db, actor, operation, key, payload)
     if record:
-        return success(request, session_view(row), status=202 if payload.action in {"start", "stop"} else 200)
-    now = datetime.now(UTC)
+        return success(request, session_view(row), status=202 if action in {"start", "stop"} else 200)
+    if transferred_control_mismatch:
+        if row.status != "paused":
+            raise controller_changed
+        if transfer_protection_active(row, now):
+            raise ApiError(409, "device_transfer_wait", "旧设备播放租约仍在等待结束。",
+                           {"transfer_ready_at": stamp(row.transfer_ready_at)})
     expire_active(db, row, now)
     if row.generation != payload.expected_generation:
         db.commit()
         raise ApiError(409, "generation_conflict", "场次代次已更新。", {"current_generation": row.generation})
-    action = payload.action
     if action in {"start", "resume"}:
         if not device:
             raise ApiError(404, "room_or_device_not_found", "房间或设备不存在。")

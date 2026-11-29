@@ -9,7 +9,7 @@ from app import worker
 from app.config import Settings
 from app.db import reserve_sqlite_writer, utc_now
 from app.main import create_app
-from app.models import AuditEvent
+from app.models import AuditEvent, AuthSession
 from app.runtime_models import DeviceSignal, LiveSession, PlaybackTask
 from test_runtime import PREFIX, data, login, send
 from test_worker import PLATFORM_SESSION_ID, candidate, provision, real_source_client
@@ -198,6 +198,110 @@ def test_same_scene_transfer_fences_old_device_and_preserves_delivery_history(tr
             reserve_sqlite_writer(db)
             db.get(LiveSession, session_id).transfer_ready_at = utc_now() - timedelta(seconds=1)
         assert data(send(client, "GET", path, old_android))["status"] == "ended"
+
+
+@pytest.mark.parametrize("controller_loss", ["expired", "revoked"])
+def test_fresh_login_can_only_end_paused_transfer_after_controller_loss(transfer_client, controller_loss):
+    client = transfer_client
+    admin = login(client, "platform-admin", "local-transfer-admin-only", "web")
+    owner = data(send(client, "POST", "/admin/users", admin, {
+        "username": "transfer-recovery", "workspace_name": "接手后登录联调", "valid_until": "2099-12-31",
+    }), 201)
+    web = login(client, owner["username"], owner["initial_password"], "web")
+    old = login(client, owner["username"], owner["initial_password"], "android")
+    backup = login(client, owner["username"], owner["initial_password"], "android")
+    old_id, _ = register(client, old, "原设备")
+    installation = {"installation_id": str(uuid4()), "label": "备用设备"}
+    backup_id = data(send(client, "POST", "/app/installations", backup, installation), 201)["id"]
+    room_id = data(send(client, "POST", "/rooms", web, {"room_key": "demo-room", "label": "测试房间"}), 201)["id"]
+    question = "杯子可以折叠吗？"
+    draft = send(client, "POST", "/faq", web, {"room_id": room_id, "question": question, "answer": "可以。"})
+    faq_id = data(draft, 201)["id"]
+    data(send(client, "POST", f"/faq/{faq_id}/publish", web, etag=draft.headers["ETag"]))
+
+    created = data(send(client, "POST", "/app/sessions", old, {
+        "room_id": room_id, "device_id": old_id, "mode": "attended",
+    }), 201)
+    path = f"/app/sessions/{created['id']}"
+    controls = path + "/controls"
+    sessions = client.app.state.session_factory
+    with sessions.begin() as db:
+        scene = db.get(LiveSession, created["id"])
+        for device_id in (old_id, backup_id):
+            db.add(DeviceSignal(device_id=device_id, workspace_id=scene.workspace_id, connection_id=str(uuid4()),
+                                seen_at=utc_now(), usb_ready=True, route="USB"))
+    started = data(send(client, "POST", controls, old, {
+        "action": "start", "expected_generation": created["generation"],
+    }), 202)
+    comment = data(send(client, "POST", path + "/fixture-comments", old, {"text": question}))
+    assert comment["task_id"] is not None
+    with sessions.begin() as db:
+        db.get(DeviceSignal, backup_id).seen_at = utc_now()
+    moved = data(send(client, "POST", path + "/device-transfer", backup, {
+        "device_id": backup_id, "expected_generation": started["generation"],
+    }))
+    assert moved["status"] == "paused"
+    generation = moved["generation"]
+    stop = {"action": "stop", "expected_generation": generation}
+    resume = {"action": "resume", "expected_generation": generation}
+    for action in (stop, resume):
+        denied = send(client, "POST", controls, old, action)
+        assert denied.status_code == 409 and denied.json()["error"]["code"] == "session_controller_changed"
+
+    with sessions.begin() as db:
+        scene = db.get(LiveSession, created["id"])
+        scene.transfer_ready_at = utc_now() + timedelta(hours=1)
+        controller_id = scene.controller_session_id
+        controller = db.get(AuthSession, controller_id)
+        if controller_loss == "revoked":
+            controller.revoked_at = utc_now()
+        else:
+            controller.expires_at = utc_now() - timedelta(seconds=1)
+        assert db.get(PlaybackTask, comment["task_id"]).status == "stopped"
+
+    fresh = login(client, owner["username"], owner["initial_password"], "android")
+    assert data(send(client, "POST", "/app/installations", fresh, installation))["id"] == backup_id
+    current_path = f"/app/sessions/current?device_id={backup_id}"
+    restored = data(send(client, "GET", current_path, fresh))
+    assert restored["id"] == created["id"] and restored["status"] == "paused"
+    rejected_resume = send(client, "POST", controls, fresh, resume)
+    assert rejected_resume.status_code == 409
+    assert rejected_resume.json()["error"]["code"] == "session_controller_expired"
+    early_stop = send(client, "POST", controls, fresh, stop)
+    assert early_stop.status_code == 409 and early_stop.json()["error"]["code"] == "device_transfer_wait"
+
+    with sessions.begin() as db:
+        db.get(LiveSession, created["id"]).transfer_ready_at = utc_now() - timedelta(seconds=1)
+    denied_resume = send(client, "POST", controls, fresh, resume)
+    assert denied_resume.status_code == 409 and denied_resume.json()["error"]["code"] == "session_controller_expired"
+    stale_stop = send(client, "POST", controls, fresh, {**stop, "expected_generation": generation - 1})
+    assert stale_stop.status_code == 409 and stale_stop.json()["error"]["code"] == "generation_conflict"
+    assert data(send(client, "GET", current_path, fresh))["status"] == "paused"
+    ended = data(send(client, "POST", controls, fresh, stop, key="end-only-recovery"), 202)
+    assert ended["id"] == created["id"] and ended["status"] == "ended"
+    assert ended["generation"] == generation + 1 and ended["status_reason_code"] == "user_stopped"
+    assert data(send(client, "GET", current_path, fresh)) is None
+    assert data(send(client, "POST", controls, fresh, stop, key="end-only-recovery"), 202) == ended
+    different = send(client, "POST", controls, fresh, {**stop, "expected_generation": generation + 1}, key="end-only-recovery")
+    assert different.status_code == 409 and different.json()["error"]["code"] == "idempotency_conflict"
+    wrong_replay = send(client, "POST", controls, old, stop, key="end-only-recovery")
+    assert wrong_replay.status_code == 409 and wrong_replay.json()["error"]["code"] == "session_controller_changed"
+    with sessions.begin() as db:
+        scene = db.get(LiveSession, created["id"])
+        assert scene.controller_session_id == controller_id and scene.lease_id is None and scene.ended_at is not None
+        task = db.get(PlaybackTask, comment["task_id"])
+        assert task.generation == started["generation"] and task.status == "stopped"
+        db.get(DeviceSignal, backup_id).seen_at = utc_now()
+
+    new_scene = data(send(client, "POST", "/app/sessions", fresh, {
+        "room_id": room_id, "device_id": backup_id, "mode": "attended",
+    }), 201)
+    assert new_scene["id"] != created["id"] and new_scene["status"] == "ready"
+    new_started = data(send(client, "POST", f"/app/sessions/{new_scene['id']}/controls", fresh, {
+        "action": "start", "expected_generation": new_scene["generation"],
+    }), 202)
+    assert new_started["status"] == "active"
+    assert data(send(client, "GET", path, fresh))["status"] == "ended"
 
 
 def test_device_transfer_rechecks_original_platform_scene_and_discards_old_source(real_source_client):
