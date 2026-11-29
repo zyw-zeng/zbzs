@@ -1,0 +1,338 @@
+package cn.zbzs.liveassistant
+
+import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioRecord
+import android.media.AudioRouting
+import android.media.AudioTrack
+import android.media.MediaRecorder
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
+import kotlin.math.PI
+import kotlin.math.roundToInt
+import kotlin.math.sin
+
+internal data class UsbRoute(val output: AudioDeviceInfo?, val input: AudioDeviceInfo?) {
+    val label get() = output?.productName?.toString().orEmpty()
+}
+
+internal object VerifiedRoute {
+    @Volatile private var pair: Pair<Int, Int>? = null
+
+    fun remember(route: UsbRoute) {
+        val output = route.output ?: return
+        val input = route.input ?: return
+        pair = output.id to input.id
+    }
+
+    fun matches(route: UsbRoute): Boolean {
+        val output = route.output ?: return false
+        val input = route.input ?: return false
+        return pair == (output.id to input.id)
+    }
+}
+
+internal class UsbAudio(context: Context) {
+    private val manager = context.getSystemService(AudioManager::class.java)
+    private val routeLock = Any()
+    private var activeTrack: AudioTrack? = null
+
+    fun route(): UsbRoute {
+        val outputs = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).filter(::isUsb)
+        val inputs = manager.getDevices(AudioManager.GET_DEVICES_INPUTS).filter(::isUsb)
+        if (Build.VERSION.SDK_INT >= 28) {
+            for (output in outputs) {
+                val input = inputs.firstOrNull { output.address.isNotEmpty() && output.address == it.address }
+                if (input != null) return UsbRoute(output, input)
+            }
+        }
+        return UsbRoute(outputs.firstOrNull(), if (outputs.size <= 1) inputs.singleOrNull() else null)
+    }
+
+    fun observe(update: () -> Unit): AudioDeviceCallback {
+        val callback = object : AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
+                if (addedDevices.any(::isUsb)) update()
+            }
+
+            override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+                if (removedDevices.any(::isUsb)) update()
+            }
+        }
+        manager.registerAudioDeviceCallback(callback, Handler(Looper.getMainLooper()))
+        return callback
+    }
+
+    fun forget(callback: AudioDeviceCallback) {
+        manager.unregisterAudioDeviceCallback(callback)
+    }
+
+    fun stop() = synchronized(routeLock) {
+        activeTrack?.let {
+            runCatching { it.pause() }
+            runCatching { it.flush() }
+        }
+    }
+
+    @Synchronized
+    fun play(pcm: Pcm, stillValid: () -> Boolean, beforeSound: () -> Unit = {}, onPlaying: () -> Unit = {}) {
+        val output = route().output ?: throw IOException("未发现 USB 音频输出")
+        val mask = if (pcm.channels == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
+        val minimum = AudioTrack.getMinBufferSize(pcm.sampleRate, mask, AudioFormat.ENCODING_PCM_16BIT)
+        if (minimum <= 0) throw IOException("系统不支持此语音格式")
+        val track = AudioTrack.Builder()
+            .setAudioAttributes(AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+            .setAudioFormat(AudioFormat.Builder()
+                .setSampleRate(pcm.sampleRate).setChannelMask(mask)
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
+            .setBufferSizeInBytes(minimum)
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .build()
+        var routingChanged: AudioRouting.OnRoutingChangedListener? = null
+        var timeout = 0L
+        fun verifyValid() {
+            if (!stillValid()) throw IOException("送音已停止")
+        }
+        try {
+            synchronized(routeLock) {
+                verifyValid()
+                if (track.state != AudioTrack.STATE_INITIALIZED || !track.setPreferredDevice(output)) {
+                    throw IOException("无法选定 USB 音频设备")
+                }
+                activeTrack = track
+                track.play()
+            }
+            val silence = ByteArray(pcm.sampleRate * pcm.channels * 2 / 50)
+            val routeDeadline = SystemClock.elapsedRealtime() + 750
+            var silenceWritten = 0
+            while (track.routedDevice?.id != output.id) {
+                verifyValid()
+                if (SystemClock.elapsedRealtime() >= routeDeadline) throw IOException("当前播放未路由到 USB")
+                val count = track.write(silence, 0, silence.size, AudioTrack.WRITE_NON_BLOCKING)
+                if (count < 0) throw IOException("无法验证 USB 输出路由")
+                silenceWritten += count
+                Thread.sleep(10)
+            }
+            routingChanged = AudioRouting.OnRoutingChangedListener {
+                if (track.routedDevice?.id != output.id) synchronized(routeLock) {
+                    if (activeTrack === track) stop()
+                }
+            }
+            track.addOnRoutingChangedListener(routingChanged, Handler(Looper.getMainLooper()))
+            fun verifyRoute() {
+                verifyValid()
+                if (track.routedDevice?.id != output.id ||
+                    track.playState != AudioTrack.PLAYSTATE_PLAYING
+                ) throw IOException("USB 路由已切换，送音已停止")
+                if (SystemClock.elapsedRealtime() > timeout) throw IOException("USB 送音超时")
+            }
+            val frameBytes = pcm.channels * 2
+            val chunkSize = pcm.sampleRate / 100 * frameBytes
+            timeout = SystemClock.elapsedRealtime() + 2000 + pcm.bytes.size.toLong() * 1000 / frameBytes / pcm.sampleRate
+            verifyRoute()
+            beforeSound()
+            var offset = 0
+            while (offset < pcm.bytes.size) {
+                verifyRoute()
+                val count = track.write(pcm.bytes, offset,
+                    minOf(chunkSize, pcm.bytes.size - offset), AudioTrack.WRITE_NON_BLOCKING)
+                if (count < 0) throw IOException("USB 写入失败（$count）")
+                if (count == 0) {
+                    Thread.sleep(5)
+                } else {
+                    if (offset == 0) onPlaying()
+                    offset += count
+                }
+            }
+            val lastFrame = (silenceWritten + pcm.bytes.size) / frameBytes
+            while (track.playbackHeadPosition < lastFrame) {
+                verifyRoute()
+                Thread.sleep(5)
+            }
+            verifyRoute()
+        } finally {
+            synchronized(routeLock) {
+                routingChanged?.let { track.removeOnRoutingChangedListener(it) }
+                if (activeTrack === track) {
+                    stop()
+                    activeTrack = null
+                }
+                track.release()
+            }
+        }
+    }
+
+    fun verifyLoopback(stillValid: () -> Boolean) {
+        val selected = route()
+        val input = selected.input ?: throw IOException("未检测到 USB 麦克风")
+        if (selected.output == null) throw IOException("未检测到 USB 音频输出")
+        val rate = 48000
+        val bytes = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        if (bytes <= 0) throw IOException("USB 麦克风录音格式不可用")
+        val record = AudioRecord.Builder()
+            .setAudioSource(MediaRecorder.AudioSource.MIC)
+            .setAudioFormat(AudioFormat.Builder().setSampleRate(rate)
+                .setChannelMask(AudioFormat.CHANNEL_IN_MONO).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
+            .setBufferSizeInBytes(maxOf(bytes, rate / 5))
+            .build()
+        val samples = ShortArray(rate * 3)
+        val capture = FutureTask {
+            var position = 0
+            val until = SystemClock.elapsedRealtime() + 3500
+            while (stillValid() && position < samples.size && SystemClock.elapsedRealtime() < until) {
+                val count = record.read(samples, position, samples.size - position, AudioRecord.READ_NON_BLOCKING)
+                if (count < 0) throw IOException("USB 麦克风录音失败")
+                if (count == 0) Thread.sleep(10) else position += count
+            }
+            if (record.routedDevice?.id != input.id) throw IOException("录音未使用 USB 麦克风")
+            position
+        }
+        try {
+            if (record.state != AudioRecord.STATE_INITIALIZED || !record.setPreferredDevice(input)) {
+                throw IOException("无法选定 USB 麦克风")
+            }
+            record.startRecording()
+            if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) throw IOException("无法开始 USB 录音")
+            Thread(capture, "usb-loopback-record").start()
+            play(Pcm.testTone(), { stillValid() && !capture.isCancelled })
+            if (!stillValid()) throw IOException("回送测试已取消")
+            val count = try {
+                capture.get(4, TimeUnit.SECONDS)
+            } catch (error: ExecutionException) {
+                throw IOException(error.cause?.message ?: "USB 麦克风录音失败", error.cause)
+            }
+            if (!Pcm.containsTestTone(samples, count)) throw IOException("USB 麦克风未收到测试信号")
+            if (route().input?.id != input.id || route().output?.id != selected.output.id) {
+                throw IOException("测试期间 USB 路由已更换")
+            }
+            VerifiedRoute.remember(selected)
+        } finally {
+            capture.cancel(true)
+            runCatching(record::stop)
+            record.release()
+        }
+    }
+
+    private fun isUsb(device: AudioDeviceInfo) = device.type in setOf(
+        AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_ACCESSORY
+    )
+}
+
+internal data class Pcm(val bytes: ByteArray, val sampleRate: Int, val channels: Int) {
+    fun forUsb(): Pcm {
+        if (sampleRate == 48000 && channels == 2) return this
+        val inputFrameSize = channels * 2
+        val inputFrames = bytes.size / inputFrameSize
+        val outputFrames = maxOf(1, (inputFrames.toLong() * 48000 / sampleRate).toInt())
+        val source = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        val output = ByteBuffer.allocate(outputFrames * 4).order(ByteOrder.LITTLE_ENDIAN)
+        repeat(outputFrames) { index ->
+            val position = index.toLong() * sampleRate
+            val current = (position / 48000).toInt()
+            val following = minOf(current + 1, inputFrames - 1)
+            val fraction = (position % 48000).toInt()
+            repeat(2) { channel ->
+                val sampleOffset = if (channels == 1) 0 else 2 * channel
+                val currentSample = source.getShort(current * inputFrameSize + sampleOffset).toInt()
+                val followingSample = source.getShort(following * inputFrameSize + sampleOffset).toInt()
+                output.putShort(((currentSample * (48000 - fraction) + followingSample * fraction) / 48000).toShort())
+            }
+        }
+        return Pcm(output.array(), 48000, 2)
+    }
+
+    companion object {
+        fun fromWav(wav: ByteArray): Pcm {
+            if (wav.size < 44) throw IOException("WAV 数据过短")
+            val data = ByteBuffer.wrap(wav).order(ByteOrder.LITTLE_ENDIAN)
+            fun code(offset: Int) = String(wav, offset, 4, Charsets.US_ASCII)
+            if (code(0) != "RIFF" || code(8) != "WAVE") throw IOException("音频必须使用 PCM WAV")
+
+            var sampleRate = 0
+            var channels = 0
+            var start = 0
+            var size = 0
+            var offset = 12
+            while (offset <= wav.size - 8) {
+                val length = data.getInt(offset + 4)
+                val body = offset + 8
+                if (length < 0 || length > wav.size - body) throw IOException("WAV 数据段长度有误")
+                when (code(offset)) {
+                    "fmt " -> {
+                        if (length < 16 || data.getShort(body).toInt() != 1 ||
+                            data.getShort(body + 14).toInt() != 16
+                        ) throw IOException("只支持 16 位线性 PCM WAV")
+                        channels = data.getShort(body + 2).toInt()
+                        sampleRate = data.getInt(body + 4)
+                    }
+                    "data" -> if (start == 0) {
+                        start = body
+                        size = length
+                    }
+                }
+                if (sampleRate != 0 && start != 0) break
+                offset = body + length + (length and 1)
+            }
+            if (sampleRate !in 8000..96000 || channels !in 1..2 ||
+                size <= 0 || size % (channels * 2) != 0
+            ) throw IOException("WAV 采样率、声道或数据长度有误")
+            return Pcm(wav.copyOfRange(start, start + size), sampleRate, channels)
+        }
+
+        fun testTone(): Pcm {
+            val sampleRate = 48000
+            val samples = sampleRate * 2
+            val bytes = ByteBuffer.allocate(samples * 4).order(ByteOrder.LITTLE_ENDIAN)
+            repeat(samples) { sample ->
+                val withinBurst = sample % (sampleRate / 2)
+                val level = when {
+                    withinBurst < 240 -> withinBurst / 240.0
+                    withinBurst < 14160 -> 1.0
+                    withinBurst < 14400 -> (14400 - withinBurst) / 240.0
+                    else -> 0.0
+                }
+                val value = (level * 4800 * sin(2 * PI * 660 * sample / sampleRate)).roundToInt().toShort()
+                bytes.putShort(value)
+                bytes.putShort(value)
+            }
+            return Pcm(bytes.array(), sampleRate, 2)
+        }
+
+        fun containsTestTone(samples: ShortArray, count: Int): Boolean {
+            val step = 2 * PI * 660 / 48000
+            val size = 4800
+            val sinWave = DoubleArray(size) { sin(step * it) }
+            val cosWave = DoubleArray(size) { sin(step * it + PI / 2) }
+            var matches = 0
+            for (start in 0..count - size step size) {
+                var sinSum = 0.0
+                var cosSum = 0.0
+                var energy = 0.0
+                for (offset in 0 until size) {
+                    val sample = samples[start + offset].toDouble()
+                    sinSum += sample * sinWave[offset]
+                    cosSum += sample * cosWave[offset]
+                    energy += sample * sample
+                }
+                if (energy > 10000.0 * size && 2 * (sinSum * sinSum + cosSum * cosSum) > 0.5 * energy * size) {
+                    matches++
+                }
+            }
+            return matches >= 4
+        }
+    }
+}

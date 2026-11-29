@@ -1,0 +1,475 @@
+package cn.zbzs.liveassistant
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.media.AudioDeviceCallback
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.SystemClock
+import okhttp3.Call
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString.Companion.toByteString
+import org.json.JSONObject
+import java.io.IOException
+import java.time.Instant
+import java.util.UUID
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+
+internal object PlaybackStatus {
+    @Volatile var description = "设备通道未启动"
+    @Volatile var connected = false
+    @Volatile var running = false
+    @Volatile var armed = false
+    val stopVersion = AtomicInteger()
+}
+
+internal class PlaybackService : Service() {
+    private val main = Handler(Looper.getMainLooper())
+    private val work = Executors.newSingleThreadExecutor()
+    private val setup = Executors.newSingleThreadExecutor()
+    private lateinit var audio: UsbAudio
+    private var observer: AudioDeviceCallback? = null
+
+    private var device = ""
+    @Volatile private var token = ""
+    private var renewAt = Long.MAX_VALUE
+    private var renewal: DeviceCredential? = null
+    private var renewalFetching = false
+    @Volatile private var socket: WebSocket? = null
+    @Volatile private var lease: Lease? = null
+    @Volatile private var delivery: Delivery? = null
+    @Volatile private var mediaCall: Call? = null
+    @Volatile private var lastServerSignal = 0L
+    private var connecting = false
+    private var connectionAttempt = 0
+    private var lastSequence: Long? = null
+    @Volatile private var lastFinished = "尚无送音记录"
+    private val websocketClient by lazy { AppState.api.client.newBuilder().pingInterval(5, TimeUnit.SECONDS).build() }
+
+    private val heartbeat = object : Runnable {
+        override fun run() {
+            val current = socket
+            val now = SystemClock.elapsedRealtime()
+            when {
+                current == null -> connect()
+                (!PlaybackStatus.connected || lease != null) && lastServerSignal > 0 &&
+                    now - lastServerSignal > 4000 -> disconnected("设备通道超时")
+                PlaybackStatus.connected -> {
+                    val currentLease = lease
+                    if (currentLease != null && now >= currentLease.deadline) stopAudio("播放租约已到期")
+                    current.send(routeMessage("heartbeat").toString())
+                    if (now >= renewAt && !renewalFetching) requestRenewal(current)
+                }
+            }
+            main.postDelayed(this, 2000)
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        AppState.initialize(this)
+        audio = UsbAudio(this)
+        observer = audio.observe {
+            if (PlaybackStatus.armed && !VerifiedRoute.matches(audio.route())) stopAudio("USB 音频路由已更换")
+            socket?.takeIf { PlaybackStatus.connected }?.send(routeMessage("route_status").toString())
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_DISARM) {
+            stopAudio("已停止本机送音")
+            return START_NOT_STICKY
+        }
+        if (intent?.action == ACTION_STOP) {
+            PlaybackStatus.stopVersion.incrementAndGet()
+            stopAudio("已执行本机急停")
+            socket?.send(json("v" to 1, "type" to "route_status", "payload" to
+                json("usb_ready" to false, "route" to "local_stop")).toString())
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        val requested = intent?.getStringExtra("device").orEmpty()
+        if (requested.isEmpty()) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        if (PlaybackStatus.running && device != requested) disconnected("已切换安装实例")
+        device = requested
+        if (intent?.getIntExtra("armVersion", -1) == PlaybackStatus.stopVersion.get()) PlaybackStatus.armed = true
+        startForeground(NOTIFICATION_ID, notification())
+        PlaybackStatus.running = true
+        if (!PlaybackStatus.connected) PlaybackStatus.description = "正在连接设备通道"
+        main.removeCallbacks(heartbeat)
+        main.post(heartbeat)
+        return START_NOT_STICKY
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onDestroy() {
+        main.removeCallbacks(heartbeat)
+        disconnected("设备通道已关闭")
+        PlaybackStatus.running = false
+        observer?.let(audio::forget)
+        setup.shutdownNow()
+        work.shutdownNow()
+        super.onDestroy()
+    }
+
+    private fun connect() {
+        if (!PlaybackStatus.running || device.isEmpty() || connecting || socket != null) return
+        connecting = true
+        val attempt = ++connectionAttempt
+        val deviceId = device
+        setup.execute {
+            val result = runCatching { AppState.api.deviceCredential(deviceId) }
+            main.post {
+                if (!PlaybackStatus.running || attempt != connectionAttempt) return@post
+                connecting = false
+                result.onSuccess { credential ->
+                    acceptCredential(credential)
+                    val request = Request.Builder().url(AppState.api.url("devices/stream"))
+                        .header("Authorization", "Bearer ${credential.token}").build()
+                    lastServerSignal = SystemClock.elapsedRealtime()
+                    socket = websocketClient.newWebSocket(request, object : WebSocketListener() {
+                        override fun onOpen(webSocket: WebSocket, response: Response) {
+                            main.post {
+                                if (socket === webSocket) {
+                                    lastServerSignal = SystemClock.elapsedRealtime()
+                                    webSocket.send(routeMessage("hello").toString())
+                                }
+                            }
+                        }
+
+                        override fun onMessage(webSocket: WebSocket, text: String) {
+                            main.post {
+                                if (socket === webSocket) receive(text)
+                            }
+                        }
+
+                        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                            main.post {
+                                if (socket === webSocket) disconnected("服务端已关闭设备通道")
+                            }
+                        }
+
+                        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                            main.post {
+                                if (socket === webSocket) disconnected("设备通道连接失败")
+                            }
+                        }
+                    })
+                }.onFailure {
+                    PlaybackStatus.description = "获取设备凭据失败，可返回登录后重试"
+                    PlaybackStatus.armed = false
+                }
+            }
+        }
+    }
+
+    private fun requestRenewal(current: WebSocket) {
+        renewalFetching = true
+        renewal = null
+        val deviceId = device
+        setup.execute {
+            val result = runCatching { AppState.api.deviceCredential(deviceId) }
+            main.post {
+                if (socket !== current) return@post
+                renewalFetching = false
+                renewAt = SystemClock.elapsedRealtime() + 5000
+                result.onSuccess { credential ->
+                    renewal = credential
+                    current.send(json("v" to 1, "type" to "renew", "payload" to
+                        json("device_token" to credential.token)).toString())
+                }
+            }
+        }
+    }
+
+    private fun acceptCredential(credential: DeviceCredential) {
+        val ttl = minOf(credential.expiresIn, 86400) * 1000
+        token = credential.token
+        renewAt = SystemClock.elapsedRealtime() + ttl - minOf(60_000, maxOf(1000, ttl / 3))
+        renewal = null
+    }
+
+    private fun routeMessage(type: String): JSONObject {
+        val route = audio.route()
+        return json("v" to 1, "type" to type, "payload" to json(
+            "usb_ready" to VerifiedRoute.matches(route),
+            "route" to route.label.ifEmpty { "USB 未连接" }
+        ))
+    }
+
+    private fun receive(text: String) {
+        if (text.length > 16000) return
+        val event = runCatching { JSONObject(text) }.getOrNull() ?: return
+        if (event.optInt("v") != 1) return
+        when (event.text("type")) {
+            "renewed" -> renewal?.let(::acceptCredential)
+            "sync", "lease", "heartbeat_ack" -> {
+                val payload = event.optJSONObject("payload") ?: return
+                val time = parseTime(payload.text("server_time")) ?: return
+                lastServerSignal = SystemClock.elapsedRealtime()
+                PlaybackStatus.connected = true
+                if (event.text("type") == "sync") lastSequence = payload.optLong("last_seq", 0)
+                val leaseId = event.text("lease_id")
+                val sessionId = event.text("session_id")
+                val generation = event.optLong("generation", -1)
+                val remaining = payload.optLong("remaining_ms", 0L)
+                if (leaseId.isEmpty() || sessionId.isEmpty() || generation < 0 || remaining <= 350) {
+                    if (lease != null || delivery != null) stopAudio("播放权限已撤销")
+                    lease = null
+                } else {
+                    val previous = lease
+                    if (previous != null && (previous.id != leaseId || previous.generation != generation ||
+                            previous.session != sessionId)) stopAudio("播放代次已切换")
+                    lease = Lease(leaseId, sessionId, generation, lastServerSignal + minOf(remaining, 6000) - 350,
+                        time, lastServerSignal)
+                }
+                PlaybackStatus.description = if (PlaybackStatus.armed) "设备通道已连接 · $lastFinished"
+                    else "设备通道已连接 · 等待手动开始或恢复"
+            }
+            "cancel" -> {
+                val currentLease = lease
+                val eventSession = event.text("session_id")
+                val generation = event.optLong("generation", -1)
+                event.optJSONObject("payload")?.let { payload ->
+                    lastServerSignal = SystemClock.elapsedRealtime()
+                    lastSequence = payload.optLong("last_seq", lastSequence ?: 0)
+                }
+                if (currentLease != null && eventSession == currentLease.session && generation >= currentLease.generation) {
+                    stopAudio("服务端已取消送音")
+                    lease = null
+                }
+                if (eventSession.isNotEmpty() && generation >= 0 &&
+                    event.optJSONObject("payload")?.text("status") == "stopping") {
+                    socket?.send(json("v" to 1, "type" to "stop_ack", "session_id" to eventSession,
+                        "generation" to generation).toString())
+                }
+            }
+            "play" -> startDelivery(event)
+        }
+    }
+
+    private fun startDelivery(event: JSONObject) {
+        val currentLease = lease ?: return
+        val task = event.text("task_id")
+        val session = event.text("session_id")
+        val generation = event.optLong("generation", -1)
+        val payload = event.optJSONObject("payload") ?: return
+        val expiry = parseTime(event.text("expires_at")) ?: return
+        val sequence = event.optLong("seq", -1)
+        if (task.isEmpty() || session != currentLease.session ||
+            generation != currentLease.generation || event.text("lease_id") != currentLease.id ||
+            sequence < 0 || SystemClock.elapsedRealtime() >= currentLease.deadline) return
+        val prior = lastSequence
+        if (prior != null && sequence <= prior) return
+        if (prior != null && sequence != prior + 1) {
+            disconnected("任务顺序中断，设备需要重新同步后恢复")
+            return
+        }
+        lastSequence = sequence
+        val job = Delivery(task, currentLease, currentLease.elapsedAt + (expiry - currentLease.serverAt) - 350)
+        if (job.deadline <= SystemClock.elapsedRealtime()) {
+            acknowledge(job, "expired", "expired")
+            return
+        }
+        if (!PlaybackStatus.armed) {
+            acknowledge(job, "stopped", "locally_disarmed")
+            return
+        }
+        if (delivery != null) {
+            acknowledge(job, "failed", "device_busy")
+            return
+        }
+        if (hasStarted(job.taskId)) {
+            acknowledge(job, "stopped", "already_started")
+            return
+        }
+        delivery = job
+        acknowledge(job, "accepted")
+        work.execute {
+            try {
+                val pcm = loadAudio(job, payload)
+                if (!valid(job)) throw IOException("播放授权已过期")
+                audio.play(pcm, { valid(job) }, {
+                    if (!rememberStarted(job.taskId)) throw IOException("无法保存播放状态")
+                }) {
+                    acknowledge(job, "playing")
+                }
+                acknowledge(job, "completed")
+                lastFinished = "上条播放已送达本机 USB"
+            } catch (error: Exception) {
+                val expired = SystemClock.elapsedRealtime() >= job.deadline
+                val reason = when {
+                    job.stopped -> "stopped"
+                    expired -> "expired"
+                    else -> "failed"
+                }
+                acknowledge(job, reason, if (reason == "failed") "media_or_usb_error" else reason)
+                lastFinished = when (reason) {
+                    "stopped" -> "上条播放已停止"
+                    "expired" -> "上条播放已过期"
+                    else -> error.message ?: "上条播放失败"
+                }
+            } finally {
+                main.post {
+                    if (delivery === job) delivery = null
+                    if (PlaybackStatus.connected && PlaybackStatus.armed) {
+                        PlaybackStatus.description = "设备通道已连接 · $lastFinished"
+                    }
+                }
+            }
+        }
+    }
+
+    private fun loadAudio(job: Delivery, payload: JSONObject): Pcm {
+        val mediaId = payload.text("media_id")
+        val hash = payload.text("sha256")
+        val size = payload.optLong("size_bytes", -1)
+        val duration = payload.optLong("duration_ms", -1)
+        if (mediaId.isEmpty() || size !in 44L..4_000_000L || hash.length != 64 ||
+            duration !in 1..30_000 || payload.text("content_type") != "audio/wav"
+        ) throw IOException("服务器音频描述不完整")
+        val url = AppState.api.url("devices/media").newBuilder().addPathSegment(mediaId)
+            .addQueryParameter("task_id", job.taskId).build()
+        val request = Request.Builder().url(url).header("Authorization", "Bearer $token").build()
+        val call = AppState.api.client.newCall(request)
+        mediaCall = call
+        try {
+            if (!valid(job)) throw IOException("播放授权已过期")
+            val bytes = call.execute().use { response ->
+                if (!response.isSuccessful) throw IOException("语音下载失败（${response.code}）")
+                val source = response.body?.source() ?: throw IOException("服务器未返回音频")
+                if (source.request(size + 1)) throw IOException("服务器音频超出声明大小")
+                source.readByteArray()
+            }
+            if (bytes.size.toLong() != size || bytes.toByteString().sha256().hex() != hash.lowercase()) {
+                throw IOException("语音完整性校验失败")
+            }
+            val pcm = Pcm.fromWav(bytes)
+            if (pcm.bytes.size.toLong() * 1000L / (pcm.sampleRate * pcm.channels * 2) > 30_000) {
+                throw IOException("语音长度超出端侧播放上限")
+            }
+            return pcm.forUsb()
+        } finally {
+            mediaCall = null
+        }
+    }
+
+    private fun valid(job: Delivery): Boolean {
+        val current = lease ?: return false
+        val now = SystemClock.elapsedRealtime()
+        return PlaybackStatus.armed && PlaybackStatus.connected && !job.stopped && current.id == job.lease.id &&
+            current.session == job.lease.session && current.generation == job.lease.generation &&
+            now - lastServerSignal < 4000 && now < current.deadline && now < job.deadline
+    }
+
+    private fun acknowledge(job: Delivery, state: String, code: String? = null) {
+        socket?.send(json("v" to 1, "type" to "playback_ack",
+            "event_id" to UUID.randomUUID().toString(), "ack_seq" to job.ack.incrementAndGet(),
+            "session_id" to job.lease.session, "task_id" to job.taskId,
+            "generation" to job.lease.generation, "lease_id" to job.lease.id,
+            "payload" to json("status" to state).apply { code?.let { put("error_code", it) } }).toString())
+    }
+
+    private fun hasStarted(taskId: String): Boolean =
+        getSharedPreferences("playback", Context.MODE_PRIVATE).contains(taskId)
+
+    private fun rememberStarted(taskId: String): Boolean {
+        val prefs = getSharedPreferences("playback", Context.MODE_PRIVATE)
+        val now = System.currentTimeMillis()
+        val editor = prefs.edit()
+        prefs.all.forEach { (key, value) ->
+            if (value is Long && value < now - 86400000L) editor.remove(key)
+        }
+        return editor.putLong(taskId, now).commit()
+    }
+
+    private fun stopAudio(reason: String) {
+        PlaybackStatus.armed = false
+        PlaybackStatus.description = reason
+        delivery?.stopped = true
+        mediaCall?.cancel()
+        audio.stop()
+    }
+
+    private fun disconnected(reason: String) {
+        stopAudio(reason)
+        socket?.cancel()
+        socket = null
+        token = ""
+        renewAt = Long.MAX_VALUE
+        renewal = null
+        renewalFetching = false
+        lease = null
+        lastServerSignal = 0
+        lastSequence = null
+        connecting = false
+        connectionAttempt++
+        PlaybackStatus.connected = false
+    }
+
+    private fun notification(): Notification {
+        val channel = "usb_playback"
+        getSystemService(NotificationManager::class.java).createNotificationChannel(
+            NotificationChannel(channel, "直播送音", NotificationManager.IMPORTANCE_LOW))
+        val launch = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val stop = PendingIntent.getService(this, 1, Intent(this, PlaybackService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        return Notification.Builder(this, channel)
+            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setContentTitle("直播助手")
+            .setContentText("USB 音频设备通道已启动")
+            .setContentIntent(launch)
+            .setOngoing(true)
+            .addAction(Notification.Action.Builder(null, "本机急停", stop).build())
+            .build()
+    }
+
+    private data class Lease(val id: String, val session: String, val generation: Long,
+                             val deadline: Long, val serverAt: Long, val elapsedAt: Long)
+    private class Delivery(val taskId: String, val lease: Lease, val deadline: Long) {
+        val ack = AtomicInteger()
+        @Volatile var stopped = false
+    }
+
+    companion object {
+        private const val ACTION_STOP = "cn.zbzs.liveassistant.LOCAL_STOP"
+        private const val ACTION_DISARM = "cn.zbzs.liveassistant.DISARM"
+        private const val NOTIFICATION_ID = 11
+        private fun parseTime(value: String) = runCatching { Instant.parse(value).toEpochMilli() }.getOrNull()
+
+        fun start(context: Context, deviceId: String, armVersion: Int = -1) {
+            context.startForegroundService(Intent(context, PlaybackService::class.java)
+                .putExtra("device", deviceId).putExtra("armVersion", armVersion))
+        }
+
+        fun stop(context: Context) {
+            PlaybackStatus.stopVersion.incrementAndGet()
+            PlaybackStatus.armed = false
+            if (PlaybackStatus.running) context.startService(
+                Intent(context, PlaybackService::class.java).setAction(ACTION_STOP))
+        }
+
+        fun disarm(context: Context) {
+            PlaybackStatus.stopVersion.incrementAndGet()
+            PlaybackStatus.armed = false
+            if (PlaybackStatus.running) context.startService(
+                Intent(context, PlaybackService::class.java).setAction(ACTION_DISARM))
+        }
+    }
+}

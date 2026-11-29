@@ -1,0 +1,256 @@
+import { idempotencyKey } from './api.js';
+import { el, button, field, options, heading, panel, table, facts, empty, notice, errorArea, run, datetime, pill, showDialog, closeDialog, message, query } from './ui.js';
+
+function saveButton(label) { return el('button', { type: 'submit', class: 'btn btn-primary' }, label); }
+
+function showRoomForm(api, onCreated) {
+  const identifier = el('input', { required: true, maxlength: '100', spellcheck: 'false' });
+  const label = el('input', { required: true, maxlength: '100' });
+  const grant = el('input', { maxlength: '36', autocomplete: 'off' });
+  const submit = saveButton('添加直播间');
+  const error = errorArea();
+  const form = el('form', { class: 'form' }, field('直播间标识', identifier), field('显示名称', label),
+    field('授权引用（选填）', grant, '已有授权记录时可留空。'), error, submit);
+  let fingerprint, key;
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    run(submit, error, async () => {
+      const body = { room_key: identifier.value.trim(), label: label.value.trim(), authorization_ref: grant.value.trim() || undefined };
+      const next = JSON.stringify(body);
+      if (next !== fingerprint) { fingerprint = next; key = idempotencyKey(); }
+      await api('/rooms', { method: 'POST', body, headers: { 'Idempotency-Key': key } });
+      if (!form.closest('dialog')?.open) return;
+      closeDialog();
+      await onCreated();
+    });
+  });
+  showDialog('添加授权直播间', form);
+}
+
+export async function renderSettings(container, api, user) {
+  const [settingsAnswer, roomsAnswer, voicesAnswer] = await Promise.all([api('/settings'), api('/rooms'), api('/voice-profiles')]);
+  let settings = settingsAnswer.data;
+  let etag = settingsAnswer.etag;
+  let rooms = roomsAnswer.data.items || [];
+  const voices = voicesAnswer.data.items || [];
+  const version = notice('');
+  const roomList = el('div');
+  const settingsError = errorArea();
+  const roomFeedback = errorArea();
+  const settingRoom = el('select', { name: 'default_room_id' });
+  const settingVoice = el('select', { name: 'voice_profile_id' });
+  const settingSubmitters = [];
+  const chooseRoom = el('select', { 'aria-label': '按直播间筛选常用回复' });
+  const roomOptions = () => rooms.filter((room) => room.authorized).map((room) => [room.id, room.label || room.room_key]);
+
+  function updateVersion() {
+    version.replaceChildren(el('strong', {}, `配置版本 ${settings.revision}`), ' · 最近更新 ', datetime(settings.updated_at));
+  }
+
+  function refreshRoomControls(selectedRoom = settings.default_room_id) {
+    const filtered = chooseRoom.value;
+    settingRoom.replaceChildren(...options([['', '未设置'], ...roomOptions()], selectedRoom ?? ''));
+    chooseRoom.replaceChildren(...options([['', '全部房间'], ...roomOptions()], filtered));
+    if (rooms.length) {
+      roomList.replaceChildren(table(['直播间', '授权'], rooms.map((room) => [room.label || room.room_key,
+        room.authorized ? pill('active', '已授权') : pill('expired', '授权不可用')])));
+    } else roomList.replaceChildren(empty('暂无直播间。'));
+  }
+
+  function refreshVoiceControl(selected = settings.voice_profile_id) {
+    settingVoice.replaceChildren(...options([['', '未设置'], ...voices.map((voice) => [voice.id, voice.label])], selected ?? ''));
+  }
+
+  function saveSetting(label, control, key) {
+    const submit = saveButton(label);
+    settingSubmitters.push(submit);
+    const form = el('form', { class: 'form' }, field(key === 'default_room_id' ? '默认直播间' : '默认音色', control), submit);
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      if (submit.disabled) return;
+      const other = settingSubmitters.find((button) => button !== submit);
+      other.disabled = true;
+      run(submit, settingsError, async () => {
+        const value = control.value || null;
+        if (settings[key] === value) { settingsError.hidden = true; return; }
+        if (!etag) throw new Error('缺少配置版本，请重新加载页面。');
+        try {
+          const { data, etag: next } = await api('/settings', { method: 'PATCH', body: { [key]: value }, headers: { 'If-Match': etag } });
+          settings = data;
+          etag = next;
+          updateVersion();
+        } catch (error) {
+          if (error.status !== 412) throw error;
+          const latest = await api('/settings');
+          settings = latest.data;
+          etag = latest.etag;
+          updateVersion();
+          const published = key === 'default_room_id'
+            ? rooms.find((room) => room.id === settings[key])?.label
+            : voices.find((voice) => voice.id === settings[key])?.label;
+          throw new Error(`配置已在另一端更新。当前生效值为${published ? `「${published}」` : '未设置'}，本次选择已保留。核对后可再次保存。`);
+        }
+      }).finally(() => { other.disabled = false; });
+    });
+    return form;
+  }
+
+  async function reloadRooms() {
+    try {
+      rooms = (await api('/rooms')).data.items || [];
+      refreshRoomControls(settingRoom.value);
+      roomFeedback.textContent = '房间列表已更新。';
+      roomFeedback.className = 'notice';
+    } catch (error) {
+      roomFeedback.textContent = message(error);
+      roomFeedback.className = 'inline-error';
+    }
+    roomFeedback.hidden = false;
+  }
+
+  const faqArea = el('div');
+  let faqRows = [];
+  let faqNext = null;
+  let faqSequence = 0;
+
+  function drawFaq() {
+    if (!faqRows.length) { faqArea.replaceChildren(empty('暂无常用回复。')); return; }
+    faqArea.replaceChildren(table(['问题', '版本', '操作'], faqRows.map((faq) => {
+      const published = faq.published_revision != null;
+      const changed = published && faq.draft_revision !== faq.published_revision;
+      return [faq.question || faq.published_question, pill(published ? 'active' : 'expired', changed ? '有更新草稿' : (published ? '已发布' : '草稿')),
+        button('编辑', () => faqEditor(faq.id), 'btn-small')];
+    })));
+    if (faqNext) faqArea.append(el('div', { class: 'pager' }, button('加载更多', () => loadFaq(faqNext), 'btn-small')));
+  }
+
+  async function loadFaq(cursor) {
+    const current = ++faqSequence;
+    faqArea.replaceChildren(empty('正在读取常用回复…'));
+    try {
+      const { data } = await api(`/faq${query({ room_id: chooseRoom.value, cursor, limit: 30 })}`);
+      if (current !== faqSequence) return;
+      faqRows = cursor ? [...faqRows, ...data.items] : data.items;
+      faqNext = data.next_cursor;
+      drawFaq();
+    } catch (error) {
+      if (current === faqSequence && error.name !== 'AbortError') faqArea.replaceChildren(notice(message(error), 'inline-error'), button('重试', () => loadFaq(cursor)));
+    }
+  }
+
+  async function faqEditor(id) {
+    const view = el('div', { class: 'stack' }, empty('正在读取草稿…'));
+    showDialog(id ? '编辑常用回复' : '新建常用回复', view);
+    let item, draftTag, draftFingerprint, draftKey, publishKey, publishTag;
+    try {
+      if (id) ({ data: item, etag: draftTag } = await api(`/faq/${encodeURIComponent(id)}`));
+      if (!view.closest('dialog')?.open) return;
+    } catch (error) {
+      if (view.isConnected) view.replaceChildren(notice(message(error), 'inline-error'), button('重试', () => faqEditor(id)));
+      return;
+    }
+    const selectedRoom = item?.room_id || chooseRoom.value || settings.default_room_id || '';
+    const faqRooms = roomOptions();
+    if (item?.room_id && !faqRooms.some(([value]) => value === item.room_id)) {
+      faqRooms.push([item.room_id, rooms.find((room) => room.id === item.room_id)?.label || '原直播间']);
+    }
+    const room = el('select', { required: true, disabled: Boolean(id) }, options([['', '请选择房间', true], ...faqRooms], selectedRoom));
+    const question = el('input', { value: item?.question || '', required: true, maxlength: '200' });
+    const answer = el('textarea', { required: true, maxlength: '1000', rows: '4' }, item?.answer || '');
+    const save = saveButton('保存草稿');
+    const error = errorArea();
+    const feedback = notice('');
+    feedback.hidden = true;
+    const published = el('div');
+    const publish = button('发布已保存的回复', () => run(publish, error, publishDraft));
+    const form = el('form', { class: 'form' }, field('适用直播间', room), field('问题', question), field('答复', answer),
+      published, error, feedback, el('div', { class: 'actions' }, save, publish));
+    view.replaceChildren(form);
+
+    function drawPublished() {
+      publish.hidden = !item?.id;
+      const draftIsPublished = item?.draft_revision === item?.published_revision;
+      const questionText = item?.published_question ?? (draftIsPublished ? item?.question : null);
+      const answerText = item?.published_answer ?? (draftIsPublished ? item?.answer : null);
+      published.replaceChildren(item?.published_revision != null ? el('div', { class: 'notice' },
+        el('strong', {}, `已发布版本 ${item.published_revision}`), questionText && el('p', {}, questionText), answerText && el('p', {}, answerText))
+        : el('p', { class: 'muted small' }, '发布前，系统保留当前生效的问答配置。'));
+    }
+
+    async function readLatest() {
+      ({ data: item, etag: draftTag } = await api(`/faq/${encodeURIComponent(item.id)}`));
+      drawPublished();
+    }
+
+    async function conflict(error) {
+      if (error.status !== 412) throw error;
+      await readLatest();
+      throw new Error(`草稿已在另一端更新至第 ${item.draft_revision} 版，本次输入已保留。服务器问题为「${item.question}」，答复为「${item.answer}」。请核对后再保存或发布。`);
+    }
+
+    async function publishDraft() {
+      if (question.value.trim() !== item.question || answer.value.trim() !== item.answer) throw new Error('请先保存当前编辑内容，再发布回复。');
+      if (!draftTag) throw new Error('缺少草稿版本，请重新打开该条回复。');
+      if (save.disabled) return;
+      feedback.hidden = true;
+      try {
+        if (publishTag !== draftTag) { publishTag = draftTag; publishKey = idempotencyKey(); }
+        const response = await api(`/faq/${encodeURIComponent(item.id)}/publish`, {
+          method: 'POST', headers: { 'If-Match': draftTag, 'Idempotency-Key': publishKey },
+        });
+        item = response.data;
+        if (response.etag) draftTag = response.etag;
+        else await readLatest();
+        drawPublished();
+        feedback.textContent = '回复已发布，之后生成的回复会使用此版本。';
+        feedback.hidden = false;
+        await loadFaq();
+      } catch (error) { await conflict(error); }
+    }
+
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      if (publish.disabled) return;
+      run(save, error, async () => {
+        const body = { question: question.value.trim(), answer: answer.value.trim() };
+        if (!body.question || !body.answer) throw new Error('请填写问题和答复。');
+        feedback.hidden = true;
+        try {
+          if (item?.id && !draftTag) throw new Error('缺少草稿版本，请重新打开该条回复。');
+          const createBody = { room_id: room.value, ...body };
+          const next = JSON.stringify(createBody);
+          if (next !== draftFingerprint) { draftFingerprint = next; draftKey = idempotencyKey(); }
+          const response = item?.id
+            ? await api(`/faq/${encodeURIComponent(item.id)}`, { method: 'PATCH', body, headers: { 'If-Match': draftTag } })
+            : await api('/faq', { method: 'POST', body: createBody, headers: { 'Idempotency-Key': draftKey } });
+          item = response.data;
+          room.disabled = true;
+          if (response.etag) draftTag = response.etag;
+          else await readLatest();
+          drawPublished();
+          feedback.textContent = `草稿第 ${item.draft_revision} 版已保存。`;
+          feedback.hidden = false;
+          await loadFaq();
+        } catch (error) { await conflict(error); }
+      });
+    });
+    drawPublished();
+  }
+
+  chooseRoom.addEventListener('change', () => loadFaq());
+  updateVersion();
+  refreshRoomControls();
+  refreshVoiceControl();
+  const roomPanel = panel('授权直播间', '默认房间用于下一场。', el('div', { class: 'stack' },
+    el('div', { class: 'surface-body stack' }, saveSetting('保存默认房间', settingRoom, 'default_room_id'), roomFeedback), roomList),
+    button('添加直播间', () => showRoomForm(api, reloadRooms), 'btn-small'));
+  const voicePanel = panel('声音', '保存的音色用于随后生成的回复。', el('div', { class: 'surface-body' }, saveSetting('保存音色', settingVoice, 'voice_profile_id')));
+  const faqPanel = panel('常用回复', '按直播间保存草稿和发布固定问答。', el('div', { class: 'stack' },
+    el('div', { class: 'surface-body' }, field('筛选直播间', chooseRoom)), faqArea), button('新增回复', () => faqEditor(), 'btn-small'));
+  const devicePanel = panel('Android 现场操作', '', el('div', { class: 'surface-body' }, facts([
+    ['开场', '在 Android 确认房间并启动助播'], ['USB 音频', '连接设备后在 Android 自检'], ['直播中', '在 Android 暂停、接管或结束助播'],
+  ])));
+  container.replaceChildren(heading('直播配置', `${user.workspace_name || '商户工作区'} · Web 和 Android 共享已保存的配置`), version, settingsError,
+    el('div', { class: 'settings-grid' }, el('div', { class: 'stack' }, roomPanel, voicePanel), el('div', { class: 'stack' }, faqPanel, devicePanel)));
+  await loadFaq();
+}

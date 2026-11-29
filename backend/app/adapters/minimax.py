@@ -1,0 +1,136 @@
+import asyncio
+import binascii
+import io
+import json
+import math
+import os
+import wave
+from dataclasses import dataclass
+
+import httpx
+
+
+DEFAULT_ENDPOINT = "https://api.minimax.cn/v1/t2a_v2"
+DEFAULT_MODEL = "speech-2.8-turbo"
+SAMPLE_RATE = 24_000
+SAMPLE_WIDTH = 2
+MAX_FRAMES = SAMPLE_RATE * 12
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+
+
+@dataclass(frozen=True, slots=True)
+class AudioResult:
+    wav: bytes
+    duration_ms: int
+
+
+class TtsError(Exception):
+    def __init__(self, code: str):
+        self.code = code
+        super().__init__(code)
+
+
+class MiniMaxTTS:
+    def __init__(self, api_key: str | None = None, *, endpoint: str = DEFAULT_ENDPOINT,
+                 model: str = DEFAULT_MODEL, timeout_seconds: float = 8.0,
+                 http_transport: httpx.AsyncBaseTransport | None = None):
+        self._api_key = api_key or ""
+        self._endpoint = endpoint
+        self._model = model
+        self._timeout = timeout_seconds
+        self._transport = http_transport
+
+    @classmethod
+    def from_env(cls, *, http_transport: httpx.AsyncBaseTransport | None = None) -> "MiniMaxTTS":
+        return cls(
+            api_key=os.getenv("ZBZS_MINIMAX_API_KEY"),
+            endpoint=os.getenv("ZBZS_MINIMAX_ENDPOINT", DEFAULT_ENDPOINT),
+            model=os.getenv("ZBZS_MINIMAX_MODEL", DEFAULT_MODEL),
+            http_transport=http_transport,
+        )
+
+    async def synthesize(self, text: str, provider_voice_id: str) -> AudioResult:
+        """Send only caller-approved speech text and the selected provider voice ID."""
+        if (not text.strip() or len(text) >= 10_000 or not provider_voice_id.strip()):
+            raise TtsError("tts_invalid_input")
+        try:
+            endpoint = httpx.URL(self._endpoint)
+        except httpx.InvalidURL:
+            raise TtsError("tts_unconfigured") from None
+        if (endpoint.scheme != "https" or not endpoint.host or endpoint.userinfo or endpoint.fragment
+                or not self._api_key or not self._api_key.isascii() or not self._api_key.isprintable()
+                or any(character.isspace() for character in self._api_key)
+                or not self._model.strip() or not math.isfinite(self._timeout) or self._timeout <= 0):
+            raise TtsError("tts_unconfigured")
+
+        payload = {
+            "model": self._model,
+            "text": text,
+            "stream": False,
+            "output_format": "hex",
+            "voice_setting": {"voice_id": provider_voice_id},
+            "audio_setting": {"sample_rate": SAMPLE_RATE, "channel": 1, "format": "pcm"},
+        }
+        try:
+            async with asyncio.timeout(self._timeout):
+                async with httpx.AsyncClient(timeout=self._timeout, transport=self._transport,
+                                             follow_redirects=False) as client:
+                    async with client.stream("POST", endpoint, json=payload, headers={
+                        "Authorization": f"Bearer {self._api_key}",
+                        "Accept": "application/json",
+                    }) as response:
+                        if not response.is_success:
+                            raise TtsError("tts_http_error")
+                        result = bytearray()
+                        async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
+                            if len(result) + len(chunk) > MAX_RESPONSE_BYTES:
+                                raise TtsError("tts_response_too_large")
+                            result.extend(chunk)
+        except (TimeoutError, httpx.TimeoutException):
+            raise TtsError("tts_timeout") from None
+        except httpx.HTTPError:
+            raise TtsError("tts_transport_error") from None
+
+        return _decode_audio(result)
+
+
+def _decode_audio(body: bytearray) -> AudioResult:
+    try:
+        payload = json.loads(body)
+    except (ValueError, RecursionError):
+        raise TtsError("tts_invalid_response") from None
+    if not isinstance(payload, dict):
+        raise TtsError("tts_invalid_response")
+    status = payload.get("base_resp")
+    if not isinstance(status, dict) or type(status.get("status_code")) is not int:
+        raise TtsError("tts_invalid_response")
+    if status["status_code"] != 0:
+        raise TtsError("tts_provider_error")
+
+    data, info = payload.get("data"), payload.get("extra_info")
+    if not isinstance(data, dict) or data.get("status") != 2 or not isinstance(info, dict):
+        raise TtsError("tts_invalid_response")
+    audio = data.get("audio")
+    if not isinstance(audio, str) or not audio or len(audio) % (2 * SAMPLE_WIDTH):
+        raise TtsError("tts_invalid_audio")
+    expected_metadata = {"audio_sample_rate": SAMPLE_RATE, "audio_channel": 1, "audio_size": len(audio) // 2}
+    for key, expected in expected_metadata.items():
+        if type(info.get(key)) is not int or info[key] != expected:
+            raise TtsError("tts_invalid_audio")
+    if info.get("audio_format") != "pcm":
+        raise TtsError("tts_invalid_audio")
+    frames = len(audio) // (2 * SAMPLE_WIDTH)
+    duration = info.get("audio_length")
+    if type(duration) is not int or duration < 0 or abs(duration * SAMPLE_RATE - frames * 1000) > SAMPLE_RATE:
+        raise TtsError("tts_invalid_audio")
+    try:
+        pcm = binascii.unhexlify(audio)[:MAX_FRAMES * SAMPLE_WIDTH]
+    except (binascii.Error, ValueError):
+        raise TtsError("tts_invalid_audio") from None
+
+    stream = io.BytesIO()
+    with wave.open(stream, "wb") as output:
+        output.setparams((1, SAMPLE_WIDTH, SAMPLE_RATE, 0, "NONE", "not compressed"))
+        output.writeframes(pcm)
+    duration_ms = (min(frames, MAX_FRAMES) * 1000 + SAMPLE_RATE - 1) // SAMPLE_RATE
+    return AudioResult(stream.getvalue(), duration_ms)

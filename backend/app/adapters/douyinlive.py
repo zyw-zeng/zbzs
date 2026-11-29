@@ -1,0 +1,213 @@
+"""Consume the documented downstream interface of an independently operated douyinLive service."""
+
+import json
+import re
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from urllib.parse import urlsplit
+
+import httpx
+from websockets.asyncio.client import connect
+from websockets.exceptions import WebSocketException
+
+from ..db import as_utc, utc_now
+
+
+MAX_FRAME_BYTES = 64 * 1024
+MAX_COMMENT_LENGTH = 1000
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_STATUS_CODES = {
+    "ROOM_ONLINE": "online",
+    "ROOM_OFFLINE": "offline",
+    "ACCOUNT_OFFLINE_NO_ROOM": "account_no_room",
+    "ROOM_ENDED": "ended",
+    "ROOM_NOT_FOUND": "not_found",
+    "ROOM_STATUS_UNKNOWN": "unknown",
+}
+
+
+class SourceUnavailable(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class RoomProbe:
+    status: str
+    platform_session_id: str | None
+    online: bool
+
+
+@dataclass(frozen=True)
+class RoomStatus:
+    code: str
+    status: str
+    room_id: str
+    received_at: datetime
+
+
+@dataclass(frozen=True)
+class CommentCandidate:
+    text: str
+    source_message_id: str | None
+    source_at: datetime | None
+    received_at: datetime
+    platform_session_id: str | None
+    fresh_for_playback: bool
+
+
+def _fixed_base(value: str, schemes: tuple[str, ...]) -> str:
+    try:
+        parts = urlsplit(value)
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError("Invalid douyinLive endpoint") from exc
+    if (parts.scheme not in schemes or not parts.hostname or parts.username is not None
+            or parts.password is not None or parts.query or parts.fragment
+            or (port is not None and not 1 <= port <= 65535)):
+        raise ValueError("Invalid douyinLive endpoint")
+    return value.rstrip("/")
+
+
+def _room_key(live_id: str) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,79}", live_id):
+        raise ValueError("Invalid douyinLive room identifier")
+    return live_id
+
+
+def _numeric_id(value: object) -> str | None:
+    if type(value) is int:
+        value = str(value)
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,20}", value):
+        number = int(value)
+        return str(number) if 0 < number < 2**64 else None
+    return None
+
+
+class DouyinLiveAdapter:
+    def __init__(self, http_base_url: str, ws_base_url: str, api_key: str, *,
+                 timestamp_unit: str | None = None, timestamp_field: str = "common.createTime",
+                 http_transport: httpx.AsyncBaseTransport | None = None, timeout_seconds: float = 5.0):
+        self.http_base_url = _fixed_base(http_base_url, ("http", "https"))
+        websocket_base = _fixed_base(ws_base_url, ("ws", "wss"))
+        self.ws_base_url = websocket_base if websocket_base.endswith("/ws") else websocket_base + "/ws"
+        if not api_key.strip() or "\r" in api_key or "\n" in api_key:
+            raise ValueError("A downstream douyinLive API key is required")
+        if timestamp_unit not in (None, "seconds", "milliseconds") or timestamp_field not in ("common.createTime", "eventTime"):
+            raise ValueError("Unsupported douyinLive timestamp contract")
+        if timeout_seconds <= 0:
+            raise ValueError("douyinLive timeout must be positive")
+        self._headers = {"Authorization": f"Bearer {api_key.strip()}"}
+        self._timestamp_unit = timestamp_unit
+        self._timestamp_field = timestamp_field
+        self._transport = http_transport
+        self._timeout = timeout_seconds
+
+    async def probe(self, live_id: str) -> RoomProbe:
+        live_id = _room_key(live_id)
+        try:
+            async with httpx.AsyncClient(transport=self._transport, trust_env=False, timeout=self._timeout,
+                                         follow_redirects=False) as client:
+                response = await client.get(f"{self.http_base_url}/api/v1/rooms/{live_id}", headers=self._headers)
+        except httpx.HTTPError:
+            raise SourceUnavailable("douyinLive room probe failed") from None
+        if response.status_code == 404:
+            return RoomProbe("not_found", None, False)
+        if response.status_code == 503:
+            return RoomProbe("unknown", None, False)
+        if response.status_code != 200 or len(response.content) > MAX_FRAME_BYTES:
+            raise SourceUnavailable("douyinLive room probe was rejected")
+        try:
+            body = response.json()
+        except (ValueError, UnicodeError, RecursionError):
+            raise SourceUnavailable("douyinLive room probe returned invalid JSON") from None
+        data = body.get("data") if isinstance(body, dict) and body.get("ok") is True else None
+        if not isinstance(data, dict) or data.get("live_id") != live_id:
+            return RoomProbe("unknown", None, False)
+        status = data.get("status")
+        room_id = _numeric_id(data.get("room_id"))
+        if status == "online" and room_id is not None and data.get("is_live") is True:
+            return RoomProbe("online", room_id, True)
+        return RoomProbe(status if status in ("offline", "account_no_room", "not_found") else "unknown", room_id, False)
+
+    def _source_at(self, frame: dict, common: dict) -> datetime | None:
+        if self._timestamp_unit is None:
+            return None
+        field = common.get("createTime") if self._timestamp_field == "common.createTime" else frame.get("eventTime")
+        value = _numeric_id(field)
+        if value is None:
+            return None
+        try:
+            if self._timestamp_unit == "milliseconds":
+                return _EPOCH + timedelta(milliseconds=int(value))
+            return _EPOCH + timedelta(seconds=int(value))
+        except OverflowError:
+            return None
+
+    def parse_frame(self, raw: str | bytes, live_id: str, *, confirmed_platform_session_id: str | None = None,
+                    freshness_since: datetime | None = None,
+                    received_at: datetime | None = None) -> RoomStatus | CommentCandidate | None:
+        if not isinstance(raw, (str, bytes)) or len(raw) > MAX_FRAME_BYTES:
+            return None
+        try:
+            if isinstance(raw, str) and len(raw.encode("utf-8")) > MAX_FRAME_BYTES:
+                return None
+            frame = json.loads(raw)
+        except (ValueError, UnicodeError, RecursionError):
+            return None
+        if not isinstance(frame, dict):
+            return None
+        received = as_utc(received_at or utc_now())
+        if frame.get("type") == "system" and frame.get("event") == "live_status":
+            code = frame.get("code")
+            if not isinstance(code, str) or code not in _STATUS_CODES:
+                return None
+            if frame.get("room_id") not in (None, "", live_id):
+                return None
+            return RoomStatus(code, _STATUS_CODES[code], live_id, received)
+        if frame.get("method") != "WebcastChatMessage":
+            return None
+        content = frame.get("content")
+        if not isinstance(content, str) or len(content) > MAX_COMMENT_LENGTH or not content.strip():
+            return None
+        try:
+            content.encode("utf-8")
+        except UnicodeEncodeError:
+            return None
+        common = frame.get("common")
+        common = common if isinstance(common, dict) else {}
+        confirmed_id = _numeric_id(confirmed_platform_session_id)
+        event_room = _numeric_id(common.get("roomId"))
+        if confirmed_id is not None and event_room is not None and event_room != confirmed_id:
+            return None
+        source_at = self._source_at(frame, common)
+        fresh = (confirmed_id is not None and event_room == confirmed_id and source_at is not None and freshness_since is not None
+                 and as_utc(freshness_since) <= source_at <= received)
+        return CommentCandidate(content.strip(), _numeric_id(common.get("msgId")), source_at, received,
+                                event_room or confirmed_id, fresh)
+
+    async def events(self, live_id: str, *, confirmed_platform_session_id: str | None = None,
+                     freshness_since: datetime | None = None) -> AsyncIterator[RoomStatus | CommentCandidate]:
+        live_id = _room_key(live_id)
+        since = max(as_utc(freshness_since), utc_now()) if freshness_since is not None else None
+        status_confirmed = False
+        boundary_lost = False
+        try:
+            async with connect(f"{self.ws_base_url}/{live_id}", additional_headers=self._headers,
+                               open_timeout=self._timeout, close_timeout=self._timeout,
+                               max_size=MAX_FRAME_BYTES, proxy=None) as stream:
+                async for raw in stream:
+                    event = self.parse_frame(raw, live_id, confirmed_platform_session_id=confirmed_platform_session_id,
+                                             freshness_since=since if status_confirmed and not boundary_lost else None,
+                                             received_at=utc_now())
+                    if isinstance(event, RoomStatus):
+                        status_confirmed = event.status == "online"
+                        if not status_confirmed:
+                            boundary_lost = True
+                        yield event
+                        if event.status == "not_found":
+                            return
+                    elif isinstance(event, CommentCandidate):
+                        yield event
+        except (OSError, TimeoutError, WebSocketException):
+            raise SourceUnavailable("douyinLive WebSocket unavailable") from None

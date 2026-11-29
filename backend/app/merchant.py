@@ -1,0 +1,274 @@
+from fastapi import APIRouter, Depends, Query, Request
+from pydantic import Field
+from sqlalchemy import or_, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from .accounts import Input, REDACT_HEADERS
+from .contracts import ApiError, success
+from .db import get_db, iso, utc_now
+from .models import Faq, FaqVersion, Installation, Room, RoomGrant, VoiceProfile, WorkspaceSettings, get_active_room_grant
+from .mutations import idempotent, require_etag
+from .security import Principal, issue_access, require_android, require_merchant
+
+
+router = APIRouter()
+
+
+class RoomInput(Input):
+    room_key: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_.-]+$")
+    label: str = Field(min_length=1, max_length=100)
+    authorization_ref: str | None = Field(default=None, max_length=36)
+
+
+class SettingsInput(Input):
+    default_room_id: str | None = Field(default=None, min_length=1, max_length=36)
+    voice_profile_id: str | None = Field(default=None, min_length=1, max_length=36)
+
+
+class FaqInput(Input):
+    room_id: str = Field(min_length=1, max_length=36)
+    question: str = Field(min_length=1, max_length=200)
+    answer: str = Field(min_length=1, max_length=1000)
+
+
+class EditFaqInput(Input):
+    question: str | None = Field(default=None, min_length=1, max_length=200)
+    answer: str | None = Field(default=None, min_length=1, max_length=1000)
+
+
+class InstallationInput(Input):
+    installation_id: str = Field(min_length=1, max_length=120, pattern=r"^[A-Za-z0-9_.-]+$")
+    label: str = Field(min_length=1, max_length=120)
+
+
+def owned_row(db: Session, model, row_id: str, workspace_id: str, *, lock: bool = False):
+    query = select(model).where(model.id == row_id, model.workspace_id == workspace_id)
+    row = db.scalar(query.with_for_update() if lock else query)
+    if row is None:
+        raise ApiError(404, "resource_not_found", "资源不存在")
+    return row
+
+
+def authorized_room(db: Session, room_id: str, workspace_id: str) -> Room:
+    room = owned_row(db, Room, room_id, workspace_id)
+    if not get_active_room_grant(db, workspace_id, room.room_key, room.platform):
+        raise ApiError(403, "room_authorization_required", "房间没有有效授权")
+    return room
+
+
+def room_data(room: Room, authorized: bool) -> dict:
+    return {"id": room.id, "room_key": room.room_key, "label": room.label, "authorized": authorized}
+
+
+@router.get("/rooms")
+def list_rooms(request: Request, limit: int = Query(default=100, ge=1, le=100),
+               cursor: str | None = Query(default=None, max_length=36),
+               principal: Principal = Depends(require_merchant), db: Session = Depends(get_db)):
+    query = select(Room).where(Room.workspace_id == principal.workspace_id)
+    if cursor:
+        query = query.where(Room.id > cursor)
+    rooms = list(db.scalars(query.order_by(Room.id).limit(limit + 1)))
+    grants = set(db.execute(select(RoomGrant.platform, RoomGrant.room_key).where(
+        RoomGrant.workspace_id == principal.workspace_id, RoomGrant.revoked_at.is_(None),
+        or_(RoomGrant.valid_until.is_(None), RoomGrant.valid_until > utc_now()),
+    )).tuples())
+    items = [room_data(room, (room.platform, room.room_key) in grants) for room in rooms[:limit]]
+    return success(request, {"items": items, "next_cursor": rooms[limit - 1].id if len(rooms) > limit else None})
+
+
+@router.post("/rooms")
+def add_room(payload: RoomInput, request: Request, principal: Principal = Depends(require_merchant),
+             db: Session = Depends(get_db)):
+    def mutate():
+        grant = get_active_room_grant(db, principal.workspace_id, payload.room_key)
+        if not grant or (payload.authorization_ref and grant.id != payload.authorization_ref):
+            raise ApiError(403, "room_authorization_required", "房间没有经过该工作区的授权")
+        room = Room(workspace_id=principal.workspace_id, room_key=grant.room_key,
+                    label=payload.label, platform=grant.platform)
+        try:
+            with db.begin_nested():
+                db.add(room)
+                db.flush()
+        except IntegrityError as exc:
+            raise ApiError(409, "room_already_added", "本工作区已添加此房间") from exc
+        return 201, room_data(room, True), None
+
+    return idempotent(request, db, principal, "merchant.add_room", payload.model_dump(), mutate)
+
+
+@router.get("/voice-profiles")
+def list_voices(request: Request, principal: Principal = Depends(require_merchant), db: Session = Depends(get_db)):
+    voices = db.scalars(select(VoiceProfile).where(VoiceProfile.workspace_id == principal.workspace_id,
+                                                 VoiceProfile.enabled.is_(True)).order_by(VoiceProfile.label))
+    return success(request, {"items": [{"id": voice.id, "label": voice.label} for voice in voices], "next_cursor": None})
+
+
+def settings_data(settings: WorkspaceSettings) -> dict:
+    return {"default_room_id": settings.default_room_id, "voice_profile_id": settings.voice_profile_id,
+            "revision": settings.revision, "updated_at": iso(settings.updated_at)}
+
+
+def settings_tag(settings: WorkspaceSettings) -> str:
+    return f'"live-settings-{settings.revision}"'
+
+
+def get_shared(db: Session, workspace_id: str, *, lock: bool = False) -> WorkspaceSettings:
+    query = select(WorkspaceSettings).where(WorkspaceSettings.workspace_id == workspace_id)
+    settings = db.scalar(query.with_for_update() if lock else query)
+    if settings is None:
+        raise ApiError(404, "settings_not_found", "未找到工作区配置")
+    return settings
+
+
+@router.get("/settings")
+def get_settings(request: Request, principal: Principal = Depends(require_merchant), db: Session = Depends(get_db)):
+    current = get_shared(db, principal.workspace_id)
+    return success(request, settings_data(current), headers={"ETag": settings_tag(current), **REDACT_HEADERS})
+
+
+@router.patch("/settings")
+def edit_settings(payload: SettingsInput, request: Request, principal: Principal = Depends(require_merchant),
+                  db: Session = Depends(get_db)):
+    current = get_shared(db, principal.workspace_id, lock=True)
+    require_etag(request, settings_tag(current), {"current_revision": current.revision}, "settings_version_conflict")
+    updates = payload.model_dump(exclude_unset=True)
+    if not updates:
+        raise ApiError(422, "empty_update", "至少提交一个配置字段")
+    if updates.get("default_room_id"):
+        authorized_room(db, updates["default_room_id"], principal.workspace_id)
+    if updates.get("voice_profile_id"):
+        voice = owned_row(db, VoiceProfile, updates["voice_profile_id"], principal.workspace_id)
+        if not voice.enabled:
+            raise ApiError(422, "voice_unavailable", "当前音色不可用")
+    for field, value in updates.items():
+        setattr(current, field, value)
+    current.revision += 1
+    current.updated_at = utc_now()
+    result, tag = settings_data(current), settings_tag(current)
+    db.commit()
+    return success(request, result, headers={"ETag": tag, **REDACT_HEADERS})
+
+
+def faq_data(faq: Faq) -> dict:
+    return {"id": faq.id, "room_id": faq.room_id, "question": faq.question, "answer": faq.answer,
+            "draft_revision": faq.draft_revision, "published_revision": faq.published_revision,
+            "published_at": iso(faq.published_at), "updated_at": iso(faq.updated_at)}
+
+
+def faq_tag(faq: Faq) -> str:
+    return f'"faq-draft-{faq.draft_revision}-pub-{faq.published_revision or 0}"'
+
+
+@router.get("/faq")
+def list_faq(request: Request, room_id: str | None = Query(default=None, max_length=36),
+             limit: int = Query(default=100, ge=1, le=100), cursor: str | None = Query(default=None, max_length=36),
+             principal: Principal = Depends(require_merchant), db: Session = Depends(get_db)):
+    query = select(Faq).where(Faq.workspace_id == principal.workspace_id)
+    if room_id:
+        owned_row(db, Room, room_id, principal.workspace_id)
+        query = query.where(Faq.room_id == room_id)
+    if cursor:
+        query = query.where(Faq.id > cursor)
+    rows = list(db.scalars(query.order_by(Faq.id).limit(limit + 1)))
+    return success(request, {"items": [faq_data(faq) for faq in rows[:limit]],
+                             "next_cursor": rows[limit - 1].id if len(rows) > limit else None})
+
+
+@router.post("/faq")
+def add_faq(payload: FaqInput, request: Request, principal: Principal = Depends(require_merchant), db: Session = Depends(get_db)):
+    def mutate():
+        authorized_room(db, payload.room_id, principal.workspace_id)
+        faq = Faq(workspace_id=principal.workspace_id, **payload.model_dump())
+        db.add(faq)
+        db.flush()
+        return 201, faq_data(faq), {"ETag": faq_tag(faq), **REDACT_HEADERS}
+
+    return idempotent(request, db, principal, "merchant.add_faq", payload.model_dump(), mutate)
+
+
+@router.get("/faq/{faq_id}")
+def get_faq(faq_id: str, request: Request, principal: Principal = Depends(require_merchant), db: Session = Depends(get_db)):
+    faq = owned_row(db, Faq, faq_id, principal.workspace_id)
+    return success(request, faq_data(faq), headers={"ETag": faq_tag(faq), **REDACT_HEADERS})
+
+
+@router.patch("/faq/{faq_id}")
+def edit_faq(faq_id: str, payload: EditFaqInput, request: Request, principal: Principal = Depends(require_merchant),
+             db: Session = Depends(get_db)):
+    faq = owned_row(db, Faq, faq_id, principal.workspace_id, lock=True)
+    require_etag(request, faq_tag(faq), {"current_revision": faq.draft_revision}, "faq_version_conflict")
+    updates = payload.model_dump(exclude_unset=True)
+    if not updates or any(value is None for value in updates.values()):
+        raise ApiError(422, "invalid_faq_update", "请提交要更新的有效问答字段")
+    for field, value in updates.items():
+        setattr(faq, field, value)
+    faq.draft_revision += 1
+    faq.updated_at = utc_now()
+    result, tag = faq_data(faq), faq_tag(faq)
+    db.commit()
+    return success(request, result, headers={"ETag": tag, **REDACT_HEADERS})
+
+
+@router.post("/faq/{faq_id}/publish")
+def publish_faq(faq_id: str, request: Request, principal: Principal = Depends(require_merchant), db: Session = Depends(get_db)):
+    def mutate():
+        faq = owned_row(db, Faq, faq_id, principal.workspace_id, lock=True)
+        require_etag(request, faq_tag(faq), {"current_revision": faq.draft_revision}, "faq_version_conflict")
+        authorized_room(db, faq.room_id, principal.workspace_id)
+        if faq.published_revision != faq.draft_revision:
+            now = utc_now()
+            db.add(FaqVersion(faq_id=faq.id, revision=faq.draft_revision, workspace_id=faq.workspace_id,
+                              room_id=faq.room_id, question=faq.question, answer=faq.answer, published_at=now))
+            faq.published_revision = faq.draft_revision
+            faq.published_at = now
+        return 200, faq_data(faq), {"ETag": faq_tag(faq), **REDACT_HEADERS}
+
+    return idempotent(request, db, principal, f"merchant.publish_faq.{faq_id}",
+                      {"if_match": request.headers.get("if-match")}, mutate)
+
+
+def installation_data(install: Installation) -> dict:
+    return {"id": install.id, "installation_id": install.installation_id, "label": install.label,
+            "workspace_id": install.workspace_id, "created_at": iso(install.created_at)}
+
+
+@router.post("/app/installations")
+def add_installation(payload: InstallationInput, request: Request, principal: Principal = Depends(require_android),
+                     db: Session = Depends(get_db)):
+    lookup = select(Installation).where(Installation.workspace_id == principal.workspace_id,
+                                        Installation.installation_id == payload.installation_id)
+
+    def mutate():
+        installation = db.scalar(lookup)
+        if installation is None:
+            try:
+                with db.begin_nested():
+                    installation = Installation(workspace_id=principal.workspace_id, user_id=principal.user_id,
+                                                installation_id=payload.installation_id, label=payload.label)
+                    db.add(installation)
+                    db.flush()
+                return 201, installation_data(installation), None
+            except IntegrityError:
+                installation = db.scalar(lookup)
+                if installation is None:
+                    raise
+        if installation.user_id != principal.user_id:
+            raise ApiError(404, "installation_not_found", "未找到安装实例")
+        if installation.revoked_at is not None:
+            raise ApiError(403, "installation_revoked", "此安装实例已停用")
+        return 200, installation_data(installation), None
+
+    return idempotent(request, db, principal, "android.add_installation", payload.model_dump(), mutate)
+
+
+@router.post("/app/installations/{installation_id}/token")
+def installation_token(installation_id: str, request: Request, principal: Principal = Depends(require_android),
+                       db: Session = Depends(get_db)):
+    installation = owned_row(db, Installation, installation_id, principal.workspace_id)
+    if installation.user_id != principal.user_id:
+        raise ApiError(404, "installation_not_found", "未找到安装实例")
+    if installation.revoked_at is not None:
+        raise ApiError(403, "installation_revoked", "此安装实例已停用")
+    token, seconds = issue_access(request.app.state.settings, principal.user, principal.auth_session, installation)
+    return success(request, {"device_token": token, "expires_in": seconds}, headers=REDACT_HEADERS)

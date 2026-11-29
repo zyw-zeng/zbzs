@@ -1,0 +1,232 @@
+import asyncio
+import json
+from datetime import UTC, datetime, timedelta
+
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from sqlalchemy import func, select, update
+from starlette.concurrency import run_in_threadpool
+
+from .contracts import ApiError
+from .models import Installation
+from .runtime import OCCUPIED, SIGNAL_TIMEOUT, expire_active, id_value, incident, invalidate, lease_deadline, room_grant, stamp
+from .runtime_contracts import allows_receipt, utc
+from .runtime_models import DeviceSignal, LiveSession, PlaybackReceipt, PlaybackTask
+from .security import authenticate_token
+
+stream_router = APIRouter()
+
+
+def acknowledge(db, row, device_id, message, now):
+    payload = message.get("payload")
+    if not isinstance(payload, dict) or not row or message.get("session_id") != row.id or message.get("generation") != row.generation:
+        return
+    task_id = message.get("task_id")
+    event_id = message.get("event_id")
+    ack_seq = message.get("ack_seq")
+    if not isinstance(task_id, str) or not isinstance(event_id, str) or not 1 <= len(event_id) <= 64 or type(ack_seq) is not int or not 0 <= ack_seq < 2**31:
+        return
+    if row.status != "active" or message.get("lease_id") != row.lease_id:
+        return
+    task = db.get(PlaybackTask, task_id, with_for_update=True)
+    status = payload.get("status")
+    if not task or task.session_id != row.id or task.generation != row.generation or not isinstance(status, str) or not allows_receipt(task.status, status):
+        return
+    highest = db.scalar(select(func.max(PlaybackReceipt.ack_seq)).where(PlaybackReceipt.task_id == task.id, PlaybackReceipt.device_id == device_id))
+    if db.get(PlaybackReceipt, event_id) or (highest is not None and ack_seq <= highest):
+        return
+    if status == "playing" and utc(task.expires_at) <= now:
+        return
+    task.status = status
+    db.add(PlaybackReceipt(event_id=event_id, task_id=task.id, device_id=device_id, ack_seq=ack_seq, status=status, received_at=now))
+    if status == "failed":
+        incident(db, row, "device_playback_failed", now)
+
+
+def next_play(db, row, signal, now):
+    db.execute(update(PlaybackTask).where(
+        PlaybackTask.session_id == row.id,
+        PlaybackTask.status.in_(("queued", "generating", "ready", "dispatched", "accepted", "playing")),
+        PlaybackTask.expires_at <= now,
+    ).values(status="expired"))
+    busy = db.scalar(select(PlaybackTask.id).where(
+        PlaybackTask.session_id == row.id, PlaybackTask.status.in_(("dispatched", "accepted", "playing")),
+    ).limit(1))
+    if busy:
+        return None
+    task = db.scalar(select(PlaybackTask).where(
+        PlaybackTask.session_id == row.id, PlaybackTask.generation == row.generation,
+        PlaybackTask.status == "ready", PlaybackTask.expires_at > now,
+    ).order_by(PlaybackTask.created_at, PlaybackTask.id).limit(1).with_for_update(skip_locked=True))
+    if not task:
+        return None
+    if utc(task.expires_at) <= now + timedelta(milliseconds=task.duration_ms + 500):
+        task.status = "expired"
+        return None
+    signal.send_sequence += 1
+    task.status = "dispatched"
+    return {
+        "v": 1, "type": "play", "event_id": task.id, "seq": signal.send_sequence,
+        "session_id": row.id, "task_id": task.id, "generation": row.generation, "lease_id": row.lease_id,
+        "config_revision": task.config_revision, "expires_at": stamp(task.expires_at),
+        "payload": {"media_id": task.id, "duration_ms": task.duration_ms, "sha256": task.audio_sha256,
+                    "size_bytes": task.audio_size, "content_type": "audio/wav"},
+    }
+
+
+def tick(app, token, connection_id, incoming, marker):
+    now = datetime.now(UTC)
+    with app.state.session_factory() as db:
+        actor = authenticate_token(db, token, app.state.settings)
+        if actor.aud != "live_device" or actor.installation_id is None:
+            raise ApiError(401, "device_token_required", "需要设备令牌。")
+        device_id = actor.installation_id
+        kind = incoming.get("type") if incoming else None
+        replaced = False
+        if kind == "hello" and marker is None:
+            db.get(Installation, device_id, with_for_update=True)
+            signal = db.get(DeviceSignal, device_id, with_for_update=True)
+            if signal is None:
+                signal = DeviceSignal(device_id=device_id, workspace_id=actor.workspace_id, connection_id=connection_id, seen_at=now)
+                db.add(signal)
+            else:
+                replaced = signal.connection_id != connection_id
+            signal.connection_id = connection_id
+        else:
+            signal = db.get(DeviceSignal, device_id, with_for_update=True)
+            if signal is None or signal.connection_id != connection_id:
+                raise ApiError(409, "device_connection_replaced", "设备连接已更新。")
+        payload = incoming.get("payload") if incoming else None
+        fresh = kind in {"hello", "heartbeat", "route_status"} and isinstance(payload, dict) and type(payload.get("usb_ready")) is bool
+        if fresh:
+            signal.seen_at = now
+            signal.usb_ready = payload["usb_ready"]
+            route = payload.get("route")
+            signal.route = route[:100] if isinstance(route, str) else None
+        row = db.scalar(select(LiveSession).where(
+            LiveSession.device_id == device_id, LiveSession.workspace_id == actor.workspace_id,
+            LiveSession.status.in_(OCCUPIED),
+        ).with_for_update())
+        if row:
+            expire_active(db, row, now)
+        if row and row.status == "stopping" and kind == "stop_ack" and incoming.get("generation") == row.generation and incoming.get("session_id") == row.id:
+            row.status, row.stop_confirmation, row.ended_at, row.lease_expires_at = "ended", "device_ack", now, None
+        if row and row.status == "active" and row.mode == "attended":
+            grant = room_grant(db, row, now)
+            reason = None
+            if not grant or not grant.allow_playback:
+                reason = "authorization_revoked"
+            elif replaced:
+                reason = "device_reconnected"
+            elif not signal.usb_ready:
+                reason = "usb_unavailable"
+            elif utc(signal.seen_at) <= now - SIGNAL_TIMEOUT:
+                reason = "device_heartbeat_timeout"
+            if reason:
+                invalidate(db, row, "paused")
+                incident(db, row, reason, now)
+            elif fresh:
+                row.lease_expires_at = lease_deadline(now, actor.valid_until, grant, row.source_expires_at)
+        if kind == "playback_ack":
+            acknowledge(db, row, device_id, incoming, now)
+        current = (row.id, row.generation, row.status, row.lease_id) if row else (None, None, "idle", None)
+        messages = []
+        lease_ms = max(0, int((utc(row.lease_expires_at) - now).total_seconds() * 1000)) if row and row.lease_id and row.lease_expires_at else 0
+        if current != marker:
+            messages.append({
+                "v": 1, "type": "cancel" if marker and marker[3] and marker != current else "sync",
+                "session_id": current[0], "generation": current[1], "lease_id": current[3],
+                "payload": {"status": current[2], "remaining_ms": lease_ms, "server_time": stamp(now), "last_seq": signal.send_sequence or 0},
+            })
+        elif fresh:
+            messages.append({"v": 1, "type": "lease" if lease_ms else "heartbeat_ack",
+                             "session_id": current[0], "generation": current[1],
+                             "lease_id": current[3], "payload": {"remaining_ms": lease_ms, "server_time": stamp(now)}})
+        if lease_ms and row.status == "active":
+            task = next_play(db, row, signal, now)
+            if task:
+                messages.append(task)
+        db.commit()
+        return messages, current
+
+
+def close_connection(app, connection_id):
+    now = datetime.now(UTC)
+    with app.state.session_factory() as db:
+        signal = db.scalar(select(DeviceSignal).where(DeviceSignal.connection_id == connection_id).with_for_update())
+        if not signal:
+            return
+        signal.usb_ready = False
+        signal.seen_at = now - SIGNAL_TIMEOUT
+        row = db.scalar(select(LiveSession).where(
+            LiveSession.device_id == signal.device_id, LiveSession.status == "active", LiveSession.mode == "attended",
+        ).with_for_update())
+        if row:
+            expire_active(db, row, now)
+            if row.status == "active":
+                invalidate(db, row, "paused")
+                incident(db, row, "device_disconnected", now)
+        db.commit()
+
+
+def renew_token(app, previous, replacement):
+    with app.state.session_factory() as db:
+        old = authenticate_token(db, previous, app.state.settings)
+        new = authenticate_token(db, replacement, app.state.settings)
+        if old.aud != "live_device" or new.aud != "live_device" or any(
+            getattr(old, field) != getattr(new, field)
+            for field in ("installation_id", "user_id", "workspace_id", "session_id")
+        ):
+            raise ApiError(401, "device_renewal_mismatch", "设备令牌与当前连接不匹配。")
+
+
+@stream_router.websocket("/devices/stream")
+async def device_stream(socket: WebSocket):
+    header = socket.headers.get("authorization", "")
+    scheme, _, token = header.partition(" ")
+    if scheme.lower() != "bearer" or not token:
+        await socket.close(4401)
+        return
+    await socket.accept()
+    connected = id_value()
+    marker = None
+    receiver = asyncio.create_task(socket.receive_text())
+    try:
+        while True:
+            done, _ = await asyncio.wait({receiver}, timeout=5 if marker is None else 0.25)
+            incoming = None
+            if done:
+                raw = receiver.result()
+                if len(raw) > 16000:
+                    await socket.close(4400)
+                    break
+                incoming = json.loads(raw)
+                if not isinstance(incoming, dict) or incoming.get("v") != 1 or marker is None and incoming.get("type") != "hello":
+                    await socket.close(4400)
+                    break
+                receiver = asyncio.create_task(socket.receive_text())
+            elif marker is None:
+                await socket.close(4408)
+                break
+            if incoming and incoming.get("type") == "renew":
+                payload = incoming.get("payload")
+                replacement = payload.get("device_token") if isinstance(payload, dict) else None
+                if not isinstance(replacement, str) or len(replacement) > 4096:
+                    await socket.close(4400)
+                    break
+                await run_in_threadpool(renew_token, socket.app, token, replacement)
+                token = replacement
+                await socket.send_json({"v": 1, "type": "renewed", "payload": {"server_time": stamp(datetime.now(UTC))}})
+            messages, marker = await run_in_threadpool(tick, socket.app, token, connected, incoming, marker)
+            for message in messages:
+                await socket.send_json(message)
+    except (WebSocketDisconnect, RuntimeError):
+        pass
+    except ApiError as error:
+        await socket.close(4409 if error.status == 409 else 4401)
+    except (json.JSONDecodeError, UnicodeError):
+        await socket.close(4400)
+    finally:
+        receiver.cancel()
+        await asyncio.gather(receiver, return_exceptions=True)
+        if marker is not None:
+            await run_in_threadpool(close_connection, socket.app, connected)

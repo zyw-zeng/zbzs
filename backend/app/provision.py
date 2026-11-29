@@ -1,0 +1,174 @@
+"""Provision approved room grants and MiniMax voices from a trusted database operator shell."""
+
+import argparse
+import os
+import re
+import sys
+from datetime import date
+from uuid import UUID
+
+from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from .accounts import service_cutoff
+from .config import Settings
+from .contracts import ApiError
+from .db import create_engine_for, iso, new_id
+from .models import AuditEvent, Membership, RoomGrant, User, VoiceProfile, Workspace
+from .security import normalize_username
+
+
+class ProvisionError(Exception):
+    pass
+
+
+def parser_for_provisioning() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m app.provision",
+        description="从受信任的运维环境录入已确认获准的直播资源。数据库由 ZBZS_DATABASE_URL 指定。",
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    room = commands.add_parser("room-grant", help="录入或续期已获准的抖音房间")
+    voice = commands.add_parser("voice", help="录入或更新工作区内的 MiniMax 音色")
+    for command in (room, voice):
+        command.add_argument("--workspace", required=True, help="工作区 UUID 或唯一的商户所有者登录名")
+        command.add_argument("--actor", required=True, help="负责本次操作的平台管理员登录名")
+    room.add_argument("--room-key", required=True, help="获准访问的抖音网页房间标识")
+    room.add_argument("--authorization-ref", required=True, help="已核实的非密审批编号，随操作入审计")
+    room.add_argument("--valid-until", required=True, help="按北京时间包含该日的有效期，格式 YYYY-MM-DD")
+    playback = room.add_mutually_exclusive_group()
+    playback.add_argument("--allow-playback", dest="playback", action="store_const", const=True,
+                          help="审批明确允许直播出声")
+    playback.add_argument("--shadow-only", dest="playback", action="store_const", const=False,
+                          help="限制为影子模式")
+    room.add_argument("--restore-revoked", action="store_true", help="凭新审批编号恢复已撤销记录")
+    voice.add_argument("--provider-voice-id", required=True, help="MiniMax 控制台已获准使用的音色 ID")
+    voice.add_argument("--label", required=True, help="商户端展示名称")
+    voice.add_argument("--enable", action="store_true", help="明确重新启用已关闭的音色")
+    return parser
+
+
+def resolve_scope(db: Session, actor_name: str, selector: str) -> tuple[str, str, str]:
+    actor_id = db.scalar(select(User.id).where(User.username == normalize_username(actor_name),
+                                               User.role == "platform_admin"))
+    if actor_id is None:
+        raise ProvisionError("指定操作者不是有效的平台管理员")
+    selector = selector.strip()
+    try:
+        workspace_id = str(UUID(selector))
+    except ValueError:
+        workspace_id = None
+    owner = select(Membership.workspace_id, Membership.user_id).join(User, User.id == Membership.user_id).where(
+        Membership.role == "owner", User.role == "merchant",
+    )
+    if workspace_id is not None:
+        owner = owner.where(Membership.workspace_id == workspace_id)
+    else:
+        owner = owner.where(User.username == normalize_username(selector))
+    owners = db.execute(owner.limit(2)).all()
+    if len(owners) != 1:
+        raise ProvisionError("必须匹配到唯一的商户工作区及所有者")
+    workspace_id, owner_id = owners[0]
+    # Serialize operator updates per workspace so concurrent upserts preserve the same resource identity.
+    locked = db.scalar(select(Workspace.id).where(Workspace.id == workspace_id).with_for_update())
+    if locked is None:
+        raise ProvisionError("工作区不存在")
+    return actor_id, workspace_id, owner_id
+
+
+def provision_room(db: Session, args: argparse.Namespace, workspace_id: str) -> tuple[str, dict]:
+    if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,79}", args.room_key):
+        raise ProvisionError("房间标识无效")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,119}", args.authorization_ref):
+        raise ProvisionError("需提供不含秘密或链接的审批编号")
+    try:
+        selected = date.fromisoformat(args.valid_until)
+    except ValueError as exc:
+        raise ProvisionError("授权截止日期须为 YYYY-MM-DD") from exc
+    if selected.isoformat() != args.valid_until:
+        raise ProvisionError("授权截止日期须为 YYYY-MM-DD")
+    cutoff = service_cutoff(selected)
+    grant = db.scalar(select(RoomGrant).where(RoomGrant.workspace_id == workspace_id,
+                                              RoomGrant.platform == "douyin", RoomGrant.room_key == args.room_key))
+    beforehand = None
+    if grant is None:
+        grant = RoomGrant(workspace_id=workspace_id, platform="douyin", room_key=args.room_key,
+                          allow_playback=False)
+        db.add(grant)
+    else:
+        beforehand = {"valid_until": iso(grant.valid_until), "allow_playback": grant.allow_playback,
+                      "revoked": grant.revoked_at is not None}
+        if grant.revoked_at is not None:
+            if not args.restore_revoked:
+                raise ProvisionError("已撤销的授权需要显式恢复和新的审批编号")
+            audits = db.scalars(select(AuditEvent).where(AuditEvent.workspace_id == workspace_id,
+                                                       AuditEvent.action == "operator_provision_room"))
+            if any(event.changes.get("record_id") == grant.id
+                   and event.changes.get("authorization_ref") == args.authorization_ref for event in audits):
+                raise ProvisionError("恢复已撤销授权须使用未用于该房间的新审批编号")
+            if args.playback is None:
+                grant.allow_playback = False
+            grant.revoked_at = None
+    if args.playback is not None:
+        grant.allow_playback = args.playback
+    grant.valid_until = cutoff
+    db.flush()
+    return grant.id, {"record_id": grant.id, "authorization_ref": args.authorization_ref, "before": beforehand,
+                      "after": {"valid_until": iso(cutoff), "allow_playback": grant.allow_playback, "revoked": False}}
+
+
+def provision_voice(db: Session, args: argparse.Namespace, workspace_id: str) -> tuple[str, dict]:
+    provider_id = args.provider_voice_id.strip()
+    label = args.label.strip()
+    if not provider_id or len(provider_id) > 100 or not provider_id.isprintable():
+        raise ProvisionError("音色 ID 无效")
+    if not label or len(label) > 100 or not label.isprintable():
+        raise ProvisionError("音色名称无效")
+    voice = db.scalar(select(VoiceProfile).where(VoiceProfile.workspace_id == workspace_id,
+                                                 VoiceProfile.provider_voice_id == provider_id))
+    beforehand = None
+    if voice is None:
+        voice = VoiceProfile(workspace_id=workspace_id, provider_voice_id=provider_id, label=label, enabled=True)
+        db.add(voice)
+    else:
+        beforehand = {"enabled": voice.enabled}
+        voice.label = label
+        if args.enable:
+            voice.enabled = True
+    db.flush()
+    return voice.id, {"record_id": voice.id, "before": beforehand, "after": {"enabled": voice.enabled}}
+
+
+def main(argv: list[str] | None = None, *, settings: Settings | None = None) -> int:
+    args = parser_for_provisioning().parse_args(argv)
+    if settings is None and not os.getenv("ZBZS_DATABASE_URL"):
+        print("请显式设置目标数据库环境变量 ZBZS_DATABASE_URL。", file=sys.stderr)
+        return 2
+    try:
+        engine = create_engine_for(settings or Settings.from_env())
+        try:
+            with Session(engine) as db, db.begin():
+                actor_id, workspace_id, owner_id = resolve_scope(db, args.actor, args.workspace)
+                if args.command == "room-grant":
+                    record_id, changes = provision_room(db, args, workspace_id)
+                    action = "operator_provision_room"
+                else:
+                    record_id, changes = provision_voice(db, args, workspace_id)
+                    action = "operator_provision_voice"
+                db.add(AuditEvent(actor_id=actor_id, target_id=owner_id, workspace_id=workspace_id,
+                                  action=action, request_id=new_id(), changes=changes))
+        finally:
+            engine.dispose()
+    except (ApiError, ProvisionError) as error:
+        print(f"未写入：{error}", file=sys.stderr)
+        return 2
+    except SQLAlchemyError:
+        print("未写入：数据库操作失败，请核对连接、迁移及并发操作。", file=sys.stderr)
+        return 1
+    print(f"写入成功 {record_id}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

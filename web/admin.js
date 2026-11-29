@@ -1,0 +1,179 @@
+import { idempotencyKey } from './api.js';
+import {
+  el, button, field, options, heading, panel, table, facts, empty, notice, errorArea, run,
+  datetime, businessDay, validityDay, pill, query, showDialog, closeDialog, message,
+} from './ui.js';
+
+function submitButton(label, danger = false) {
+  return el('button', { type: 'submit', class: `btn ${danger ? 'btn-danger' : 'btn-primary'}` }, label);
+}
+
+function secretDialog(title, password, onClose) {
+  if (!password) {
+    showDialog(title, el('div', { class: 'stack' }, notice('服务端已确认该操作完成。若需获取新密码，请重新发起密码重置。'), button('完成', () => { closeDialog(); onClose(); }, 'btn-primary')));
+    return;
+  }
+  const feedback = el('span', { class: 'muted small', role: 'status' });
+  const secret = el('p', { class: 'secret' }, password);
+  showDialog(title, el('div', { class: 'stack' }, notice('初始密码只在本次结果中显示。请通过约定渠道交付给商户。'),
+    secret, el('div', { class: 'actions' }, button('复制密码', async () => {
+      try { await navigator.clipboard.writeText(secret.textContent); feedback.textContent = '已复制'; }
+      catch { feedback.textContent = '请选中密码后手动复制。'; }
+    }), button('完成', () => { closeDialog(); onClose(); }, 'btn-primary'), feedback)));
+}
+
+function showCreate(api, refresh) {
+  const username = el('input', { required: true, minlength: '3', maxlength: '64', autocomplete: 'off', name: 'username' });
+  const workspace = el('input', { required: true, maxlength: '100', name: 'workspace_name' });
+  const valid = el('input', { type: 'date', required: true, min: businessDay(), name: 'valid_until' });
+  const submit = submitButton('创建用户');
+  const error = errorArea();
+  const form = el('form', { class: 'form' }, field('登录账号', username), field('商户名称', workspace),
+    field('服务有效期', valid, '所选日期当天有效，按北京时间计算。'), error, submit);
+  let fingerprint, key;
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    run(submit, error, async () => {
+      const body = { username: username.value.trim(), workspace_name: workspace.value.trim(), valid_until: valid.value };
+      const next = JSON.stringify(body);
+      if (next !== fingerprint) { fingerprint = next; key = idempotencyKey(); }
+      const { data } = await api('/admin/users', { method: 'POST', body, headers: { 'Idempotency-Key': key } });
+      if (!form.closest('dialog')?.open) return;
+      secretDialog('账号已创建', data.initial_password, () => {});
+      await refresh();
+    });
+  });
+  showDialog('创建用户', form);
+}
+
+export function renderUsers(container, api) {
+  const search = el('input', { type: 'search', maxlength: '100', placeholder: '登录账号或商户名称', name: 'q' });
+  const status = el('select', { name: 'status' }, options([['', '全部状态'], ['active', '有效'], ['expired', '已到期'], ['disabled', '已停用']], ''));
+  const submit = submitButton('查询');
+  const form = el('form', { class: 'toolbar surface-body' }, field('搜索用户', search), field('资格状态', status), submit);
+  const results = el('div');
+  let request = 0;
+  let rows = [];
+  let variant = { q: '', status: '' };
+
+  async function load(cursor) {
+    const current = ++request;
+    results.replaceChildren(empty('正在读取用户…'));
+    try {
+      const { data } = await api(`/admin/users${query({ ...variant, cursor, limit: 25 })}`);
+      if (current !== request) return;
+      rows = cursor ? [...rows, ...data.items] : data.items;
+      if (!rows.length) { results.replaceChildren(empty('没有符合条件的用户。')); return; }
+      results.replaceChildren(table(['登录账号', '商户', '有效期', '状态', '最近活动', '操作'], rows.map((user) => [
+        user.username, user.workspace_name, validityDay(user.valid_until) || '—', pill(user.status), datetime(user.last_activity_at),
+        el('a', { href: `#/admin/users/${encodeURIComponent(user.id)}` }, '查看详情'),
+      ])));
+      if (data.next_cursor) results.append(el('div', { class: 'pager' }, button('加载更多', () => load(data.next_cursor), 'btn-small')));
+    } catch (error) {
+      if (current !== request || error.name === 'AbortError') return;
+      results.replaceChildren(notice(message(error), 'inline-error'), button('重试', () => load(cursor)));
+    }
+  }
+
+  form.addEventListener('submit', (event) => { event.preventDefault(); variant = { q: search.value.trim(), status: status.value }; load(); });
+  container.replaceChildren(heading('用户管理', '开通商户并管理账号资格。', button('创建用户', () => showCreate(api, () => load()), 'btn-primary')),
+    el('section', { class: 'surface' }, form, results));
+  return load();
+}
+
+const auditLabels = {
+  create_user: '开户', change_validity: '修改有效期', disable: '停用', reactivate: '恢复',
+  'reset-password': '重置密码', reset_password: '重置密码',
+};
+
+export async function renderUser(container, api, id) {
+  const path = `/admin/users/${encodeURIComponent(id)}`;
+  const result = await api(path);
+  let account = result.data;
+  let auditRows = [];
+  let auditSequence = 0;
+  const audit = el('div');
+  const accountArea = el('div', { class: 'stack' });
+
+  async function loadAudit(cursor) {
+    const current = ++auditSequence;
+    audit.replaceChildren(empty('正在读取管理记录…'));
+    try {
+      const { data } = await api(`${path}/audit${query({ cursor, limit: 25 })}`);
+      if (current !== auditSequence) return;
+      const items = data.items || [];
+      auditRows = cursor ? [...auditRows, ...items] : items;
+      if (!auditRows.length) { audit.replaceChildren(empty('暂无管理记录。')); return; }
+      audit.replaceChildren(table(['时间', '操作', '操作人', '原因', '结果'], auditRows.map((event) => [
+        datetime(event.created_at || event.occurred_at), auditLabels[event.action] || event.action,
+        event.actor, event.reason,
+        event.result === 'success' || !event.result ? '已完成' : event.result,
+      ])));
+      if (data.next_cursor) audit.append(el('div', { class: 'pager' }, button('加载更多', () => loadAudit(data.next_cursor), 'btn-small')));
+    } catch (error) {
+      if (current === auditSequence && error.name !== 'AbortError') audit.replaceChildren(notice(message(error), 'inline-error'), button('重试', () => loadAudit(cursor)));
+    }
+  }
+
+  async function reloadAccount() {
+    account = (await api(path)).data;
+    drawAccount();
+    await loadAudit();
+  }
+
+  function changeExpiry() {
+    const input = el('input', { type: 'date', required: true, min: businessDay(), value: validityDay(account.valid_until) });
+    const submit = submitButton('保存有效期');
+    const error = errorArea();
+    const form = el('form', { class: 'form' }, field('服务有效期', input, '所选日期当天有效，按北京时间计算。'), error, submit);
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      run(submit, error, async () => {
+        await api(path, { method: 'PATCH', body: { valid_until: input.value } });
+        if (!form.closest('dialog')?.open) return;
+        closeDialog();
+        await reloadAccount();
+      });
+    });
+    showDialog('修改商户有效期', form);
+  }
+
+  function changeState(action) {
+    const actionLabels = { disable: '停用账号', reactivate: '恢复账号', 'reset-password': '重置密码' };
+    const explanations = { disable: '商户的登录会话和正在运行的助播将失效。', reactivate: '在有效期内，商户可重新登录并确认开启助播。', 'reset-password': '旧密码和现有会话将失效，新密码只展示一次。' };
+    const label = actionLabels[action];
+    const reason = el('textarea', { required: true, maxlength: '250', rows: '3' });
+    const submit = submitButton(`确认${label}`, action === 'disable');
+    const error = errorArea();
+    const form = el('form', { class: 'form' }, notice(explanations[action]), field('操作原因', reason), error, submit);
+    let priorReason, key;
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      run(submit, error, async () => {
+        const text = reason.value.trim();
+        if (!text) throw new Error('请填写操作原因。');
+        if (text !== priorReason) { priorReason = text; key = idempotencyKey(); }
+        const { data } = await api(`${path}/${action}`, { method: 'POST', body: { reason: text }, headers: { 'Idempotency-Key': key } });
+        if (!form.closest('dialog')?.open) return;
+        if (action === 'reset-password') secretDialog('密码已重置', data.initial_password, () => {});
+        else closeDialog();
+        await reloadAccount();
+      });
+    });
+    showDialog(label, form);
+  }
+
+  function drawAccount() {
+    const isDisabled = account.status === 'disabled';
+    accountArea.replaceChildren(heading(account.workspace_name || account.username, '商户账号详情', el('a', { href: '#/admin/users', class: 'btn' }, '返回用户管理')),
+      panel('账号资格', '', el('div', { class: 'surface-body stack' }, facts([
+        ['登录账号', account.username], ['账号状态', pill(account.status)], ['服务有效期', validityDay(account.valid_until) || '—'], ['最近活动', datetime(account.last_activity_at)],
+      ]), el('div', { class: 'actions' }, button('修改有效期', changeExpiry),
+        button(isDisabled ? '恢复账号' : '停用账号', () => changeState(isDisabled ? 'reactivate' : 'disable'), isDisabled ? '' : 'btn-danger'),
+        button('重置密码', () => changeState('reset-password')),
+        el('a', { class: 'btn', href: `#/admin/analytics?${new URLSearchParams({ user_id: id })}` }, '查看数据分析')))));
+  }
+  drawAccount();
+  container.replaceChildren(accountArea, panel('管理记录', '账号资格及密码操作审计。', audit));
+  await loadAudit();
+}

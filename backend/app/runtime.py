@@ -1,0 +1,396 @@
+import hashlib
+import io
+import math
+import os
+import struct
+import wave
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Annotated, Literal
+from uuid import uuid4
+
+from fastapi import APIRouter, Depends, FastAPI, Header, Query, Request
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from .contracts import ApiError, success
+from .db import get_db
+from .models import Faq, FaqVersion, Installation, Room, WorkspaceSettings, get_active_room_grant
+from .runtime_contracts import utc
+from .runtime_models import CommentEvent, DeviceSignal, LiveIncident, LiveSession, PlaybackTask, RuntimeRequest
+from .runtime_source_config import SourceConfig
+from .security import Principal, authenticate_token, require_android, require_device
+
+router = APIRouter()
+Db = Annotated[Session, Depends(get_db)]
+Android = Annotated[Principal, Depends(require_android)]
+Device = Annotated[Principal, Depends(require_device)]
+Key = Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=128)]
+OCCUPIED = ("starting", "active", "paused", "stopping")
+OPEN_TASKS = ("queued", "generating", "ready", "dispatched", "accepted", "playing")
+LEASE_DURATION = timedelta(seconds=6)
+SIGNAL_TIMEOUT = timedelta(seconds=4)
+SOURCE_START_TIMEOUT = timedelta(seconds=12)
+
+
+class SessionStart(BaseModel):
+    room_id: str
+    device_id: str
+    mode: Literal["shadow", "attended"] = "shadow"
+
+
+class Control(BaseModel):
+    action: Literal["start", "pause", "resume", "takeover", "stop"]
+    expected_generation: int = Field(ge=0)
+    reason: str | None = Field(default=None, max_length=200)
+
+
+class CommentText(BaseModel):
+    text: str = Field(min_length=1, max_length=400)
+
+
+def id_value() -> str:
+    return str(uuid4())
+
+
+def stamp(value: datetime | None) -> str | None:
+    return utc(value).isoformat() if value else None
+
+
+def session_view(row: LiveSession) -> dict:
+    return {
+        "id": row.id, "room_id": row.room_id, "room_label": row.room_label,
+        "device_id": row.device_id, "mode": row.mode, "status": row.status,
+        "generation": row.generation, "platform_session_id": row.platform_session_id, "source": row.source,
+        "started_at": stamp(row.started_at), "ended_at": stamp(row.ended_at),
+        "stop_confirmation": row.stop_confirmation,
+    }
+
+
+def session_for(db: Session, principal: Principal, session_id: str, *, lock: bool = False) -> LiveSession:
+    row = db.get(LiveSession, session_id, with_for_update=lock)
+    if row is None or row.workspace_id != principal.workspace_id:
+        raise ApiError(404, "session_not_found", "场次不存在。")
+    return row
+
+
+def room_grant(db: Session, row: LiveSession, now: datetime):
+    return get_active_room_grant(db, row.workspace_id, row.platform_room_key, now=now)
+
+
+def prior_request(db: Session, actor: Principal, operation: str, key: str, payload: BaseModel):
+    digest = hashlib.sha256(payload.model_dump_json().encode()).hexdigest()
+    record = db.scalar(select(RuntimeRequest).where(
+        RuntimeRequest.user_id == actor.user_id, RuntimeRequest.operation == operation, RuntimeRequest.key == key,
+    ))
+    if record and record.digest != digest:
+        raise ApiError(409, "idempotency_conflict", "请为不同内容使用新的幂等键。")
+    return record, digest
+
+
+def save_request(db: Session, actor: Principal, operation: str, key: str, digest: str, row: LiveSession, now: datetime):
+    db.add(RuntimeRequest(id=id_value(), user_id=actor.user_id, operation=operation, key=key, digest=digest, resource_id=row.id, created_at=now))
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        saved = db.scalar(select(RuntimeRequest).where(
+            RuntimeRequest.user_id == actor.user_id, RuntimeRequest.operation == operation, RuntimeRequest.key == key,
+        ))
+        if saved and saved.digest == digest:
+            return session_for(db, actor, saved.resource_id)
+        raise ApiError(409, "live_conflict", "房间、设备或操作状态已变化，请刷新。") from None
+    return row
+
+
+def incident(db: Session, row: LiveSession, code: str, now: datetime) -> None:
+    db.add(LiveIncident(id=id_value(), session_id=row.id, code=code, occurred_at=now))
+
+
+def invalidate(db: Session, row: LiveSession, next_status: str, *, retain_lease: bool = False) -> None:
+    row.status = next_status
+    row.generation += 1
+    row.lease_id = None
+    row.source_owner = None
+    row.source_expires_at = None
+    if not retain_lease:
+        row.lease_expires_at = None
+    db.execute(update(PlaybackTask).where(
+        PlaybackTask.session_id == row.id, PlaybackTask.status.in_(OPEN_TASKS),
+    ).values(status="stopped"))
+
+
+def finish_stop(row: LiveSession, now: datetime) -> bool:
+    if row.status == "stopping" and (not row.lease_expires_at or utc(row.lease_expires_at) <= now):
+        row.status = "ended"
+        row.ended_at = now
+        row.lease_expires_at = None
+        row.stop_confirmation = "lease_expired"
+        return True
+    return False
+
+
+def expire_active(db: Session, row: LiveSession, now: datetime) -> None:
+    if finish_stop(row, now):
+        return
+    if row.source == "douyinlive" and row.status in ("starting", "active") and (
+        not row.source_expires_at or utc(row.source_expires_at) <= now
+    ):
+        invalidate(db, row, "paused")
+        incident(db, row, "source_lease_expired", now)
+    if row.status == "active" and row.mode == "attended" and (not row.lease_expires_at or utc(row.lease_expires_at) <= now):
+        invalidate(db, row, "paused")
+        incident(db, row, "lease_expired", now)
+
+
+@router.post("/app/sessions")
+def create_session(payload: SessionStart, request: Request, db: Db, actor: Android, key: Key):
+    record, digest = prior_request(db, actor, "create_session", key, payload)
+    if record:
+        return success(request, session_view(session_for(db, actor, record.resource_id)), status=201)
+    room = db.get(Room, payload.room_id)
+    device = db.get(Installation, payload.device_id)
+    if not room or not device or room.workspace_id != actor.workspace_id or device.workspace_id != actor.workspace_id or device.user_id != actor.user_id or device.revoked_at:
+        raise ApiError(404, "room_or_device_not_found", "房间或设备不存在。")
+    now = datetime.now(UTC)
+    row = LiveSession(
+        id=id_value(), workspace_id=room.workspace_id, room_id=room.id, device_id=device.id,
+        room_label=room.label, platform_room_key=room.room_key, user_id=actor.user_id,
+        controller_session_id=actor.session_id, mode=payload.mode, status="ready", created_at=now,
+        source="fixture" if request.app.state.runtime_fixture else "douyinlive",
+    )
+    if not room_grant(db, row, now):
+        raise ApiError(403, "room_authorization_required", "房间授权无效。")
+    db.add(row)
+    return success(request, session_view(save_request(db, actor, "create_session", key, digest, row, now)), status=201)
+
+
+@router.get("/app/sessions/current")
+def current_session(device_id: str, request: Request, db: Db, actor: Android):
+    row = db.scalar(select(LiveSession).where(
+        LiveSession.device_id == device_id, LiveSession.workspace_id == actor.workspace_id,
+        LiveSession.user_id == actor.user_id, LiveSession.status.in_(OCCUPIED),
+    ).with_for_update())
+    if row:
+        expire_active(db, row, datetime.now(UTC))
+        db.commit()
+    return success(request, session_view(row) if row and row.status in OCCUPIED else None)
+
+
+@router.get("/app/sessions/{session_id}")
+def get_session(session_id: str, request: Request, db: Db, actor: Android):
+    row = session_for(db, actor, session_id, lock=True)
+    expire_active(db, row, datetime.now(UTC))
+    db.commit()
+    return success(request, session_view(row))
+
+
+@router.get("/app/sessions/{session_id}/comments")
+def session_comments(session_id: str, request: Request, db: Db, actor: Android, limit: int = Query(30, ge=1, le=100)):
+    row = session_for(db, actor, session_id)
+    events = db.scalars(select(CommentEvent).where(CommentEvent.session_id == row.id)
+                        .order_by(CommentEvent.received_at.desc(), CommentEvent.id.desc()).limit(limit))
+    return success(request, {"items": [{
+        "id": event.id, "text": event.text, "source_at": stamp(event.source_at),
+        "received_at": stamp(event.received_at), "decision": event.decision,
+    } for event in events]})
+
+
+@router.post("/app/sessions/{session_id}/controls")
+def control_session(session_id: str, payload: Control, request: Request, db: Db, actor: Android, key: Key):
+    operation = "session:" + session_id
+    row = session_for(db, actor, session_id, lock=True)
+    if row.user_id != actor.user_id:
+        raise ApiError(403, "session_control_forbidden", "该场次由其他成员控制。")
+    record, digest = prior_request(db, actor, operation, key, payload)
+    if record:
+        return success(request, session_view(row), status=202 if payload.action in {"start", "stop"} else 200)
+    now = datetime.now(UTC)
+    expire_active(db, row, now)
+    if row.generation != payload.expected_generation:
+        db.commit()
+        raise ApiError(409, "generation_conflict", "场次代次已更新。", {"current_generation": row.generation})
+    action = payload.action
+    if action in {"start", "resume"}:
+        if row.status != ("ready" if action == "start" else "paused"):
+            raise ApiError(409, "session_state_conflict", "当前状态不允许开场或恢复。")
+        if ((row.source == "douyinlive" and request.app.state.runtime_source is None)
+                or (row.source == "fixture" and not request.app.state.runtime_fixture)):
+            raise ApiError(409, "comment_source_unavailable", "当前未接入可用的评论源。")
+        if row.source == "douyinlive" and row.mode == "attended" and not request.app.state.runtime_source.timestamp_unit:
+            raise ApiError(409, "source_timing_unverified", "当前来源的评论时间尚未核对。可先使用影子观察。")
+        grant = room_grant(db, row, now)
+        if not grant or row.mode == "attended" and not grant.allow_playback:
+            raise ApiError(403, "room_authorization_required", "房间权限不允许当前模式。")
+        signal = db.get(DeviceSignal, row.device_id)
+        if row.mode == "attended" and (not signal or not signal.usb_ready or utc(signal.seen_at) <= now - SIGNAL_TIMEOUT):
+            raise ApiError(409, "device_route_unavailable", "请在 Android 连接并确认 USB 音频路由。")
+        stale = db.scalars(select(LiveSession).where(
+            LiveSession.id != row.id, LiveSession.status == "stopping",
+            (LiveSession.device_id == row.device_id) | (LiveSession.platform_room_key == row.platform_room_key),
+        ).with_for_update())
+        for other in stale:
+            finish_stop(other, now)
+        db.flush()
+        row.generation += 1
+        row.controller_session_id = actor.session_id
+        row.status = "starting"
+        if row.source == "fixture":
+            row.status = "active"
+            row.started_at = row.started_at or now
+            row.platform_session_id = row.platform_session_id or "fixture-" + row.id
+            if row.mode == "attended":
+                row.lease_id = id_value()
+                row.lease_expires_at = lease_deadline(now, actor.valid_until, grant)
+        else:
+            row.source_expires_at = now + SOURCE_START_TIMEOUT
+    elif action in {"pause", "takeover"} and row.status in {"starting", "active"}:
+        invalidate(db, row, "paused")
+    elif action == "stop" and row.status in {"ready", *OCCUPIED}:
+        invalidate(db, row, "stopping", retain_lease=True)
+        finish_stop(row, now)
+    else:
+        raise ApiError(409, "session_state_conflict", "当前状态不允许此操作。")
+    row = save_request(db, actor, operation, key, digest, row, now)
+    return success(request, session_view(row), status=202 if action in {"start", "stop"} else 200)
+
+
+def lease_deadline(now, valid_until, grant, source_expires_at=None):
+    cutoffs = [now + LEASE_DURATION]
+    for value in (valid_until, grant.valid_until, source_expires_at):
+        if value:
+            cutoffs.append(utc(value))
+    return min(cutoffs)
+
+
+def published_answer(db, row, text):
+    return db.scalar(select(FaqVersion).join(Faq, Faq.id == FaqVersion.faq_id).where(
+        FaqVersion.workspace_id == row.workspace_id, FaqVersion.room_id == row.room_id,
+        FaqVersion.revision == Faq.published_revision, func.lower(FaqVersion.question) == text.casefold(),
+    ).order_by(FaqVersion.faq_id).limit(1))
+
+
+def queue_has_room(db, row, now):
+    waiting = db.scalar(select(func.count()).select_from(PlaybackTask).where(
+        PlaybackTask.session_id == row.id, PlaybackTask.status.in_(OPEN_TASKS), PlaybackTask.expires_at > now,
+    ))
+    return waiting < 5
+
+
+def fixture_audio() -> bytes:
+    stream = io.BytesIO()
+    frames = bytearray()
+    for sample in range(8400):
+        frames.extend(struct.pack("<h", int(1300 * math.sin(2 * math.pi * 440 * sample / 24000))))
+    with wave.open(stream, "wb") as output:
+        output.setnchannels(1)
+        output.setsampwidth(2)
+        output.setframerate(24000)
+        output.writeframes(frames)
+    return stream.getvalue()
+
+
+@router.post("/app/sessions/{session_id}/fixture-comments")
+def fixture_comment(session_id: str, payload: CommentText, request: Request, db: Db, actor: Android):
+    if not request.app.state.runtime_fixture:
+        raise ApiError(404, "fixture_unavailable", "联调入口未启用。")
+    row = session_for(db, actor, session_id, lock=True)
+    now = datetime.now(UTC)
+    expire_active(db, row, now)
+    if row.user_id != actor.user_id or row.source != "fixture" or row.status != "active" or not room_grant(db, row, now):
+        db.commit()
+        raise ApiError(409, "session_inactive", "当前场次无法处理评论。")
+    text = payload.text.strip()
+    if not text:
+        raise ApiError(422, "empty_comment", "评论正文不能为空。")
+    faq = published_answer(db, row, text)
+    decision = "handoff" if faq is None else "shadow" if row.mode == "shadow" else "queued"
+    event = CommentEvent(id=id_value(), session_id=row.id, text=text, source="fixture", received_at=now, decision=decision)
+    db.add(event)
+    task = None
+    if decision == "queued":
+        if not queue_has_room(db, row, now):
+            event.decision = "queue_full"
+        else:
+            settings = db.get(WorkspaceSettings, row.workspace_id)
+            audio = fixture_audio()
+            task = PlaybackTask(
+                id=id_value(), session_id=row.id, comment_id=event.id, answer=faq.answer,
+                generation=row.generation, faq_revision=faq.revision, config_revision=settings.revision,
+                voice_profile_id=settings.voice_profile_id, expires_at=now + timedelta(seconds=12), created_at=now,
+                audio_sha256=hashlib.sha256(audio).hexdigest(), audio_size=len(audio), duration_ms=350,
+            )
+            directory = request.app.state.runtime_media
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / f"{task.id}.wav").write_bytes(audio)
+            db.add(task)
+    db.commit()
+    return success(request, {"event_id": event.id, "decision": event.decision, "task_id": task.id if task else None})
+
+
+def playback_session(db, session_id, device, now, *, lock=False):
+    row = db.get(LiveSession, session_id, with_for_update=lock)
+    if not row or row.workspace_id != device.workspace_id or row.device_id != device.installation_id:
+        return None
+    if row.source == "douyinlive" and (not row.source_expires_at or utc(row.source_expires_at) <= now):
+        return None
+    grant = room_grant(db, row, now)
+    if row.status != "active" or row.mode != "attended" or not row.lease_id or not row.lease_expires_at or utc(row.lease_expires_at) <= now or not grant or not grant.allow_playback:
+        return None
+    return row
+
+
+@router.get("/devices/media/{media_id}")
+def device_media(media_id: str, task_id: str, request: Request, db: Db, device: Device):
+    task = db.get(PlaybackTask, task_id) if media_id == task_id else None
+    now = datetime.now(UTC)
+    row = playback_session(db, task.session_id, device, now) if task else None
+    if not task or not row or task.generation != row.generation or task.status not in {"dispatched", "accepted", "playing"} or utc(task.expires_at) <= now:
+        raise ApiError(404, "media_not_available", "音频不再可用。")
+    path = request.app.state.runtime_media / f"{task.id}.wav"
+    if not path.is_file():
+        raise ApiError(404, "media_not_available", "音频不再可用。")
+    return FileResponse(path, media_type="audio/wav", headers={"Cache-Control": "private, no-store"})
+
+
+def configure_runtime(app: FastAPI) -> None:
+    from .runtime_reports import reports_router
+    from .runtime_stream import stream_router
+
+    app.state.runtime_fixture = bool(app.state.settings.dev_mode and app.state.settings.fixture_source)
+    app.state.runtime_source = SourceConfig.from_env()
+    app.state.runtime_media = media_directory()
+    app.state.invalidate_live_access = invalidate_live_access
+    app.include_router(router, prefix="/api/v1/live")
+    app.include_router(stream_router, prefix="/api/v1/live")
+    app.include_router(reports_router, prefix="/api/v1/live")
+    web = Path(__file__).resolve().parents[2] / "web"
+    if (web / "index.html").is_file():
+        app.mount("/", StaticFiles(directory=web, html=True), name="web")
+
+
+def media_directory():
+    return Path(os.getenv("ZBZS_MEDIA_DIR", Path(__file__).resolve().parents[1] / "data" / "media")).resolve()
+
+
+def invalidate_live_access(db, workspace_id, user_id=None, auth_session_id=None, reason="access_revoked", valid_until=None):
+    now = datetime.now(UTC)
+    if workspace_id is None:
+        return
+    filters = [LiveSession.workspace_id == workspace_id, LiveSession.status.in_(("ready", *OCCUPIED))]
+    if user_id is not None:
+        filters.append(LiveSession.user_id == user_id)
+    if auth_session_id is not None:
+        filters.append(LiveSession.controller_session_id == auth_session_id)
+    rows = db.scalars(select(LiveSession).where(*filters).with_for_update())
+    for row in rows:
+        if valid_until and utc(valid_until) > now and (not row.lease_expires_at or utc(row.lease_expires_at) <= utc(valid_until)):
+            continue
+        if row.status != "stopping":
+            invalidate(db, row, "stopping", retain_lease=True)
+            incident(db, row, reason, now)
+        finish_stop(row, now)

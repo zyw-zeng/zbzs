@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="same-origin">
+  <title>直播助手数据端</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">跳转至主要内容</a>
+  <header class="topbar">
+    <div class="wrap topbar-inner">
+      <span class="brand">
+        <span class="brand-mark" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span></span>
+        直播助手数据端
+      </span>
+      <div id="account" class="account" hidden>
+        <span id="account-name"></span><button id="logout" class="btn btn-small" type="button">退出登录</button>
+      </div>
+    </div>
+  </header>
+  <div class="wrap">
+    <nav id="navigation" class="navigation" aria-label="页面导航" hidden></nav>
+    <main id="main" tabindex="-1" aria-live="off"><p class="empty" role="status">正在验证登录状态…</p></main>
+  </div>
+  <dialog id="dialog" aria-labelledby="dialog-title">
+    <header class="dialog-head"><h2 id="dialog-title"></h2><button id="dialog-close" class="btn btn-small" type="button">关闭</button></header>
+    <div id="dialog-content" class="dialog-body"></div>
+  </dialog>
+  <noscript><p class="wrap inline-error">请启用 JavaScript 后使用直播助手数据端。</p></noscript>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

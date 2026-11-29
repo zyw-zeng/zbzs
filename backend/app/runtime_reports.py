@@ -1,0 +1,129 @@
+from collections import Counter
+from datetime import UTC, datetime, timedelta
+from typing import Annotated, Literal
+from zoneinfo import ZoneInfo
+
+from fastapi import APIRouter, Depends, Query, Request
+from sqlalchemy import func, select
+
+from .contracts import ApiError, success
+from .models import Membership, Room, Workspace
+from .runtime import Db, SIGNAL_TIMEOUT, session_view, stamp
+from .runtime_contracts import report_window, utc
+from .runtime_models import DeviceSignal, LiveIncident, LiveSession, PlaybackTask
+from .security import Principal, require_admin, require_merchant
+
+reports_router = APIRouter()
+Admin = Annotated[Principal, Depends(require_admin)]
+Merchant = Annotated[Principal, Depends(require_merchant)]
+Report = Literal["summary", "trends", "sessions", "exceptions"]
+
+
+def report_rows(db, start, end, workspace_id, room_id):
+    query = select(LiveSession).where(
+        LiveSession.started_at >= start, LiveSession.started_at < end, LiveSession.mode == "attended",
+    )
+    if workspace_id is not None:
+        query = query.where(LiveSession.workspace_id == workspace_id)
+    if room_id is not None:
+        query = query.where(LiveSession.room_id == room_id)
+    return list(db.scalars(query.order_by(LiveSession.started_at.desc(), LiveSession.id.desc())))
+
+
+def report_counts(db, ids):
+    replies = dict(db.execute(select(PlaybackTask.session_id, func.count()).where(
+        PlaybackTask.session_id.in_(ids), PlaybackTask.kind == "reply", PlaybackTask.status == "completed",
+    ).group_by(PlaybackTask.session_id)).all())
+    incidents = list(db.scalars(select(LiveIncident).where(LiveIncident.session_id.in_(ids)).order_by(LiveIncident.occurred_at)))
+    return replies, incidents
+
+
+def report_result(db, report, days, workspace_id, room_id, cursor, limit):
+    if days not in {7, 30}:
+        raise ApiError(422, "invalid_report_days", "统计区间只能选择 7 天或 30 天。")
+    now = datetime.now(UTC)
+    start, end = report_window(now, days)
+    sessions = report_rows(db, start, end, workspace_id, room_id)
+    replies, incidents = report_counts(db, [row.id for row in sessions])
+    fault_counts = Counter(item.session_id for item in incidents)
+    if report == "summary":
+        online = select(func.count()).select_from(DeviceSignal).where(DeviceSignal.seen_at > now - SIGNAL_TIMEOUT)
+        running = select(func.count()).select_from(LiveSession).where(
+            LiveSession.status == "active", LiveSession.lease_expires_at > now,
+        )
+        if workspace_id is not None:
+            online = online.where(DeviceSignal.workspace_id == workspace_id)
+            running = running.where(LiveSession.workspace_id == workspace_id)
+        if room_id is not None:
+            running = running.where(LiveSession.room_id == room_id)
+        return {"active_users": len({row.workspace_id for row in sessions}), "active_sessions": db.scalar(running),
+                "session_count": len(sessions), "reply_count": sum(replies.values()),
+                "incident_session_count": len(fault_counts), "incident_count": len(incidents),
+                "online_devices": db.scalar(online), "window_start": stamp(start), "window_end": stamp(end), "as_of": stamp(now)}
+    if report == "exceptions":
+        counts = Counter(item.code for item in incidents)
+        return {"items": [{"code": code, "count": count} for code, count in sorted(counts.items())]}
+    if report == "trends":
+        zone = ZoneInfo("Asia/Shanghai")
+        by_day = {}
+        for offset in range(days):
+            day = (start.astimezone(zone).date() + timedelta(days=offset)).isoformat()
+            by_day[day] = {"day": day, "session_count": 0, "reply_count": 0, "incident_session_count": 0}
+        for row in sessions:
+            item = by_day[utc(row.started_at).astimezone(zone).date().isoformat()]
+            item["session_count"] += 1
+            item["reply_count"] += replies.get(row.id, 0)
+            item["incident_session_count"] += int(row.id in fault_counts)
+        return {"items": list(by_day.values())}
+    start_index = 0
+    if cursor:
+        cursor_index = next((index for index, row in enumerate(sessions) if row.id == cursor), None)
+        if cursor_index is None:
+            raise ApiError(422, "invalid_cursor", "游标不适用于当前筛选。")
+        start_index = cursor_index + 1
+    items = sessions[start_index:start_index + limit]
+    names = dict(db.execute(select(Workspace.id, Workspace.name).where(Workspace.id.in_({row.workspace_id for row in items}))).all())
+    return {"items": [{**session_view(row), "workspace_name": names.get(row.workspace_id),
+                       "reply_count": replies.get(row.id, 0), "incident_count": fault_counts[row.id]} for row in items],
+            "next_cursor": items[-1].id if items and start_index + limit < len(sessions) else None}
+
+
+@reports_router.get("/reports/{report}")
+def merchant_report(report: Report, request: Request, db: Db, actor: Merchant, range_days: int = 7,
+                    room_id: str | None = None, cursor: str | None = None, limit: int = Query(50, ge=1, le=100)):
+    if room_id:
+        room = db.get(Room, room_id)
+        if not room or room.workspace_id != actor.workspace_id:
+            raise ApiError(404, "room_not_found", "房间不存在。")
+    return success(request, report_result(db, report, range_days, actor.workspace_id, room_id, cursor, limit))
+
+
+@reports_router.get("/admin/analytics/{report}")
+def admin_report(report: Report, request: Request, db: Db, actor: Admin, range_days: int = 7,
+                 user_id: str | None = None, cursor: str | None = None, limit: int = Query(50, ge=1, le=100)):
+    workspace_id = None
+    if user_id:
+        workspace_id = db.scalar(select(Membership.workspace_id).where(Membership.user_id == user_id).limit(1))
+        if not workspace_id:
+            raise ApiError(404, "user_not_found", "商户不存在。")
+    return success(request, report_result(db, report, range_days, workspace_id, None, cursor, limit))
+
+
+def report_detail(db, session_id, workspace_id):
+    row = db.get(LiveSession, session_id)
+    if not row or workspace_id is not None and row.workspace_id != workspace_id:
+        raise ApiError(404, "session_not_found", "场次不存在。")
+    replies, incidents = report_counts(db, [row.id])
+    workspace = db.get(Workspace, row.workspace_id)
+    return {**session_view(row), "workspace_name": workspace.name, "reply_count": replies.get(row.id, 0),
+            "incident_count": len(incidents), "incidents": [{"code": item.code, "occurred_at": stamp(item.occurred_at)} for item in incidents]}
+
+
+@reports_router.get("/reports/sessions/{session_id}")
+def merchant_detail(session_id: str, request: Request, db: Db, actor: Merchant):
+    return success(request, report_detail(db, session_id, actor.workspace_id))
+
+
+@reports_router.get("/admin/analytics/sessions/{session_id}")
+def admin_detail(session_id: str, request: Request, db: Db, actor: Admin):
+    return success(request, report_detail(db, session_id, None))

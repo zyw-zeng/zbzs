@@ -1,0 +1,131 @@
+const base = '/api/v1/live';
+const storageKey = 'live-assistant.web.refresh';
+let tokens = null;
+let refreshInFlight = null;
+let authGeneration = 0;
+
+class ApiError extends Error {
+  constructor(status, error, requestId) {
+    super(error?.message || '请求未完成，请稍后重试。');
+    this.status = status;
+    this.code = error?.code;
+    this.details = error?.details;
+    this.requestId = requestId;
+  }
+}
+
+function rememberedToken() {
+  try { return sessionStorage.getItem(storageKey); } catch { return null; }
+}
+
+function remember(value) {
+  try {
+    if (value) sessionStorage.setItem(storageKey, value);
+    else sessionStorage.removeItem(storageKey);
+  } catch {
+    // The active tab can still use its current session when storage is unavailable.
+  }
+}
+
+function saveTokens(data) {
+  tokens = { access: data.access_token, refresh: data.refresh_token || tokens?.refresh || rememberedToken() };
+  remember(tokens.refresh);
+}
+
+function clearTokens() {
+  authGeneration += 1;
+  tokens = null;
+  refreshInFlight = null;
+  remember(null);
+}
+
+async function request(path, { method = 'GET', body, headers = {}, token, signal } = {}) {
+  const requestHeaders = new Headers(headers);
+  requestHeaders.set('Accept', 'application/json');
+  if (body !== undefined) requestHeaders.set('Content-Type', 'application/json');
+  if (token) requestHeaders.set('Authorization', `Bearer ${token}`);
+  const response = await fetch(`${base}${path}`, {
+    method, headers: requestHeaders, signal, cache: 'no-store',
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const envelope = await response.json().catch(() => null);
+  const requestId = envelope?.request_id;
+  if (!response.ok) throw new ApiError(response.status, envelope?.error, requestId);
+  if (!envelope && response.status !== 204) throw new ApiError(502, { message: '服务返回了无效响应。' });
+  return { data: envelope?.data, etag: response.headers.get('ETag'), requestId };
+}
+
+function refreshSession() {
+  const credential = tokens?.refresh || rememberedToken();
+  if (!credential) return Promise.reject(new ApiError(401, { message: '请重新登录。' }));
+  if (refreshInFlight) return refreshInFlight;
+  const generation = authGeneration;
+  const pending = request('/auth/refresh', {
+    method: 'POST', body: { refresh_token: credential },
+  }).then(({ data }) => {
+    if (generation !== authGeneration) throw new ApiError(401, { message: '会话已结束。' });
+    saveTokens(data);
+    return data;
+  }).catch((error) => {
+    if (generation === authGeneration && [401, 403].includes(error.status)) clearTokens();
+    throw error;
+  }).finally(() => {
+    if (refreshInFlight === pending) refreshInFlight = null;
+  });
+  refreshInFlight = pending;
+  return pending;
+}
+
+export async function login(username, password) {
+  const { data } = await request('/auth/login', { method: 'POST', body: { username, password, client: 'web' } });
+  clearTokens();
+  saveTokens(data);
+  return data.user;
+}
+
+export async function resume() {
+  if (!rememberedToken()) return null;
+  try {
+    const data = await refreshSession();
+    return data.user || (await api('/me')).data;
+  } catch (error) {
+    if ([401, 403].includes(error.status)) return null;
+    throw error;
+  }
+}
+
+export async function logout() {
+  // Wait for a competing token rotation before revoking the latest session.
+  if (refreshInFlight) await refreshInFlight.catch(() => {});
+  try {
+    if (tokens?.access || tokens?.refresh) await api('/auth/logout', { method: 'POST' });
+  } finally {
+    clearTokens();
+  }
+}
+
+export async function api(path, options = {}) {
+  const generation = authGeneration;
+  const access = tokens?.access;
+  try {
+    return await request(path, { ...options, token: access });
+  } catch (error) {
+    if (error.status !== 401 || options.signal?.aborted || generation !== authGeneration) throw error;
+    try {
+      if (!tokens?.access || tokens.access === access) await refreshSession();
+    } catch (refreshError) {
+      if ([401, 403].includes(refreshError.status) && (generation === authGeneration || !tokens)) {
+        clearTokens();
+        window.dispatchEvent(new Event('live:session-ended'));
+      }
+      throw refreshError;
+    }
+    if (generation !== authGeneration) throw error;
+    return request(path, { ...options, token: tokens?.access });
+  }
+}
+
+export function idempotencyKey() {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
