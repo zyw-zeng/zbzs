@@ -1,6 +1,8 @@
 # 抖音直播助手
 
-项目包含 FastAPI 后端、管理员与商户 Web、Kotlin Android 客户端。产品与原型见[设计资料](docs/README.md)，接口与状态约定见[后端详细设计](docs/backend-design.zh-CN.md)。
+项目包含 FastAPI 后端、管理员与商户 Web、Kotlin Android 客户端。
+
+[设计资料总览](docs/README.md) · [可点击原型](docs/android-live-assistant-prototype.zh-CN.html) · [历史方案与原型](docs/archive/README.md) · [后端详细设计](docs/backend-design.zh-CN.md)
 
 ## 部署真实房间试点
 
