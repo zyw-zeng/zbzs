@@ -2539,17 +2539,26 @@ class MainActivity : Activity() {
     private fun showStartReadiness(target: LiveStartTarget, roomLabel: String, currentTarget: () -> LiveStartTarget?,
                                    onConfirm: (() -> Unit)? = null, confirmation: SceneCheckControl = SceneCheckControl.START,
                                     transferWaiting: () -> Boolean = { false }, readyDraft: Boolean = false) {
-        val scope = api.loginScope ?: return
+        val scope = api.loginScope?.takeIf(foregroundAuth::ownsLogin) ?: return
+        val visit = foregroundAuth.foregroundVisit ?: return
         if (target.roomId.isEmpty() || target.mode !in listOf("shadow", "attended") || currentTarget() != target) return
         startReadinessDialog?.dismiss()
         val localId = deviceId
         val epoch = liveViewEpoch
         val stopVersion = PlaybackStatus.stopVersion.get()
-        val path = target.path(localId)
         val content = linear().apply { setPadding(dp(22), dp(6), dp(22), dp(10)) }
         content.heading(roomLabel.ifEmpty { target.roomId }, 16)
         content.description(if (target.attended) "值守播报" else "影子观察")
         val local = linear().also { content.addView(it) }
+        val planInput = content.field("计划时长（分钟，选填）", "", "例如 60", InputType.TYPE_CLASS_NUMBER)
+        val planButton = content.action("核对计划时长", false) { }
+        val planNote = "按本次读取授权的时刻起算。开播推迟时请重新核对。"
+        val planResult = content.description(planNote).apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+        var planInputVersion = 0L
+        observeText(planInput) {
+            planInputVersion++
+            planResult.text = if (planInput.text.isBlank()) planNote else "已调整时长，请点「核对计划时长」。"
+        }
         content.heading("弹幕接入", 16)
         content.description("检查期间可等待普通弹幕，也可请观众发一条。观察窗口为 $ROOM_SOURCE_CHECK_SECONDS 秒。")
         val sourceButton = content.action("检查弹幕接入", false) { }
@@ -2569,7 +2578,9 @@ class MainActivity : Activity() {
                 else setPositiveButton(confirmation.confirmationLabel, null).setNegativeButton("取消", null)
             }.create()
 
+        val open = AtomicBoolean(true)
         fun showingCurrentTarget() = startReadinessDialog === dialog && dialog.isShowing && !isDestroyed && loggedIn &&
+            foregroundAuth.foregroundVisit == visit && foregroundAuth.ownsLogin(scope) &&
             currentPage == "直播" && epoch == liveViewEpoch && deviceId == localId && currentTarget() == target
 
         fun sameAccount(): Boolean = api.isCurrent(scope)
@@ -2628,29 +2639,43 @@ class MainActivity : Activity() {
         }
 
         dialog.setOnDismissListener {
+            open.set(false)
             sourceRequest?.cancel(true)
             if (startReadinessDialog === dialog) startReadinessDialog = null
         }
         dialog.setOnShowListener {
+            dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
             val refresh = dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
             val start = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
             val resuming = confirmation == SceneCheckControl.RESUME
             var lastAcceptedTime: Instant? = null
             var roomAuthorizationProblem: String? = null
-            fun load() {
+            fun load(plannedMinutes: Int? = null) {
                 if (!isCurrent()) {
                     dialog.dismiss()
                     return
                 }
+                if (!refresh.isEnabled) return
+                val checkedInput = planInputVersion
                 refresh.isEnabled = false
-                if (onConfirm != null) start.isEnabled = false
-                roomAuthorizationProblem = null
-                feedback.visibility = View.GONE
+                planButton.isEnabled = false
                 paintLocal()
-                remote.removeAllViews()
-                remote.description("正在读取服务端检查…")
+                if (plannedMinutes == null) {
+                    if (onConfirm != null) start.isEnabled = false
+                    roomAuthorizationProblem = null
+                    feedback.visibility = View.GONE
+                    remote.removeAllViews()
+                    remote.description("正在读取服务端检查…")
+                    if (planInput.text.isNotBlank()) planResult.text = "请重新核对计划时长。"
+                } else {
+                    planResult.text = "正在核对 $plannedMinutes 分钟的授权覆盖…"
+                }
+                val path = target.path(localId, plannedMinutes)
                 commentJobs.execute {
-                    val result = runCatching { api.call("GET", path, expectedScope = scope).data }
+                    val result = runCatching {
+                        api.call("GET", path, expectedScope = scope,
+                            canSend = { open.get() && foregroundAuth.foregroundVisit == visit }).data
+                    }
                     main.post {
                         val error = result.exceptionOrNull()
                         if (showingCurrentTarget() && (sameAccount() || api.user == null) && error is ApiError &&
@@ -2665,20 +2690,32 @@ class MainActivity : Activity() {
                             return@post
                         }
                         refresh.isEnabled = true
+                        planButton.isEnabled = true
                         if (onConfirm != null) start.isEnabled = true
-                        paintLocal()
-                        remote.removeAllViews()
-                        remote.heading("服务端检查", 16)
+                        if (plannedMinutes != null && checkedInput != planInputVersion) return@post
                         val snapshot = result.getOrNull()
                         val asOf = snapshot?.let {
                             currentStartReadinessTime(target, it.text("room_id"), it.text("mode"), it.text("as_of"), lastAcceptedTime)
                         }
-                        if (asOf != null) lastAcceptedTime = asOf
-                        val time = asOf?.toString()?.let(::diagnosticTime)
+                        if (plannedMinutes != null) {
+                            val plan = snapshot?.optJSONObject("plan")
+                            val coverage = if (asOf == null || plan == null) null else
+                                startReadinessPlanText(asOf, plannedMinutes, plan.opt("minutes"), plan::text)
+                            planResult.text = coverage
+                                ?: "暂无法核对计划时长。旧版服务可能不提供此结果。"
+                        }
                         val checks = snapshot?.takeIf { asOf != null }?.optJSONObject("checks")
                         val authorization = checks?.text("room_authorization")
-                        roomAuthorizationProblem = liveStartAuthorizationProblem(authorization, target.attended, readyDraft, resuming)
-                        val lines = checks?.let { liveStartReadinessLines(it::text, roomAuthorizationProblem.takeIf { onConfirm == null }) }
+                        val authorizationProblem = liveStartAuthorizationProblem(authorization, target.attended, readyDraft, resuming)
+                        val lines = checks?.let { liveStartReadinessLines(it::text, authorizationProblem.takeIf { onConfirm == null }) }
+                        if (plannedMinutes != null && lines == null && authorizationProblem == null) return@post
+                        roomAuthorizationProblem = authorizationProblem
+                        paintLocal()
+                        feedback.visibility = View.GONE
+                        remote.removeAllViews()
+                        remote.heading("服务端检查", 16)
+                        if (asOf != null) lastAcceptedTime = asOf
+                        val time = asOf?.toString()?.let(::diagnosticTime)
                         if (time != null && lines != null) {
                             lines.forEach { remote.description(it) }
                             remote.description("读取时间  $time")
@@ -2727,6 +2764,14 @@ class MainActivity : Activity() {
                 onConfirm()
             }
             refresh.setOnClickListener { load() }
+            planButton.setOnClickListener {
+                val minutes = liveStartPlannedMinutes(planInput.text.toString())
+                if (minutes == null) planResult.text = "请输入大于 0 的整数分钟（最多 2147483647）。"
+                else {
+                    getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(planInput.windowToken, 0)
+                    load(minutes)
+                }
+            }
             load()
         }
         startReadinessDialog = dialog

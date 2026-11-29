@@ -7,7 +7,6 @@ import os
 import re
 import sys
 from contextlib import aclosing
-from datetime import timedelta
 from pathlib import Path
 from uuid import UUID
 
@@ -16,7 +15,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from .adapters.douyinlive import TIMESTAMP_PROXIMITY_SECONDS, CommentCandidate, DouyinLiveAdapter, RoomStatus, SourceUnavailable
-from .authorization_window import AuthorizationWindow, authorization_window
+from .authorization_window import AuthorizationWindow, authorization_plan, authorization_window
 from .config import Settings
 from .db import as_utc, create_engine_for, iso, utc_now
 from .models import Entitlement, Membership, Room, User, VoiceProfile, WorkspaceSettings, get_active_room_grant
@@ -192,8 +191,9 @@ def main(argv=None) -> int:
     if args.mode == "attended":
         requirements.update(timestamp="configured", voice="ready", tts="configured")
     now = utc_now()
+    minutes = args.planned_minutes
     try:
-        ends_at = now + timedelta(minutes=args.planned_minutes) if args.planned_minutes is not None else None
+        plan = authorization_plan(None, now, minutes) if minutes is not None else None
     except OverflowError:
         print("计划结束时间超出可用日期范围。", file=sys.stderr)
         return 2
@@ -224,13 +224,9 @@ def main(argv=None) -> int:
     ready = all(checks[name] == expected for name, expected in requirements.items())
     result = {"as_of": iso(utc_now()), "mode": args.mode,
               "checks": checks, "observation": observation, "authorization_window": window.to_dict() if window else None}
-    if ends_at is not None:
-        coverage = "unavailable"
-        if window is not None:
-            coverage = "covered" if window.valid_until > ends_at else "expires_by_plan_end"
-        result["plan"] = {"minutes": args.planned_minutes, "starts_at": iso(now), "ends_at": iso(ends_at),
-                          "coverage": coverage}
-        ready = ready and coverage == "covered"
+    if plan is not None:
+        result["plan"] = authorization_plan(window, now, minutes) if window is not None else plan
+        ready = ready and result["plan"]["coverage"] == "covered"
     result["ready_for_field_check"] = ready
     if diagnosis is not None:
         result["timestamp_evidence"] = diagnosis.result()

@@ -21,10 +21,11 @@ internal fun <Scope : Any> selectedLiveRoomId(authorizedIds: List<String>, defau
 internal data class LiveStartTarget(val roomId: String, val mode: String, val narrationEnabled: Boolean) {
     val attended: Boolean get() = mode == "attended"
 
-    fun path(deviceId: String): String = buildString {
+    fun path(deviceId: String, plannedMinutes: Int? = null): String = buildString {
         append("app/rooms/${URLEncoder.encode(roomId, "UTF-8")}/start-readiness")
         append("?mode=$mode&narration_enabled=$narrationEnabled")
         if (deviceId.isNotEmpty()) append("&device_id=${URLEncoder.encode(deviceId, "UTF-8")}")
+        if (plannedMinutes != null) append("&planned_minutes=$plannedMinutes")
     }
 }
 
@@ -40,6 +41,32 @@ internal fun currentStartReadinessTime(target: LiveStartTarget, roomId: String, 
                                        lastAccepted: Instant?): Instant? {
     if (target.roomId != roomId || target.mode != mode) return null
     return startReadinessInstant(asOf)?.takeIf { lastAccepted == null || !it.isBefore(lastAccepted) }
+}
+
+internal fun liveStartPlannedMinutes(value: String): Int? = value.trim().toIntOrNull()?.takeIf { it > 0 }
+
+internal fun startReadinessPlanText(asOf: Instant, requestedMinutes: Int, returnedMinutes: Any?,
+                                   field: (String) -> String?): String? {
+    val minutes = when (returnedMinutes) {
+        is Int -> returnedMinutes.toLong()
+        is Long -> returnedMinutes
+        else -> return null
+    }
+    if (requestedMinutes <= 0 || minutes != requestedMinutes.toLong()) return null
+    val startsAt = startReadinessInstant(field("starts_at")) ?: return null
+    val endsAt = startReadinessInstant(field("ends_at")) ?: return null
+    val expectedEnd = runCatching { asOf.plusSeconds(requestedMinutes.toLong() * 60) }.getOrNull()
+    if (startsAt != asOf || endsAt != expectedEnd) return null
+    val coverage = when (field("coverage")) {
+        "covered" -> "授权覆盖计划时长"
+        "expires_by_plan_end" -> "授权在计划结束时或之前到期"
+        "unavailable" -> "暂无法确认授权能否覆盖计划时长"
+        else -> return null
+    }
+    return runCatching {
+        "$coverage · $requestedMinutes 分钟\n起算  ${beijingCutoff.format(startsAt)}\n" +
+            "预计结束  ${beijingCutoff.format(endsAt)}（北京时间）"
+    }.getOrNull()
 }
 
 internal fun startAuthorizationWindowText(asOf: Instant, field: (String) -> String?): String? {

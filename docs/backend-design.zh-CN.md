@@ -78,6 +78,8 @@ backend/
 
 CLI 可用 `--planned-minutes` 检查从本次读取授权起的计划时段。结果 `plan.coverage` 为 `covered`、`expires_by_plan_end` 或 `unavailable`。计划结束时仍须有资格，计划覆盖失败使预检返回退出码 2。评论源、USB、设备心跳和短期播放租约继续独立校验。[预检操作](../README.md#开播前核对授权期限)
 
+商户网页和 Android 可按本次房间、模式和预计分钟数读取同一授权估算。两个 HTTP 接口接受 `1` 至 `2147483647` 的整数分钟数。`plan` 返回 `minutes`、UTC `starts_at`、UTC `ends_at` 和 `coverage`。HTTP 的 `as_of` 与 `starts_at` 取同一时刻，CLI 的 `as_of` 是整次预检结束时间。计划结束早于账号与房间的较早截止时间时返回 `covered`，等于截止或更晚时返回 `expires_by_plan_end`。缺少有效授权或当前模式未获准时返回 `unavailable`，授权窗口为空。再次读取时按当前授权计算，续期或撤权可改变截止、限制来源和覆盖结果。
+
 [抖音互动工具接入指南](https://developer.open-douyin.com/docs/resource/zh-CN/live-interactive-tools/introduction/interactive-tools-guide) · [抖音直播玩法云接入指南](https://developer.open-douyin.com/docs/resource/zh-CN/interaction/develop/douyincloud/guide)
 
 ### douyinLive 适配器契约
@@ -533,6 +535,7 @@ P50、P95 采用最近秩法。把有效时延从小到大排序，分别读取�
 | `GET /rooms/{room_id}/audio-readiness` | Web 与 Android 商户读取本工作区房间的准备快照。返回 `room_id`、UTC `as_of`、`voice_label` 和 `faq` 与 `narration` 的 `published`／`prepared` 计数。状态为 `available`、`playback_not_authorized` 或 `voice_unavailable`，状态不可用时计数为零占位。响应不可缓存 |
 | `POST /rooms/{room_id}/audio-preparation` | 网页商户确认一批准备。请求附 `Idempotency-Key`、`kind`（`faq` 或 `narration`）和 `settings_revision`。每批最多 3 条。返回 `quota_exhausted` 表示本批未获额度的条数。安卓商户可读取准备状态及从浏览器定位房间 |
 | `GET/POST /rooms` | 查看当前工作区已添加的房间及授权状态，或按 `room_key` 和 `label` 加入房间。有效授权附带 `allow_playback` 和 `authorization_window`。无有效授权时这两个字段为空。添加请求可以传 `prefer_as_default: true`，共享默认房间为空时在同一事务保存默认并更新配置版本。旧客户端可传已有授权记录的内部 ID `authorization_ref` |
+| `GET /rooms/{room_id}/authorization-plan` | 商户读取本工作区房间的授权估算。请求 `mode=attended` 或 `shadow` 和正整数 `planned_minutes`。返回 `room_id`、`mode`、UTC `as_of`、`authorization_window` 和 `plan`，禁止缓存 |
 | `POST /rooms/{room_id}/source-check` | Web 和 Android 商户显式检查本工作区已授权房间。请求体为空或 `{}`。授权仅允许观察时也可调用。响应包含 `room_id`、检查结束时间 `as_of`、`observation_seconds`、`source_probe`、`source_observation`，以及可空的 `observation`。响应不可缓存 |
 | `POST /rooms/{room_id}/reply-preview` | Web 和 Android 商户提交 `{text}`，在本工作区且仍获准的房间试算。返回 `room_id`、UTC `as_of`、`allow_playback`、规则结果 `rule` 及模型候选状态 `model`。响应为 `private, no-store` |
 | `POST /rooms/{room_id}/reply-evaluation` | 商户提交 `{cases}`，同一工作区和获准房间。返回 `room_id`、UTC `as_of`、`allow_playback`、`summary` 以及按提交顺序排列的 `results`。响应为 `private, no-store` |
@@ -552,7 +555,7 @@ P50、P95 采用最近秩法。把有效时延从小到大排序，分别读取�
 | `GET /app/installations` | 商户 Web 和 Android 按 `limit`、`cursor` 查看本人及当前工作区的设备。每项返回服务端设备 ID、名称、登记时间、停用时间、`online`／`offline`／`revoked` 状态及 USB 就绪。分页返回 `next_cursor` 和 `as_of` |
 | `POST /app/installations/{id}/revoke` | 商户携带幂等键与 `reason` 停用本人安装。返回停用后的设备。现有设备令牌失效，重新登记相同安装或申请令牌返回 `403 installation_revoked` |
 | `POST /app/installations/{id}/token` | Android 用仍有效的商户会话为该安装实例取得或续领设备短期令牌。校验安装归属、状态和凭据版本，响应不可缓存 |
-| `GET /app/rooms/{room_id}/start-readiness` | Android 读取开播准备状态。提交 `mode=shadow` 或 `attended`、可选的本机 `device_id` 和 `narration_enabled`。仅查询本人工作区房间、本人安装和配置状态，外部资源 ID 返回 `404`。响应包含 `room_id`、模式、UTC `as_of`、`checks` 和可空的 `authorization_window`，不可缓存 |
+| `GET /app/rooms/{room_id}/start-readiness` | Android 读取开播准备状态。提交 `mode=shadow` 或 `attended`、可选的本机 `device_id` 和 `narration_enabled`。仅查询本人工作区房间、本人安装和配置状态，外部资源 ID 返回 `404`。响应包含 `room_id`、模式、UTC `as_of`、`checks` 和可空的 `authorization_window`。传可选的 `planned_minutes` 时另返回 `plan`，不可缓存 |
 | `POST /app/sessions`、`GET /app/sessions/{id}`、`GET /app/sessions/current?device_id=…` | Android 创建准备中的场次或读取状态。创建指定授权 `room_id`、登记 `device_id` 和允许的 `mode`。仅有观察授权时创建值守草稿返回 `403 room_authorization_required`。读取返回场次及 `playback` 快照，当前设备没有占用中的场次时 `current` 返回空 |
 | `GET /app/sessions/transferable?device_id=…` | Android 读取同账户、同工作区可接手的值守场次。仅返回与目标安装不同、已开场且当前房间仍允许播报的运行或暂停场次 |
 | `POST /app/sessions/{id}/device-transfer` | Android 提交备用机 `device_id`、当前 `expected_generation` 和幂等键。成功返回同一场次的新代次、已暂停状态和 `transfer_ready_at`。旧控制会话收到 `409 session_controller_changed`，备用机过早恢复返回 `409 device_transfer_wait` |

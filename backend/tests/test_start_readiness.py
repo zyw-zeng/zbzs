@@ -3,10 +3,11 @@ from uuid import uuid4
 
 from sqlalchemy import event, select
 
+from app import start_readiness
 from app.adapters.douyinlive import DouyinLiveAdapter
 from app.authorization_window import authorization_window
-from app.db import utc_now
-from app.models import Installation, RoomGrant, VoiceProfile, WorkspaceSettings
+from app.db import iso, utc_now
+from app.models import Entitlement, Installation, RoomGrant, VoiceProfile, WorkspaceSettings
 from app.runtime_models import DeviceSignal, LiveSession, RuntimeWorker
 from test_audio_readiness import open_room
 from test_operations import admin_token
@@ -75,6 +76,111 @@ def test_start_readiness_is_read_only_and_scoped_to_android_room_and_installatio
         assert data(send(client, "GET", path + "?mode=attended", android))["checks"]["device"] == "unregistered"
     finally:
         event.remove(engine, "before_cursor_execute", reject_database_writes)
+
+
+def test_authorization_plan_matches_web_and_android_boundaries(real_source_client, monkeypatch):
+    client = real_source_client
+    admin = admin_token(client)
+    owner, web, android, room = open_room(client, admin, "authorization-plan-own")
+    _, other, _, other_room = open_room(client, admin, "authorization-plan-other")
+    now = utc_now().replace(microsecond=0)
+    cutoff = now + timedelta(hours=1)
+    monkeypatch.setattr(start_readiness, "utc_now", lambda: now)
+    sessions = client.app.state.session_factory
+    with sessions.begin() as db:
+        grant = db.scalar(select(RoomGrant).where(RoomGrant.workspace_id == owner["workspace_id"]))
+        grant.valid_until = cutoff
+        grant_id = grant.id
+
+    web_plan = f"/rooms/{room}/authorization-plan"
+    android_readiness = f"/app/rooms/{room}/start-readiness"
+
+    def get_pair(mode, minutes):
+        query = f"?mode={mode}&planned_minutes={minutes}"
+        merchant = send(client, "GET", web_plan + query, web)
+        readiness = send(client, "GET", android_readiness + query, android)
+        merchant_result, readiness_result = data(merchant), data(readiness)
+        assert merchant.headers["Cache-Control"] == readiness.headers["Cache-Control"] == "private, no-store"
+        assert set(merchant_result) == {"room_id", "mode", "as_of", "authorization_window", "plan"}
+        assert merchant_result == {key: readiness_result[key] for key in merchant_result}
+        assert merchant_result["as_of"] == now.isoformat()
+        return merchant_result
+
+    async def unexpected_probe(*_args, **_kwargs):
+        raise AssertionError("Authorization planning must not call the source")
+
+    def reject_writes(_conn, _cursor, statement, *_args):
+        if statement.lstrip().upper().startswith(("INSERT ", "UPDATE ", "DELETE ", "REPLACE ")):
+            raise AssertionError("Authorization planning must not write")
+
+    monkeypatch.setattr(DouyinLiveAdapter, "probe", unexpected_probe)
+    engine = client.app.state.engine
+    event.listen(engine, "before_cursor_execute", reject_writes)
+    try:
+        for minutes, expected in ((59, "covered"), (60, "expires_by_plan_end"), (61, "expires_by_plan_end"),
+                                  (2147483647, "expires_by_plan_end")):
+            result = get_pair("attended", minutes)
+            assert result["authorization_window"]["limiting_factor"] == "room"
+            assert result["plan"] == {"minutes": minutes, "starts_at": iso(now),
+                                      "ends_at": iso(now + timedelta(minutes=minutes)), "coverage": expected}
+        query = "?mode=shadow&planned_minutes=5"
+        assert send(client, "GET", web_plan + query).status_code == 401
+        assert send(client, "GET", web_plan + query, admin).status_code == 403
+        assert send(client, "GET", web_plan + query, other).status_code == 404
+        assert send(client, "GET", f"/rooms/{other_room}/authorization-plan{query}", web).status_code == 404
+        assert data(send(client, "GET", web_plan + query, android))["plan"]["coverage"] == "covered"
+        assert send(client, "GET", web_plan + "?mode=shadow", web).status_code == 422
+        assert "plan" not in data(send(client, "GET", android_readiness + "?mode=shadow", android))
+        for bad in ("-1", "0", "2.5", "2147483648"):
+            invalid = f"?mode=shadow&planned_minutes={bad}"
+            assert send(client, "GET", web_plan + invalid, web).status_code == 422
+            assert send(client, "GET", android_readiness + invalid, android).status_code == 422
+    finally:
+        event.remove(engine, "before_cursor_execute", reject_writes)
+
+    with sessions.begin() as db:
+        db.get(RoomGrant, grant_id).allow_playback = False
+    blocked = get_pair("attended", 5)
+    assert blocked["authorization_window"] is None and blocked["plan"]["coverage"] == "unavailable"
+    assert get_pair("shadow", 5)["plan"]["coverage"] == "covered"
+    with sessions.begin() as db:
+        db.get(RoomGrant, grant_id).valid_until = now
+    expired = get_pair("shadow", 5)
+    assert expired["authorization_window"] is None and expired["plan"]["coverage"] == "unavailable"
+
+    now = datetime.max.replace(tzinfo=UTC)
+    for path, access in ((web_plan, web), (android_readiness, android)):
+        response = send(client, "GET", path + "?mode=shadow&planned_minutes=1", access)
+        assert response.status_code == 422 and response.json()["error"]["code"] == "invalid_planned_minutes"
+
+
+def test_authorization_plan_rechecks_account_expiry_at_the_snapshot_time(real_source_client, monkeypatch):
+    client = real_source_client
+    owner, web, android, room = open_room(client, admin_token(client), "authorization-plan-account-cutoff")
+    cutoff = utc_now() + timedelta(minutes=10)
+    with client.app.state.session_factory.begin() as db:
+        entitlement = db.get(Entitlement, owner["workspace_id"])
+        entitlement.valid_until = cutoff
+        grant = db.scalar(select(RoomGrant).where(RoomGrant.workspace_id == owner["workspace_id"]))
+        grant.valid_until = cutoff + timedelta(hours=1)
+
+    # Authentication uses the live clock. The route snapshot models reaching the account cutoff afterward.
+    snapshot_time = cutoff - timedelta(minutes=2)
+    monkeypatch.setattr(start_readiness, "utc_now", lambda: snapshot_time)
+    query = "?mode=attended&planned_minutes=1"
+    plan_path = f"/rooms/{room}/authorization-plan{query}"
+    readiness_path = f"/app/rooms/{room}/start-readiness{query}"
+    before = data(send(client, "GET", plan_path, web))
+    assert before["authorization_window"]["limiting_factor"] == "account"
+    assert before["plan"]["coverage"] == "covered"
+
+    for snapshot_time in (cutoff, cutoff + timedelta(microseconds=1)):
+        plan = data(send(client, "GET", plan_path, web))
+        readiness = data(send(client, "GET", readiness_path, android))
+        assert plan["as_of"] == readiness["as_of"] == snapshot_time.isoformat()
+        assert plan["authorization_window"] is None and readiness["authorization_window"] is None
+        assert plan["plan"]["coverage"] == readiness["plan"]["coverage"] == "unavailable"
+        assert readiness["checks"]["room_authorization"] == "missing"
 
 
 def test_start_readiness_distinguishes_current_checks_and_shadow_from_attended(real_source_client, monkeypatch):

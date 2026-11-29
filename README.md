@@ -81,7 +81,9 @@ $voiceId = '替换为获准使用的 MiniMax 音色 ID'
 
 ### 开播前核对授权期限
 
-商户可在 Web「直播配置 → 授权直播间」核对房间允许的模式及授权截止，在 Android「开播检查」核对本场的限制来源。需要安排值守时段时，用试点实例的同一份配置和获准房间执行以下预检。示例检查未来 90 分钟。
+商户可在 Web「直播配置 → 授权直播间 → 检查授权时长」选择模式和预计分钟数。Android 在选定房间的「开播检查」填写分钟数并点「核对计划时长」。检查以服务端时间起算，按北京时间显示预估结束、授权截止和限制来源。实际开场或恢复通过场控确认。
+
+运维人员可用试点实例的同一份配置和获准房间执行以下预检。示例检查未来 90 分钟。
 
 ```powershell
 & $python -m app.launch --env-file .env run preflight --workspace $workspace --room-key $roomKey --mode attended --planned-minutes 90

@@ -9,6 +9,12 @@ fun main() {
         "app/rooms/room%2Fone/start-readiness?mode=attended&narration_enabled=true&device_id=id%2Fdevice")
     check(target.copy(mode = "shadow", narrationEnabled = false).path("") ==
         "app/rooms/room%2Fone/start-readiness?mode=shadow&narration_enabled=false")
+    check(target.path("id/device", plannedMinutes = 60) ==
+        "app/rooms/room%2Fone/start-readiness?mode=attended&narration_enabled=true&device_id=id%2Fdevice&planned_minutes=60")
+    check(liveStartPlannedMinutes(" 60 ") == 60)
+    check(target.path("", liveStartPlannedMinutes(" 0060 ")).endsWith("&planned_minutes=60"))
+    check(liveStartPlannedMinutes("2147483647") == Int.MAX_VALUE)
+    check(listOf("", "0", "-1", "1.5", "2147483648").all { liveStartPlannedMinutes(it) == null })
     val checks = mapOf(
         "room_authorization" to "valid", "source" to "configured", "timestamp" to "missing",
         "worker" to "offline", "tts" to "not_configured", "voice" to "missing",
@@ -51,6 +57,23 @@ fun main() {
     check(currentStartReadinessTime(target, target.roomId, "attended", "2026-11-27T15:59:59.999", null) == null)
     check(currentStartReadinessTime(target, target.roomId, "attended", stamp, asOf.plusSeconds(1)) == null)
     check(currentStartReadinessTime(target, target.roomId, "attended", stamp, asOf) == asOf)
+    val plan = mapOf("starts_at" to "2026-11-27T15:59:59.999Z", "ends_at" to "2026-11-27T16:59:59.999+00:00",
+        "coverage" to "covered")
+    val planText = checkNotNull(startReadinessPlanText(asOf, 60, 60, plan::get))
+    check("授权覆盖计划时长" in planText && "2026-11-27 23:59:59.999" in planText &&
+        "2026-11-28 00:59:59.999" in planText && "北京时间" in planText)
+    check(startReadinessPlanText(asOf, 60, 60L, plan::get) == planText)
+    check(startReadinessPlanText(asOf, 60, "60", plan::get) == null)
+    check(startReadinessPlanText(asOf, 60, 60.0, plan::get) == null)
+    check(startReadinessPlanText(asOf, 60, 60, (plan + ("coverage" to "expires_by_plan_end"))::get)
+        ?.contains("计划结束时或之前到期") == true)
+    check(startReadinessPlanText(asOf, 60, 60, (plan + ("coverage" to "unavailable"))::get)
+        ?.contains("暂无法确认") == true)
+    check(startReadinessPlanText(asOf, 60, 45, plan::get) == null)
+    check(startReadinessPlanText(asOf, 60, null, plan::get) == null)
+    check(startReadinessPlanText(asOf, 60, 60, (plan + ("ends_at" to stamp))::get) == null)
+    check(startReadinessPlanText(asOf.plusSeconds(1), 60, 60, plan::get) == null)
+    check(startReadinessPlanText(asOf, 60, 60, (plan - "coverage")::get) == null)
 
     val cutoff = "2026-11-27T16:00:00+00:00"
     val later = "2026-11-28T16:00:00Z"
@@ -59,6 +82,7 @@ fun main() {
     val defaultZone = TimeZone.getDefault()
     try {
         TimeZone.setDefault(TimeZone.getTimeZone("America/Los_Angeles"))
+        check(startReadinessPlanText(asOf, 60, 60, plan::get) == planText)
         val roomWindow = checkNotNull(startAuthorizationWindowText(asOf, byRoom::get))
         check("2026-11-28 00:00:00（北京时间）" in roomWindow && "房间授权" in roomWindow)
     } finally {

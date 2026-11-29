@@ -1,10 +1,13 @@
 """Calculate how long the current account and room authorizations overlap."""
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Literal
 
-from .db import as_utc
+from .db import as_utc, iso
+
+
+MAX_PLANNED_MINUTES = 2147483647
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,3 +34,12 @@ def authorization_window(account_until: datetime | None, room_until: datetime | 
     if room is None or account < room:
         return AuthorizationWindow(account, room, account, "account")
     return AuthorizationWindow(account, room, room, "both" if account == room else "room")
+
+
+def authorization_plan(window: AuthorizationWindow | None, now: datetime, minutes: int) -> dict:
+    starts_at = as_utc(now)
+    ends_at = starts_at + timedelta(minutes=minutes)
+    coverage = "unavailable"
+    if window is not None:
+        coverage = "covered" if window.valid_until > ends_at else "expires_by_plan_end"
+    return {"minutes": minutes, "starts_at": iso(starts_at), "ends_at": iso(ends_at), "coverage": coverage}

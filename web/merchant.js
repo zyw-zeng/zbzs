@@ -1,5 +1,6 @@
 import { idempotencyKey, readCursorPages } from './api.js';
 import { audioReadinessPanel } from './audio-readiness.js';
+import { authorizationLimitLabel, authorizationTime, showAuthorizationPlan } from './authorization-plan.js';
 import { deviceStatusPanel } from './device-status.js';
 import { knowledgePanel } from './knowledge.js';
 import { narrationPanel } from './narration.js';
@@ -12,13 +13,6 @@ import { el, button, field, options, heading, panel, table, facts, empty, notice
 function saveButton(label) { return el('button', { type: 'submit', class: 'btn btn-primary' }, label); }
 
 const modelModes = [['off', '关闭'], ['observe', '观察（仅记录候选）'], ['assist', '辅助（可采用一条已审核资料）']];
-const roomCutoffFormat = new Intl.DateTimeFormat('zh-CN', {
-  timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
-  hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
-});
-const cutoffFactors = {
-  account: '以账号有效期为准', room: '以房间授权为准', both: '账号与房间授权同时到期',
-};
 
 function roomAuthorization(room) {
   if (!room.authorized) return pill('expired', '授权不可用');
@@ -29,15 +23,13 @@ function roomAuthorization(room) {
   const mode = typeof room.allow_playback === 'boolean'
     ? (room.allow_playback ? '可值守播报' : '仅影子观察') : '播报权限未确认';
   const authorization = room.authorization_window;
-  const effectiveUntil = authorization?.effective_valid_until;
-  const cutoff = Date.parse(effectiveUntil);
-  const factor = authorization?.limiting_factor;
+  const cutoff = authorizationTime(authorization?.effective_valid_until);
+  const factor = authorizationLimitLabel(authorization?.limiting_factor);
   return el('div', {}, authorized, el('div', { class: 'small' }, mode),
-    el('div', { class: 'muted small' }, Number.isFinite(cutoff)
-      ? ['授权截止 ', el('time', { datetime: effectiveUntil }, roomCutoffFormat.format(cutoff)), '（北京时间）']
+    el('div', { class: 'muted small' }, cutoff
+      ? ['授权截止 ', cutoff, '（北京时间）']
       : '有效期未确认'),
-    Number.isFinite(cutoff) && Object.hasOwn(cutoffFactors, factor)
-      && el('div', { class: 'muted small' }, cutoffFactors[factor]));
+    cutoff && factor && el('div', { class: 'muted small' }, factor));
 }
 
 function settingsValue(data, key) {
@@ -270,8 +262,11 @@ export async function renderSettings(container, api, user, signal, { faqId, audi
     if (rooms.length) {
       roomList.replaceChildren(table(['直播间', '授权', '操作'], rooms.map((room) => [room.label || room.room_key,
         roomAuthorization(room),
-        room.authorized ? el('button', { type: 'button', class: 'btn btn-small',
-          'aria-label': `检查弹幕接入 ${room.label || room.room_key}`, onclick: () => showSourceCheck(api, room, signal) }, '检查弹幕接入') : null])));
+        room.authorized ? el('div', { class: 'actions' },
+          el('button', { type: 'button', class: 'btn btn-small',
+            'aria-label': `检查弹幕接入 ${room.label || room.room_key}`, onclick: () => showSourceCheck(api, room, signal) }, '检查弹幕接入'),
+          el('button', { type: 'button', class: 'btn btn-small',
+            'aria-label': `检查授权时长 ${room.label || room.room_key}`, onclick: () => showAuthorizationPlan(api, room, signal) }, '检查授权时长')) : null])));
     } else roomList.replaceChildren();
   }
 
