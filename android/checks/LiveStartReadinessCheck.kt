@@ -49,6 +49,26 @@ fun main() {
     check(selectedLiveRoomId(listOf("room-a", "room-b"), "room-a", Any(), choice) == "room-a")
     check(selectedLiveRoomId(emptyList(), "room-a", login, choice).isEmpty())
 
+    val authorized = listOf("room-a", "room-b")
+    val prepared = login to "room-a"
+    fun next(default: String, temporary: Pair<Any, String>?) = selectedLiveRoomId(authorized, default, login, temporary)
+    // Confirming an untouched default does not pin it across future configuration reads.
+    check(next("room-b", consumeLiveRoomChoice(null, null, login, "room-a")) == "room-b")
+    // Leaving the preparation view or losing the create response must keep the explicit selection.
+    check(next("room-b", prepared) == "room-a")
+    val outcomeUnknown = consumeLiveRoomChoice(prepared, prepared, login, null)
+    check(outcomeUnknown === prepared && next("room-b", outcomeUnknown) == "room-a")
+    // Retrying the same creation reconciles the ready scene with the selection it consumes.
+    val reconciled = consumeLiveRoomChoice(outcomeUnknown, prepared, login, "room-a")
+    check(reconciled == null && next("room-b", reconciled) == "room-b")
+    check(consumeLiveRoomChoice(prepared, prepared, login, "room-b") === prepared)
+    val laterChoice = login to "room-a"
+    check(consumeLiveRoomChoice(laterChoice, prepared, login, "room-a") === laterChoice)
+    val freshLogin = Any()
+    val newUserChoice = freshLogin to "room-b"
+    check(consumeLiveRoomChoice(newUserChoice, prepared, login, "room-a") === newUserChoice)
+    check(selectedLiveRoomId(authorized, "room-b", freshLogin, prepared) == "room-b")
+
     val stamp = "2026-11-27T15:59:59.999+00:00"
     val asOf = checkNotNull(currentStartReadinessTime(target, target.roomId, "attended", stamp, null))
     check(asOf == Instant.parse("2026-11-27T15:59:59.999Z"))

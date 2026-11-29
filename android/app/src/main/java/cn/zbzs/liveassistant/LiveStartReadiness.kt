@@ -18,6 +18,10 @@ internal fun <Scope : Any> selectedLiveRoomId(authorizedIds: List<String>, defau
     }
 }
 
+internal fun <Scope : Any> consumeLiveRoomChoice(current: Pair<Scope, String>?, prepared: Pair<Scope, String>?,
+                                               scope: Scope, acceptedRoomId: String?): Pair<Scope, String>? =
+    current?.takeUnless { it === prepared && it.first === scope && it.second == acceptedRoomId }
+
 internal data class LiveStartTarget(val roomId: String, val mode: String, val narrationEnabled: Boolean) {
     val attended: Boolean get() = mode == "attended"
 

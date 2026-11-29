@@ -529,7 +529,6 @@ class MainActivity : Activity() {
                 val label = currentRoom()?.text("label").orEmpty()
                 val start: (() -> Unit)? = if (confirmStart) {
                     {
-                        rememberRoom(target.roomId)
                         selectedRoom = target.roomId
                         selectedMode = target.mode
                         createAndStart(target.roomId, target.mode, target.narrationEnabled)
@@ -2425,13 +2424,14 @@ class MainActivity : Activity() {
 
     private fun createAndStart(room: String, mode: String, narrationEnabled: Boolean) {
         if (showRevokedInstallation()) return
-        val scope = api.loginScope ?: return
+        val scope = api.loginScope?.takeIf(foregroundAuth::ownsLogin) ?: return
         if (pendingTransfer != null) {
             failure = "请先核对上次换机结果。"
             render()
             return
         }
         val knownDevice = deviceId
+        val preparedRoom = temporaryLiveRoom
         val approval = PlaybackStatus.captureApproval(attended = mode == "attended")
         val signature = "$room:$mode:$narrationEnabled"
         val key = createSessionKey?.takeIf { it.signature == signature }?.value
@@ -2443,17 +2443,28 @@ class MainActivity : Activity() {
                 idempotencyKey = key, expectedScope = scope).data
             id to created
         }) { (id, created) ->
-            if (!api.isCurrent(scope) || deviceId != knownDevice) {
+            if (!api.isCurrent(scope) || !foregroundAuth.ownsLogin(scope) || deviceId != knownDevice) {
                 render()
                 return@submit
             }
             deviceId = id
+            val createdRoomId = created.text("room_id")
+            val ready = created.text("status") == "ready"
+            val matchesPreparation = createdRoomId == room && created.text("mode") == mode &&
+                (!ready || created.optBoolean("narration_enabled") == narrationEnabled)
+            if (!matchesPreparation || !acceptSession(created)) {
+                failure = "未能确认本次准备的本机场次，请重新核对房间后再试。"
+                render()
+                return@submit
+            }
             createSessionKey = null
             selectedNarration = false
-            val accepted = acceptSession(created)
-            if (accepted && PlaybackStatus.matchesApproval(approval)) startOrResume(created, "start")
+            if (sceneIdentity(created).maySendControls()) {
+                temporaryLiveRoom = consumeLiveRoomChoice(temporaryLiveRoom, preparedRoom, scope, createdRoomId)
+            }
+            if (ready && PlaybackStatus.matchesApproval(approval)) startOrResume(created, "start")
             else {
-                if (accepted) notice = "已保留待启动场次，重新确认后可启动助播。"
+                if (ready) notice = "已保留待启动场次，重新确认后可启动助播。"
                 render()
             }
         }
