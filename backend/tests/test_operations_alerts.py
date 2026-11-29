@@ -3,7 +3,7 @@ from uuid import uuid4
 
 from app import operations
 from app.models import Room
-from app.runtime_models import LiveIncident
+from app.runtime_models import DeviceSignal, LiveIncident
 from app.security import authenticate_token
 from test_audio_readiness import open_room
 from test_operations import PATH, admin_token
@@ -27,18 +27,22 @@ def find_alert(snapshot, code):
 def test_operations_counts_live_reply_backlog_across_all_scenes(real_source_client, monkeypatch):
     client = real_source_client
     admin = admin_token(client)
-    _, _, android, _ = open_room(client, admin, "ops-queue")
+    _, _, android, room_id = open_room(client, admin, "ops-queue")
     state = client.app.state
     monkeypatch.setattr(operations, "utc_now", lambda: NOW)
 
     with state.session_factory.begin() as db:
         actor = authenticate_token(db, android, state.settings)
 
-        def scene(label, age, status="active", **scope):
-            room = Room(id=str(uuid4()), workspace_id=actor.workspace_id, room_key=label, label=label)
-            db.add(room)
+        def scene(label, age, status="active", *, existing_room=None, **scope):
+            room = db.get(Room, existing_room) if existing_room else Room(
+                id=str(uuid4()), workspace_id=actor.workspace_id, room_key=label, label=label,
+            )
+            if existing_room is None:
+                db.add(room)
             device, _ = add_devices(db, actor)
             row = add_scene(db, actor, room.id, device, NOW - seconds(age), **scope)
+            row.platform_room_key = room.room_key
             row.status = status
             row.ended_at = None
             return row
@@ -47,9 +51,13 @@ def test_operations_counts_live_reply_backlog_across_all_scenes(real_source_clie
             task = reply(db, row, NOW - seconds(age), status=status, kind=kind)
             task.generation = row.generation - int(old_generation)
 
-        depth = scene("ops-depth", 30)
+        depth = scene("ops-depth", 30, existing_room=room_id)
         depth.lease_id = "private-valid-lease"
         depth.lease_expires_at = NOW + seconds(1)
+        depth.source_owner = "private-test-source-owner"
+        depth.source_expires_at = NOW + seconds(2)
+        db.add(DeviceSignal(device_id=depth.device_id, workspace_id=actor.workspace_id, connection_id=str(uuid4()),
+                            seen_at=NOW, usb_ready=True))
         for status in ("queued", "generating", "ready", "queued"):
             waiting(depth, 1, status)
         age = scene("ops-age", 60)
@@ -95,6 +103,8 @@ def test_operations_counts_live_reply_backlog_across_all_scenes(real_source_clie
             expected_queue = (3, 2) if row["id"] == near_id else (0, None)
         assert (row["reply_queue_waiting"], row["oldest_reply_wait_seconds"]) == expected_queue
         assert row["lease_holder_code"] == (holder_code if row["id"] == depth_id else None)
+        assert row["playback_available"] is (row["id"] == depth_id)
+        assert row["current_task_kind"] is None and row["current_task_status"] is None
     assert "private-" not in response.text
 
 

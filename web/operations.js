@@ -81,7 +81,10 @@ function sceneAction(scene, context, openScene) {
 }
 
 function sessionRow(session, openScene) {
-  const task = [taskKinds[session.current_task_kind], taskStatuses[session.current_task_status]].filter(Boolean).join(' · ');
+  const playbackAvailable = session.playback_available === true;
+  const task = playbackAvailable
+    ? [taskKinds[session.current_task_kind], taskStatuses[session.current_task_status]].filter(Boolean).join(' · ') : '';
+  const playbackLabel = playbackAvailable ? task || '当前无播报任务' : '当前送音待确认';
   const source = session.source === 'fixture' ? '本地联调' : session.source === 'douyinlive' ? '正式来源' : null;
   const usb = session.device_state === 'online' ? (session.usb_ready ? 'USB 已就绪' : 'USB 待就绪') : 'USB 暂无在线确认';
   const hasReplyQueue = session.reply_queue_waiting != null
@@ -97,14 +100,15 @@ function sessionRow(session, openScene) {
       session.last_comment_at ? detail('最近评论', session.last_comment_at) : el('div', { class: 'muted small' }, '暂无评论记录'),
       detail('来源租约', session.source_lease_expires_at)),
     group('设备', badge(deviceStates, session.device_state), el('div', { class: 'small' }, usb),
-      detail('最近上报', session.device_seen_at), detail('播报租约', session.lease_expires_at),
-      session.lease_holder_code && el('div', { class: 'muted small' }, '租约终端 ', el('code', {}, session.lease_holder_code))),
-    group('播放队列', el('div', {}, `${count(session.pending_tasks)} 条待发`),
+      detail('最近上报', session.device_seen_at), detail('播报租约截止', session.lease_expires_at),
+      playbackAvailable && session.lease_holder_code
+        && el('div', { class: 'muted small' }, '租约终端 ', el('code', {}, session.lease_holder_code))),
+    group('播放队列', el('div', {}, playbackLabel), el('div', { class: 'small' }, `待发记录 ${count(session.pending_tasks)} 条`),
       session.oldest_task_age_seconds != null && session.pending_tasks > 0
         && el('div', { class: 'muted small' }, `最长等待 ${count(session.oldest_task_age_seconds)} 秒`),
       hasReplyQueue && el('div', { class: 'small' }, `回复待发 ${count(session.reply_queue_waiting)} 条`,
         session.oldest_reply_wait_seconds != null ? ` · 最长等待 ${count(session.oldest_reply_wait_seconds)} 秒` : ''),
-      task && el('div', { class: 'small' }, task), detail('最近回执', session.last_receipt_at)),
+      detail('最近回执（含历史）', session.last_receipt_at)),
     group('异常与告警', alerts.length > 0 && el('div', { class: 'operations-alert-badges' },
       alerts.map((code) => pill('expired', faultName(code)))),
       session.last_fault_code ? pill('failed', faultName(session.last_fault_code)) : el('div', { class: 'muted small' }, '暂无异常记录'),

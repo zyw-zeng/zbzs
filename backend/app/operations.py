@@ -5,7 +5,7 @@ from heapq import nsmallest
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, Request
-from sqlalchemy import and_, case, func, select
+from sqlalchemy import and_, func, select
 
 from .contracts import success
 from .db import as_utc, utc_now
@@ -13,7 +13,8 @@ from .models import Workspace
 from .ops_alert_config import delivery_status, load_renewal_time
 from .ops_alert_state import count_due_renewals, delivery_snapshot
 from .playback_latency import recent_slow_replies
-from .runtime import Db, OCCUPIED, OPEN_TASKS, SIGNAL_TIMEOUT, stamp
+from .playback_snapshot import current_playback_rows, eligible_playback
+from .runtime import Db, OCCUPIED, SIGNAL_TIMEOUT, stamp
 from .runtime_contracts import WAITING_TASKS, safe_status_reason_code
 from .runtime_models import CommentEvent, DeviceSignal, LiveIncident, LiveSession, PlaybackReceipt, PlaybackTask, RuntimeWorker
 from .security import Principal, require_admin
@@ -71,7 +72,9 @@ def recent_faults(now):
 
 def summary_snapshot(db, now):
     active = select(func.count()).select_from(LiveSession).where(LiveSession.status == "active")
-    devices = select(func.count()).select_from(DeviceSignal).where(DeviceSignal.seen_at > now - SIGNAL_TIMEOUT)
+    devices = select(func.count()).select_from(DeviceSignal).where(
+        DeviceSignal.seen_at > now - SIGNAL_TIMEOUT, DeviceSignal.seen_at <= now,
+    )
     waiting = select(func.count()).select_from(PlaybackTask).join(LiveSession, LiveSession.id == PlaybackTask.session_id).where(
         LiveSession.status == "active", matching_tasks(now), PlaybackTask.status.in_(WAITING_TASKS),
     )
@@ -87,20 +90,12 @@ def summary_snapshot(db, now):
 
 
 def scene_tasks(db, ids, now):
-    partition = PlaybackTask.session_id
-    waiting = PlaybackTask.status.in_(WAITING_TASKS)
-    ranked = select(
-        PlaybackTask.session_id, PlaybackTask.kind, PlaybackTask.status,
-        func.sum(case((waiting, 1), else_=0)).over(partition_by=partition).label("pending"),
-        func.min(case((waiting, PlaybackTask.created_at))).over(partition_by=partition).label("oldest"),
-        func.row_number().over(partition_by=partition, order_by=(
-            case((waiting, 1), else_=0), PlaybackTask.created_at, PlaybackTask.id,
-        )).label("rank"),
-    ).join(LiveSession, LiveSession.id == PlaybackTask.session_id).where(
-        PlaybackTask.session_id.in_(ids), matching_tasks(now), PlaybackTask.status.in_(OPEN_TASKS),
-    ).subquery()
-    results = db.execute(select(ranked).where(ranked.c.rank == 1))
-    return {result.session_id: result for result in results}
+    rows = db.execute(select(PlaybackTask.session_id, func.count().label("pending"),
+                             func.min(PlaybackTask.created_at).label("oldest"))
+                      .join(LiveSession, LiveSession.id == PlaybackTask.session_id)
+                      .where(PlaybackTask.session_id.in_(ids), matching_tasks(now), PlaybackTask.status.in_(WAITING_TASKS))
+                      .group_by(PlaybackTask.session_id))
+    return {row.session_id: row for row in rows}
 
 
 def scene_faults(db, ids, now):
@@ -196,12 +191,18 @@ def source_state(row, now):
 
 
 def session_snapshot(db, now, limit, queues, operational_findings):
-    rows = db.execute(select(LiveSession, Workspace.name, DeviceSignal.seen_at, DeviceSignal.usb_ready)
-                      .join(Workspace, Workspace.id == LiveSession.workspace_id)
-                      .outerjoin(DeviceSignal, and_(DeviceSignal.device_id == LiveSession.device_id,
-                                                   DeviceSignal.workspace_id == LiveSession.workspace_id))
-                      .where(LiveSession.status.in_(OCCUPIED))
-                      .order_by(LiveSession.created_at.desc(), LiveSession.id.desc()).limit(limit)).all()
+    ordering = (LiveSession.created_at.desc(), LiveSession.id.desc())
+    visible = select(LiveSession.id).where(LiveSession.status.in_(OCCUPIED)).order_by(*ordering).limit(limit).cte("visible_scenes")
+    scope = eligible_playback(now).join(visible, visible.c.id == LiveSession.id).cte("playback_scope")
+    playback = current_playback_rows(scope, now).subquery()
+    rows = db.execute(select(
+        LiveSession, Workspace.name, DeviceSignal.seen_at, DeviceSignal.usb_ready,
+        playback.c.scene_id.is_not(None), playback.c.kind, playback.c.status,
+    ).select_from(visible).join(LiveSession, LiveSession.id == visible.c.id)
+        .join(Workspace, Workspace.id == LiveSession.workspace_id)
+        .outerjoin(DeviceSignal, and_(DeviceSignal.device_id == LiveSession.device_id,
+                                     DeviceSignal.workspace_id == LiveSession.workspace_id))
+        .outerjoin(playback, playback.c.scene_id == LiveSession.id).order_by(*ordering)).all()
     if not rows:
         return []
     ids = [row[0].id for row in rows]
@@ -217,13 +218,13 @@ def session_snapshot(db, now, limit, queues, operational_findings):
 
     result = []
     second = timedelta(seconds=1)
-    for row, workspace_name, seen_at, usb_ready in rows:
-        device_state = "missing" if seen_at is None else "online" if as_utc(seen_at) > now - SIGNAL_TIMEOUT else "stale"
+    for row, workspace_name, seen_at, usb_ready, available, current_kind, current_status in rows:
+        seen = as_utc(seen_at) if seen_at is not None else None
+        device_state = ("missing" if seen is None else
+                        "online" if now - SIGNAL_TIMEOUT < seen <= now else "stale")
         task = tasks.get(row.id)
         fault = faults.get(row.id)
         waiting, oldest = queues.get(row.id, (0, None))
-        lease_holder = (row.device_id[-8:] if row.status == "active" and row.mode == "attended" and row.lease_id is not None
-                        and row.lease_expires_at is not None and as_utc(row.lease_expires_at) > now else None)
         result.append({
             "id": row.id, "workspace_name": workspace_name, "room_label": row.room_label,
             "status": row.status, "mode": row.mode, "source": row.source, "source_state": source_state(row, now),
@@ -231,13 +232,13 @@ def session_snapshot(db, now, limit, queues, operational_findings):
             "last_comment_at": stamp(comments.get(row.id)), "source_lease_expires_at": stamp(row.source_expires_at),
             "device_state": device_state, "device_seen_at": stamp(seen_at),
             "usb_ready": bool(device_state == "online" and usb_ready), "lease_expires_at": stamp(row.lease_expires_at),
-            "lease_holder_code": lease_holder,
+            "playback_available": available, "lease_holder_code": row.device_id[-8:] if available else None,
             "pending_tasks": task.pending if task else 0,
             "oldest_task_age_seconds": (max(0, int((now - as_utc(task.oldest)).total_seconds()))
                                         if task and task.oldest else None),
             "last_receipt_at": stamp(receipts.get(row.id)), "last_fault_code": fault.code if fault else None,
             "last_fault_at": stamp(fault.occurred_at) if fault else None,
-            "current_task_kind": task.kind if task else None, "current_task_status": task.status if task else None,
+            "current_task_kind": current_kind, "current_task_status": current_status,
             "alert_codes": [code for code, _, scene_ids in operational_findings if row.id in scene_ids],
             "reply_queue_waiting": waiting, "oldest_reply_wait_seconds": (now - oldest) // second if oldest is not None else None,
         })

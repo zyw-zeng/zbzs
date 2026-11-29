@@ -1,9 +1,11 @@
 from datetime import datetime, timedelta
 from uuid import uuid4
 
-from app import runtime_reports
+from sqlalchemy import select
+
+from app import operations, runtime_reports
 from app.db import utc_now
-from app.models import Installation
+from app.models import Installation, RoomGrant
 from app.runtime_models import CommentEvent, DeviceSignal, LiveIncident, LiveSession, PlaybackReceipt, PlaybackTask
 from test_runtime import data, login, send
 from test_worker import PLATFORM_SESSION_ID, provision, real_source_client
@@ -86,7 +88,7 @@ def test_merchant_device_snapshot_uses_current_workspace_and_fresh_signal(real_s
     assert data(send(client, "GET", "/reports/summary?range_days=30", web))["online_devices"] == 2
 
 
-def test_operations_keeps_source_health_independent_of_comments_and_redacts_details(real_source_client):
+def test_operations_keeps_source_health_independent_of_comments_and_redacts_details(real_source_client, monkeypatch):
     from app.runtime_models import RuntimeWorker
 
     client = real_source_client
@@ -94,6 +96,7 @@ def test_operations_keeps_source_health_independent_of_comments_and_redacts_deta
     _, device_token, session_id = provision(client)
     assert send(client, "GET", PATH, device_token).status_code == 401
     now = utc_now()
+    monkeypatch.setattr(operations, "utc_now", lambda: now)
     sessions = client.app.state.session_factory
     with sessions.begin() as db:
         row = db.get(LiveSession, session_id)
@@ -102,6 +105,7 @@ def test_operations_keeps_source_health_independent_of_comments_and_redacts_deta
         row.platform_session_id = PLATFORM_SESSION_ID
         row.source_owner = str(uuid4())
         row.source_expires_at = now + timedelta(minutes=1)
+        row.lease_id = "private-valid-lease"
         row.lease_expires_at = now + timedelta(minutes=1)
         db.add(DeviceSignal(device_id=row.device_id, workspace_id=row.workspace_id, connection_id=str(uuid4()),
                             seen_at=now - timedelta(seconds=5), usb_ready=True, route="private-device-route"))
@@ -137,7 +141,8 @@ def test_operations_keeps_source_health_independent_of_comments_and_redacts_deta
     assert scene["device_state"] == "stale" and scene["device_seen_at"] is not None and scene["usb_ready"] is False
     assert scene["source_lease_expires_at"] and scene["lease_expires_at"]
     assert scene["pending_tasks"] == 1 and scene["oldest_task_age_seconds"] >= 5
-    assert scene["current_task_kind"] == "narration" and scene["current_task_status"] == "playing"
+    assert scene["current_task_kind"] is None and scene["current_task_status"] is None
+    assert not scene["playback_available"] and scene["lease_holder_code"] is None
     assert scene["last_receipt_at"] and scene["last_fault_at"] and scene["last_fault_code"] == "tts_audio_too_long"
     assert {item["id"]: item["status"] for item in snapshot["workers"]} == {
         "fresh": "online", "stale": "stale", "stopped": "stopped",
@@ -148,6 +153,32 @@ def test_operations_keeps_source_health_independent_of_comments_and_redacts_deta
     assert {item["code"] for item in snapshot["alerts"]} == {"source_faults", "tts_faults", "device_faults"}
     for token in ("private-", "private.example", "test-only-source-key", "platform_session_id", "connection_id"):
         assert token not in response.text
+
+    for gate in ("eligible", "usb", "source", "grant", "future"):
+        with sessions.begin() as db:
+            row = db.get(LiveSession, session_id)
+            signal = db.get(DeviceSignal, row.device_id)
+            grant = db.scalars(select(RoomGrant).where(RoomGrant.workspace_id == row.workspace_id)).one()
+            row.source_expires_at = now if gate == "source" else now + timedelta(minutes=1)
+            signal.usb_ready = gate != "usb"
+            signal.seen_at = now + timedelta(seconds=(1 if gate == "future" else 0))
+            grant.allow_playback = gate != "grant"
+            device_code = row.device_id[-8:]
+        snapshot = data(send(client, "GET", PATH, admin))
+        scene, = snapshot["sessions"]
+        assert scene["playback_available"] is (gate == "eligible")
+        assert (scene["current_task_kind"], scene["current_task_status"], scene["lease_holder_code"]) == (
+            ("narration", "playing", device_code) if gate == "eligible" else (None, None, None)
+        )
+        assert scene["status"] == "active" and scene["pending_tasks"] == 1 and scene["last_receipt_at"]
+        assert scene["lease_expires_at"] and scene["source_lease_expires_at"]
+        if gate == "usb":
+            assert scene["device_state"] == "online" and not scene["usb_ready"]
+        if gate == "source":
+            assert scene["source_state"] == "expired"
+        if gate == "future":
+            assert scene["device_state"] == "stale" and not scene["usb_ready"]
+            assert snapshot["summary"]["online_devices"] == 0
 
     with sessions.begin() as db:
         row = db.get(LiveSession, session_id)
