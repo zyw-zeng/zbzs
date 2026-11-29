@@ -18,6 +18,7 @@
 
 | 资料 | 来源与内容 |
 | --- | --- |
+| [早期 USB 设备对接设计](plans/2026-11-27-outbound-device-usb-validation.zh-CN.md) · [Android 送音演示说明](plans/2026-11-27-android-usb-audio-demo-guide.zh-CN.md) | 原 `outbound-demo` 工程。记录 USB 设备枚举、CDC 真机收发、MCU 接线选项和 Android 录音前置条件 |
 | [手机 USB 送音验证指南](plans/usb-phone-audio-validation.zh-CN.md) | 早期 `outbound-demo` 工程。记录手机识别 USB 设备、采集 USB 麦克风和验证送音的方法 |
 | [Android 离线 USB-TTS 演示计划](plans/2026-11-27-android-offline-usb-tts-demo.md) | 原提交 `84146d5`。Java、Android 本地 TTS、USB CDC 送音和本机回环 |
 | [Android 离线弹幕闭环方案](plans/2026-11-27-android-offline-comment-loop.zh-CN.md) | 早期 `local-assistant` 工程。记录模拟弹幕、本地回复、播放状态和模拟器联调 |
@@ -26,6 +27,6 @@
 | 真实弹幕接入调研（[HTML](plans/douyin-access-options/android-live-assistant-plan.zh-CN.html) · [Markdown](plans/douyin-access-options/android-live-assistant-plan.zh-CN.md)） | Personal AI-Datahub 原提交 `ec1dcd1`。记录当时的官方权限、第三方服务商线索和自有直播间实时验收方案 |
 | 第三方弹幕接入对比（[HTML](plans/third-party-source-comparison/android-live-assistant-plan.zh-CN.html) · [Markdown](plans/third-party-source-comparison/android-live-assistant-plan.zh-CN.md)） | Personal AI-Datahub 原提交 `cdb57ec`。记录定选前对 WebSocket 直连、系统代理和授权服务的比较，以及自有测试房间的验收口径 |
 | douyinLive 选型方案（[HTML](plans/douyinlive-selection/android-live-assistant-plan.zh-CN.html) · [Markdown](plans/douyinlive-selection/android-live-assistant-plan.zh-CN.md)） | Personal AI-Datahub 原提交 `7b2d3d1`。记录选用独立弹幕服务时的产品范围、部署设想和本机验证步骤 |
-| douyinLive 本机收评后的产品方案（[HTML](plans/douyinlive-capture-validation/android-live-assistant-plan.zh-CN.html) · [Markdown](plans/douyinlive-capture-validation/android-live-assistant-plan.zh-CN.md)） | Personal AI-Datahub 原提交 `6f76be4`。保留本机收到评论后更新的产品方案，并链接同版的后端开发文档 |
+| douyinLive 本机收评后的产品方案（[HTML](plans/douyinlive-capture-validation/android-live-assistant-plan.zh-CN.html) · [Markdown](plans/douyinlive-capture-validation/android-live-assistant-plan.zh-CN.md)） | Personal AI-Datahub 原提交 `6f76be4`。记录本机收到评论后更新的产品方案，参见[同版后端开发文档](plans/2026-11-29-douyinlive-datahub-capture.zh-CN.md) |
 | [douyinLive 弹幕采集一期](plans/2026-11-29-douyinlive-datahub-capture.zh-CN.md) | Personal AI-Datahub 原提交 `6f76be4`。采集适配、会话归属、查询接口与验证范围。文中代码路径指向当时的 Datahub 工程 |
 | 原型开发前的完整技术设计（[HTML](plans/technical-design-before-prototype/android-live-assistant-plan.zh-CN.html) · [Markdown](plans/technical-design-before-prototype/android-live-assistant-plan.zh-CN.md) · [后端方案](plans/technical-design-before-prototype/douyinlive-backend-development.zh-CN.md)） | Personal AI-Datahub 原提交 `c2f9301`。覆盖账号与设备鉴权、评论采集、知识库与智能体、TTS、Android USB、场次数据与接口 |
