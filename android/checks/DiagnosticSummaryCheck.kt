@@ -16,6 +16,21 @@ fun main() {
     check(full.contains("事件 ID $event") && full.contains("任务 ID $task"))
     check(full.contains("2026-11-29T07:45:01.123456Z") && !full.contains("+08:00"))
     check(listOf("private-comment", "secret-token", "private-nickname", "raw-error", "malformed-private-error").none(full::contains))
+    check(full.contains("设备起播回执") && !full.contains("本机起播回执"))
+    check(!full.contains("设备完成回执"))
+
+    for (value in listOf("", "not-a-receipt-time")) {
+        check(diagnosticTaskStateLabel("completed", value) == "已完成，完成回执待核对")
+        val unknownReceipt = checkNotNull(diagnosticSummaryText(scene, field(snapshot), field(trace + ("completed_at" to value))))
+        check(!unknownReceipt.contains("设备完成回执"))
+    }
+    check(diagnosticTaskStateLabel("completed", asOf) == "已完成")
+    for ((status, label) in listOf("stopped" to "已停止", "failed" to "失败")) {
+        check(diagnosticTaskStateLabel(status, asOf) == label)
+        val priorReceipt = trace + mapOf("task_status" to status, "completed_at" to asOf)
+        val copy = checkNotNull(diagnosticSummaryText(scene, field(snapshot), field(priorReceipt)))
+        check(copy.contains("设备完成回执 2026-11-29T07:45:01.123456Z") && !copy.contains("本机完成回执"))
+    }
 
     val empty = checkNotNull(diagnosticSummaryText(scene, field(snapshot), null))
     check(empty.contains("业务场次编号") && !empty.contains("事件 ID") && !empty.contains("任务 ID"))

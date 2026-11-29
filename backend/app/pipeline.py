@@ -48,8 +48,8 @@ def trace_view(event, stage_receipts, now):
     }
 
 
-def pipeline_snapshot(db, scene):
-    now = utc_now()
+def pipeline_snapshot(db, scene, *, now=None):
+    now = utc_now() if now is None else now
     signal = db.execute(select(DeviceSignal.seen_at, DeviceSignal.usb_ready).where(
         DeviceSignal.device_id == scene.device_id, DeviceSignal.workspace_id == scene.workspace_id,
         DeviceSignal.seen_at <= now,

@@ -42,14 +42,27 @@ def report_rows(db, start, end, workspace_id, room_id):
     return list(db.scalars(query.order_by(LiveSession.started_at.desc(), LiveSession.id.desc())))
 
 
-def report_counts(db, ids):
-    replies = dict(db.execute(select(PlaybackTask.session_id, func.count()).where(
-        PlaybackTask.session_id.in_(ids), PlaybackTask.kind == "reply", PlaybackTask.status == "completed",
-    ).group_by(PlaybackTask.session_id)).all())
+def has_device_completion(as_of):
+    completed_receipt = select(PlaybackReceipt.task_id).where(
+        PlaybackReceipt.task_id == PlaybackTask.id, PlaybackReceipt.status == "completed",
+        PlaybackReceipt.device_id == func.coalesce(PlaybackTask.delivery_device_id, LiveSession.device_id),
+        PlaybackReceipt.received_at >= func.coalesce(PlaybackTask.dispatched_at, PlaybackTask.created_at),
+        PlaybackReceipt.received_at <= as_of,
+    ).correlate(PlaybackTask, LiveSession).exists()
+    return and_(PlaybackTask.created_at <= as_of, completed_receipt)
+
+
+def report_counts(db, ids, as_of, *, kinds=("reply",)):
+    completion_query = select(PlaybackTask.session_id, PlaybackTask.kind, func.count()).join(
+        LiveSession, LiveSession.id == PlaybackTask.session_id,
+    ).where(PlaybackTask.session_id.in_(ids), PlaybackTask.kind.in_(kinds), has_device_completion(as_of)).group_by(
+        PlaybackTask.session_id, PlaybackTask.kind,
+    )
+    completions = {(scene_id, kind): count for scene_id, kind, count in db.execute(completion_query)}
     incidents = list(db.scalars(select(LiveIncident).where(
         LiveIncident.session_id.in_(ids), LiveIncident.code != DEVICE_TRANSFER_EVENT,
     ).order_by(LiveIncident.occurred_at)))
-    return replies, incidents
+    return completions, incidents
 
 
 def account_status_counts(db, now, user_id):
@@ -118,12 +131,12 @@ def report_result(db, report, days, workspace_id, room_id, cursor, limit, *, now
         return {"as_of": stamp(now), "window_start": stamp(start), "window_end": stamp(end),
                 **playback_latency_report(db, now, start, end, workspace_id, room_id)}
     sessions = report_rows(db, start, end, workspace_id, room_id)
-    replies, incidents = report_counts(db, [row.id for row in sessions])
+    completions, incidents = report_counts(db, [row.id for row in sessions], now)
     fault_counts = Counter(item.session_id for item in incidents)
     if report == "summary":
         return {"active_users": len({row.workspace_id for row in sessions}),
                 "active_sessions": running_sessions(db, now, workspace_id, room_id),
-                "session_count": len(sessions), "reply_count": sum(replies.values()),
+                "session_count": len(sessions), "reply_count": sum(completions.values()),
                 "incident_session_count": len(fault_counts), "incident_count": len(incidents),
                 "online_devices": device_status(db, now, workspace_id)["online_devices"],
                 "window_start": stamp(start), "window_end": stamp(end), "as_of": stamp(now)}
@@ -135,7 +148,7 @@ def report_result(db, report, days, workspace_id, room_id, cursor, limit, *, now
         for row in sessions:
             item = by_day[utc(row.started_at).astimezone(SHANGHAI).date().isoformat()]
             item["session_count"] += 1
-            item["reply_count"] += replies.get(row.id, 0)
+            item["reply_count"] += completions.get((row.id, "reply"), 0)
             item["incident_session_count"] += int(row.id in fault_counts)
         return {"items": list(by_day.values())}
     start_index = 0
@@ -147,7 +160,7 @@ def report_result(db, report, days, workspace_id, room_id, cursor, limit, *, now
     items = sessions[start_index:start_index + limit]
     names = dict(db.execute(select(Workspace.id, Workspace.name).where(Workspace.id.in_({row.workspace_id for row in items}))).all())
     return {"items": [{**session_view(row), "workspace_name": names.get(row.workspace_id),
-                       "reply_count": replies.get(row.id, 0), "incident_count": fault_counts[row.id]} for row in items],
+                       "reply_count": completions.get((row.id, "reply"), 0), "incident_count": fault_counts[row.id]} for row in items],
             "next_cursor": items[-1].id if items and start_index + limit < len(sessions) else None}
 
 
@@ -196,16 +209,10 @@ def dashboard_scene_scope(start, end, as_of, workspace_id, room_id):
 
 
 def dashboard_scene_facts(db, scope, as_of):
-    completed = select(PlaybackReceipt.task_id).where(
-        PlaybackReceipt.task_id == PlaybackTask.id, PlaybackReceipt.status == "completed",
-        PlaybackReceipt.device_id == func.coalesce(PlaybackTask.delivery_device_id, LiveSession.device_id),
-        PlaybackReceipt.received_at >= func.coalesce(PlaybackTask.dispatched_at, PlaybackTask.created_at),
-        PlaybackReceipt.received_at <= as_of,
-    ).correlate(PlaybackTask, LiveSession).exists()
     replies = select(PlaybackTask.session_id, func.count().label("total")).select_from(PlaybackTask).join(
         scope, scope.c.id == PlaybackTask.session_id,
     ).join(LiveSession, LiveSession.id == PlaybackTask.session_id).where(
-        PlaybackTask.kind == "reply", PlaybackTask.created_at <= as_of, completed,
+        PlaybackTask.kind == "reply", has_device_completion(as_of),
     ).group_by(PlaybackTask.session_id).subquery()
     faults = select(LiveIncident.session_id, LiveIncident.code, func.count().label("total")).join(
         scope, scope.c.id == LiveIncident.session_id,
@@ -488,21 +495,19 @@ def admin_report(report: Report, request: Request, db: Db, actor: Admin, range_d
 
 
 def report_detail(db, session_id, workspace_id):
+    now = datetime.now(UTC)
     row = db.get(LiveSession, session_id)
     if not row or workspace_id is not None and row.workspace_id != workspace_id:
         raise ApiError(404, "session_not_found", "场次不存在。")
-    replies, incidents = report_counts(db, [row.id])
+    completions, incidents = report_counts(db, [row.id], now, kinds=("reply", "narration"))
     workspace = db.get(Workspace, row.workspace_id)
-    narration_count = db.scalar(select(func.count()).select_from(PlaybackTask).where(
-        PlaybackTask.session_id == row.id, PlaybackTask.kind == "narration", PlaybackTask.status == "completed",
-    ))
     device_transfers = db.scalars(select(LiveIncident.occurred_at).where(
         LiveIncident.session_id == row.id, LiveIncident.code == DEVICE_TRANSFER_EVENT,
     ).order_by(LiveIncident.occurred_at, LiveIncident.id))
     detail = {**session_view(row), "workspace_name": workspace.name, "created_at": stamp(row.created_at),
-              "reply_count": replies.get(row.id, 0),
-              "narration_count": narration_count,
-              "pipeline": pipeline_snapshot(db, row),
+              "reply_count": completions.get((row.id, "reply"), 0),
+              "narration_count": completions.get((row.id, "narration"), 0),
+              "pipeline": pipeline_snapshot(db, row, now=now),
               "device_transfers": [{"occurred_at": stamp(occurred_at)} for occurred_at in device_transfers],
               "incident_count": len(incidents), "incidents": [{"code": item.code, "occurred_at": stamp(item.occurred_at)} for item in incidents]}
     if workspace_id is not None:
@@ -511,10 +516,12 @@ def report_detail(db, session_id, workspace_id):
 
 
 @reports_router.get("/reports/sessions/{session_id}")
-def merchant_detail(session_id: str, request: Request, db: Db, actor: Merchant):
-    return success(request, report_detail(db, session_id, actor.workspace_id), headers={"Cache-Control": "private, no-store"})
+def merchant_detail(session_id: str, request: Request, db: Snapshot):
+    actor = require_merchant(get_principal(request, db))
+    return success(request, report_detail(db, session_id, actor.workspace_id), headers=PRIVATE_REPORT_HEADERS)
 
 
 @reports_router.get("/admin/analytics/sessions/{session_id}")
-def admin_detail(session_id: str, request: Request, db: Db, actor: Admin):
-    return success(request, report_detail(db, session_id, None), headers={"Cache-Control": "private, no-store"})
+def admin_detail(session_id: str, request: Request, db: Snapshot):
+    require_admin(get_principal(request, db))
+    return success(request, report_detail(db, session_id, None), headers=PRIVATE_REPORT_HEADERS)

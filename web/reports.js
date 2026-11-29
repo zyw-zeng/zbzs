@@ -109,11 +109,15 @@ function playbackStatusSection(scene, refreshWarning) {
 function traceCard(trace, index) {
   const decision = traceDecisions[trace.decision] || decisionReasons[trace.reason_code] || '评论记录';
   const reason = decisionReasons[trace.reason_code];
-  const task = traceStates[trace.task_status] || (trace.task_id ? '任务状态待确认' : '暂无送音任务');
+  const completedAt = pipelineTime(trace.completed_at);
+  const task = trace.task_status === 'completed' && !completedAt
+    ? '任务显示已完成，设备完成回执待核实'
+    : traceStates[trace.task_status] || (trace.task_id ? '任务状态待确认' : '暂无送音任务');
+  const separateReceipt = completedAt && trace.task_status !== 'completed' ? ' · 有设备完成回执' : null;
   const latency = Number.isFinite(trace.receive_to_play_ms) && trace.receive_to_play_ms >= 0
     ? `评论接收至设备起播回执 ${number(trace.receive_to_play_ms)} 毫秒` : null;
   return el('details', { class: 'pipeline-trace', open: index === 0 },
-    el('summary', {}, el('strong', {}, pipelineTime(trace.received_at) || '接收时间暂无记录'), ' · ', decision, ' · ', task),
+    el('summary', {}, el('strong', {}, pipelineTime(trace.received_at) || '接收时间暂无记录'), ' · ', decision, ' · ', task, separateReceipt),
     el('div', { class: 'pipeline-trace-body' }, reason && reason !== decision && el('p', { class: 'muted small' }, reason),
       latency && el('p', { class: 'small' }, latency),
       el('ol', { class: 'pipeline-stages', 'aria-label': '送音阶段' }, traceStages.map(([key, label]) => {

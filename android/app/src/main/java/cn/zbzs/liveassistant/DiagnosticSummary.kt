@@ -13,8 +13,26 @@ internal val diagnosticSnapshotTimes = listOf(
 internal val diagnosticTraceTimes = listOf(
     "source_at" to "平台评论时间", "received_at" to "后端收到评论", "queued_at" to "任务入队",
     "generation_started_at" to "开始合成", "audio_ready_at" to "音频就绪", "dispatched_at" to "派发设备",
-    "accepted_at" to "设备接单", "playing_at" to "本机起播回执", "completed_at" to "本机完成回执",
+    "accepted_at" to "设备接单回执", "playing_at" to "设备起播回执", "completed_at" to "设备完成回执",
 )
+
+private fun diagnosticUtcTime(value: String): String? =
+    runCatching { OffsetDateTime.parse(value).toInstant().toString() }.getOrNull()
+
+internal fun diagnosticTaskStateLabel(status: String, completedAt: String): String? = when (status) {
+    "" -> null
+    "queued" -> "等待合成"
+    "generating" -> "合成中"
+    "ready" -> "音频就绪"
+    "dispatched" -> "已发给设备"
+    "accepted" -> "设备已接单"
+    "playing" -> "设备送音中"
+    "completed" -> if (diagnosticUtcTime(completedAt) == null) "已完成，完成回执待核对" else "已完成"
+    "expired" -> "已过期"
+    "stopped" -> "已停止"
+    "failed" -> "失败"
+    else -> status
+}
 
 internal fun diagnosticSourceStateLabel(state: String): String = when (state) {
     "connected" -> "采集源已连接"
@@ -41,8 +59,7 @@ internal fun diagnosticSummaryCurrent(accepted: DiagnosticSummaryScene?, current
 internal fun diagnosticSummaryText(scene: DiagnosticSummaryScene, snapshot: (String) -> String,
                                    trace: ((String) -> String)?): String? {
     val sceneId = diagnosticId(scene.id) ?: return null
-    fun utc(value: String) = runCatching { OffsetDateTime.parse(value).toInstant().toString() }.getOrNull()
-    if (utc(snapshot("as_of")) == null) return null
+    if (diagnosticUtcTime(snapshot("as_of")) == null) return null
     val source = when (scene.source) {
         "douyinlive" -> "抖音评论源"
         "fixture" -> "本地联调"
@@ -73,11 +90,11 @@ internal fun diagnosticSummaryText(scene: DiagnosticSummaryScene, snapshot: (Str
             "true" -> add("USB 已报告就绪")
             "false" -> add("USB 未就绪")
         }
-        diagnosticSnapshotTimes.forEach { (key, label) -> utc(snapshot(key))?.let { add("$label $it") } }
+        diagnosticSnapshotTimes.forEach { (key, label) -> diagnosticUtcTime(snapshot(key))?.let { add("$label $it") } }
         if (trace != null) diagnosticId(trace("event_id"))?.let { eventId ->
             add("事件 ID $eventId")
             diagnosticId(trace("task_id"))?.let { add("任务 ID $it") }
-            diagnosticTraceTimes.forEach { (key, label) -> utc(trace(key))?.let { add("$label $it") } }
+            diagnosticTraceTimes.forEach { (key, label) -> diagnosticUtcTime(trace(key))?.let { add("$label $it") } }
         }
     }.joinToString("\n")
 }

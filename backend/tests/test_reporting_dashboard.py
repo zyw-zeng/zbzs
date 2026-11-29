@@ -103,3 +103,64 @@ def test_dashboard_shares_cutoff_across_sections_and_session_pages(real_source_c
     assert refreshed["as_of"] == current.isoformat()
     assert refreshed["summary"]["session_count"] == 4 and refreshed["summary"]["reply_count"] == 2
     assert refreshed["summary"]["incident_count"] == 2
+
+
+def test_playback_totals_use_valid_completed_receipts_in_every_report(real_source_client, monkeypatch):
+    client = real_source_client
+    admin = login(client, "platform-admin", "local-worker-admin-only", "web")
+    owner, web, android, room = open_room(client, admin, "completion-owner")
+    state = client.app.state
+    cutoff = datetime.now(UTC)
+
+    class ReportClock(datetime):
+        @classmethod
+        def now(cls, zone):
+            return cutoff.astimezone(zone)
+
+    monkeypatch.setattr(runtime_reports, "datetime", ReportClock)
+
+    with state.session_factory.begin() as db:
+        actor = authenticate_token(db, android, state.settings)
+        current_device, original_device = add_devices(db, actor)
+        scene = add_scene(db, actor, room, current_device, cutoff - timedelta(minutes=7))
+        scene_id = scene.id
+        created = cutoff - timedelta(minutes=5)
+        for kind in ("reply", "narration"):
+            source = "internal_narration" if kind == "narration" else scene.source
+            without_ack = reply(db, scene, created, device=original_device, kind=kind, source=source)
+            receipt(db, without_ack, original_device, 100)
+            wrong_device = reply(db, scene, created, device=original_device, kind=kind, source=source)
+            receipt(db, wrong_device, current_device, 1000, status="completed")
+            early = reply(db, scene, created, device=original_device, kind=kind, source=source)
+            early.dispatched_at = created + timedelta(seconds=2)
+            receipt(db, early, original_device, 1000, status="completed")
+            future = reply(db, scene, cutoff - timedelta(seconds=1), device=original_device, kind=kind, source=source)
+            receipt(db, future, original_device, 1001, status="completed")
+            if kind == "reply":
+                future_reply_id = future.id
+            delivered = reply(db, scene, created, device=original_device, status="stopped", kind=kind, source=source)
+            receipt(db, delivered, original_device, 12_100, status="completed")
+            receipt(db, delivered, original_device, 12_200, status="completed", seq=2)
+        legacy = reply(db, scene, created)
+        legacy.dispatched_at = None
+        receipt(db, legacy, current_device, 500, status="completed")
+
+    for prefix, token, filter_query in (("/reports", web, f"room_id={room}"),
+                                         ("/admin/analytics", admin, f"user_id={owner['id']}")):
+        def fetch(path):
+            return data(send(client, "GET", f"{prefix}/{path}", token))
+
+        summary = fetch(f"summary?{filter_query}")
+        trends = fetch(f"trends?{filter_query}")
+        listing = fetch(f"sessions?{filter_query}")
+        dashboard = fetch(f"dashboard?{filter_query}")
+        detail = fetch(f"sessions/{scene_id}")
+        assert dashboard["summary"]["reply_count"] == dashboard["sessions"]["items"][0]["reply_count"] == 2
+        assert summary["reply_count"] == listing["items"][0]["reply_count"] == detail["reply_count"] == 2
+        assert sum(day["reply_count"] for day in trends["items"]) == 2
+        assert detail["narration_count"] == 1
+        pipeline = detail["pipeline"]
+        assert pipeline["as_of"] == cutoff.isoformat()
+        future_trace = next(trace for trace in pipeline["traces"] if trace["task_id"] == future_reply_id)
+        assert future_trace["task_status"] == "completed" and future_trace["completed_at"] is None
+        assert ("comment_decisions" in detail) == (prefix == "/reports")

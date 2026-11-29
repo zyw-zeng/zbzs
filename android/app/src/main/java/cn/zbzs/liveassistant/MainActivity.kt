@@ -2407,23 +2407,12 @@ class MainActivity : Activity() {
         val labels = listOf(commentDecisionLabel(decision).ifEmpty { decision },
             commentReasonLabel(trace.text("reason_code"))).filter(String::isNotEmpty).distinct()
         if (labels.isNotEmpty()) details.description(labels.joinToString(" · "))
-        val task = trace.text("task_status")
-        if (task.isNotEmpty()) details.description("播报任务  " + when (task) {
-            "queued" -> "等待合成"
-            "generating" -> "合成中"
-            "ready" -> "音频就绪"
-            "dispatched" -> "已发给设备"
-            "accepted" -> "设备已接单"
-            "playing" -> "本机送音中"
-            "completed" -> "本机送音已完成"
-            "expired" -> "已过期"
-            "stopped" -> "已停止"
-            "failed" -> "失败"
-            else -> task
-        })
+        diagnosticTaskStateLabel(trace.text("task_status"), trace.text("completed_at"))?.let {
+            details.description("任务状态  $it")
+        }
         details.diagnosticTimes(trace, diagnosticTraceTimes)
         val elapsed = trace.optLong("receive_to_play_ms", -1L)
-        if (elapsed >= 0) details.description("评论接收至本机起播回执  $elapsed ms")
+        if (elapsed >= 0) details.description("评论接收至设备起播回执  $elapsed ms")
         listOf("event_id" to "事件", "task_id" to "任务").forEach { (key, label) ->
             val value = trace.text(key)
             if (value.isNotEmpty()) details.description("$label  $value").apply {
