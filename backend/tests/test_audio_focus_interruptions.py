@@ -140,6 +140,12 @@ def test_device_focus_stop_revokes_playback_and_requires_explicit_resume(real_so
         assert operations["summary"]["device_faults"] == 1
         current, = [row for row in operations["sessions"] if row["id"] == scene_id]
         assert current["status_reason_code"] == current["last_fault_code"] == reason
+        device_fault, = [alert for alert in operations["alerts"] if alert["code"] == "device_faults"]
+        affected, = device_fault["scenes"]
+        assert device_fault["count"] == device_fault["scene_count"] == affected["count"] == 1
+        assert (affected["id"], affected["status"], affected["last_fault_code"], affected["observed_at"]) == (
+            scene_id, "paused", reason, current["last_fault_at"],
+        )
 
         stale = send(client, "POST", path + "/controls", android,
                      {"action": "resume", "expected_generation": original.generation})

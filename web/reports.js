@@ -2,7 +2,7 @@ import { el, button, field, options, heading, panel, table, facts, empty, notice
 import { readCursorPages } from './api.js';
 import { deviceStatusPanel } from './device-status.js';
 import { diagnosticSessionsPanel, sessionModeLabel, sessionSourceLabel } from './diagnostic-sessions.js';
-import { audioFocusReason, sessionStatusReason } from './session-status-reason.js';
+import { audioFocusReason, componentFaultReason, sessionStatusReason } from './session-status-reason.js';
 import { listenerChecksPanel } from './listener-checks.js';
 import { exceptionEventsPanel } from './exception-events.js';
 import { commentReviewPanel } from './comment-review.js';
@@ -21,12 +21,10 @@ export function sourceFaultName(code) {
 
 const incidentLabels = {
   source_disconnect: '评论源断连', comment_disconnect: '评论源断连',
-  tts_failed: '语音合成失败', tts_timeout: '语音合成超时',
+  tts_failed: '语音合成失败',
   tts_quota_exhausted: 'MiniMax 今日调用额度已用完', model_quota_exhausted: 'DeepSeek 今日调用额度已用完',
-  tts_quota_unavailable: '暂时无法核对 MiniMax 调用额度', model_quota_unavailable: '暂时无法核对 DeepSeek 调用额度',
-  tts_audio_too_long: '合成音频超过 12 秒',
+  model_quota_unavailable: '暂时无法核对 DeepSeek 调用额度',
   device_offline: '终端失联', device_disconnect: '终端断连', usb_disconnect: 'USB 音频断开', usb_route_lost: 'USB 路由中断',
-  device_disconnected: '设备已断开', usb_unavailable: 'USB 路由不可用',
   authorization_revoked: '授权撤销', authorization_expired: '授权到期', playback_failed: '播放失败', session_interrupted: '场次中断',
   installation_revoked: 'Android 设备已停用',
   password_changed: '商户已修改账号密码',
@@ -35,7 +33,7 @@ const incidentLabels = {
   model_reply_invalidated: '模型回复的授权或资料已变更',
   voice_disabled: '播报音色已停用',
   reply_policy_blocked: '评论保护规则已中止播报',
-  narration_changed: '播放中的讲解稿已撤回或变更', narration_audio_too_long: '讲解音频超过单句时长',
+  narration_changed: '播放中的讲解稿已撤回或变更',
 };
 const counts = new Intl.NumberFormat('zh-CN');
 const number = (value) => value == null ? '—' : counts.format(value);
@@ -49,7 +47,7 @@ const commentOutcomeRows = [
 ];
 const commentOutcomeEvidence = '已完成送音取自设备回执，观众侧听音另行登记。';
 function incidentName(code) {
-  const knownReason = sourceFaultName(code) || audioFocusReason(code);
+  const knownReason = sourceFaultName(code) || componentFaultReason(code);
   if (knownReason) return knownReason;
   if (Object.hasOwn(incidentLabels, code)) return incidentLabels[code];
   return typeof code === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(code) ? code : '其他运行异常';

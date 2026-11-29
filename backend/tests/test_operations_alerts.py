@@ -1,6 +1,8 @@
 from datetime import timedelta
 from uuid import uuid4
 
+import pytest
+
 from app import operations
 from app.models import Room
 from app.runtime_models import DeviceSignal, LiveIncident
@@ -24,57 +26,74 @@ def find_alert(snapshot, code):
     return next(alert for alert in snapshot["alerts"] if alert["code"] == code)
 
 
-def test_source_fault_alert_keeps_occurrence_count_and_links_recent_ended_and_paused_scenes(real_source_client, monkeypatch):
+@pytest.mark.parametrize(("group", "latest_code", "other_code"), [
+    ("source_faults", "platform_session_changed", "source_disconnected"),
+    ("tts_faults", "tts_timeout", "tts_invalid_audio"),
+    ("device_faults", "device_playback_failed", "usb_unavailable"),
+])
+def test_fault_alerts_keep_occurrence_counts_and_link_recent_ended_and_paused_scenes(
+    real_source_client, monkeypatch, group, latest_code, other_code,
+):
     client = real_source_client
     admin = admin_token(client)
     _, web, android, room_id = open_room(client, admin, "source-alert-owner")
     _, other_web, other_android, other_room = open_room(client, admin, "source-alert-other")
     state = client.app.state
     monkeypatch.setattr(operations, "utc_now", lambda: NOW)
+    empty = data(send(client, "GET", PATH, admin))
+    assert empty["summary"][group] == 0 and group not in alert_counts(empty)
     with state.session_factory.begin() as db:
         actor = authenticate_token(db, android, state.settings)
         other_actor = authenticate_token(db, other_android, state.settings)
         device, _ = add_devices(db, actor)
         other_device, _ = add_devices(db, other_actor)
         specs = [
-            (actor, room_id, device, "ended", 0, "platform_session_changed"),
-            (actor, room_id, device, "paused", 2, "source_disconnected"),
-            (other_actor, other_room, other_device, "ended", 2, "source_unavailable"),
-            (actor, room_id, device, "ended", 4, "source_lease_expired"),
-            (actor, room_id, device, "ended", 5, "source_offline"),
-            (actor, room_id, device, "ended", 6, "source_not_found"),
-            (actor, room_id, device, "ended", 7, "source_unknown"),
+            (actor, room_id, device, "ended", 0),
+            (actor, room_id, device, "paused", 2),
+            (other_actor, other_room, other_device, "ended", 2),
+            (actor, room_id, device, "ended", 4),
+            (actor, room_id, device, "ended", 5),
+            (actor, room_id, device, "ended", 6),
+            (actor, room_id, device, "ended", 7),
         ]
         expected = []
-        for i, (owner, room, device_id, status, age, code) in enumerate(specs):
-            row = add_scene(db, owner, room, device_id, NOW - seconds(120 + i), mode="shadow" if i == 1 else "attended")
+        for i, (owner, room, device_id, status, age) in enumerate(specs):
+            row = add_scene(db, owner, room, device_id, NOW - seconds(120 + i),
+                            source="fixture" if i == 2 else "douyinlive", mode="shadow" if i == 1 else "attended")
             row.status = status
             row.room_label = f"故障场次 {i + 1}"
             if status == "paused":
                 row.ended_at = None
             observed = NOW - seconds(age)
+            code = latest_code if i == 0 else other_code
             db.add(LiveIncident(id=f"latest-{i:02d}", session_id=row.id, code=code, occurred_at=observed))
             count = 2 if i == 0 else 1
             expected.append((row.id, row.room_label, status, count, observed, code))
             if i == 0:
-                rollover_id = row.id
-                db.add(LiveIncident(id="earlier-tie", session_id=row.id, code="source_ended", occurred_at=NOW))
+                ended_id = row.id
+                db.add(LiveIncident(id="earlier-tie", session_id=row.id, code=other_code, occurred_at=NOW))
                 for fault, at in (
-                    ("source_unavailable", NOW - seconds(900)),
-                    ("source_not_found", NOW + seconds(1)),
-                    ("tts_timeout", NOW),
+                    (other_code, NOW - seconds(900)),
+                    (other_code, NOW + seconds(1)),
                     ("https://private.example/private-provider-error", NOW),
                 ):
                     db.add(LiveIncident(id=str(uuid4()), session_id=row.id, code=fault, occurred_at=at))
+            if i == 1:
+                cross_group_code = "tts_timeout" if group == "source_faults" else "source_disconnected"
+                db.add(LiveIncident(id=str(uuid4()), session_id=row.id, code=cross_group_code, occurred_at=NOW))
+        visible = add_scene(db, other_actor, other_room, other_device, NOW - seconds(60))
+        visible.status = "active"
+        visible.ended_at = None
+        visible_id = visible.id
 
     assert send(client, "GET", PATH, web).status_code == 403
-    assert send(client, "GET", f"/reports/sessions/{rollover_id}", other_web).status_code == 404
+    assert send(client, "GET", f"/reports/sessions/{ended_id}", other_web).status_code == 404
     response = send(client, "GET", PATH + "?limit=1", admin)
     snapshot = data(response)
-    fault = find_alert(snapshot, "source_faults")
-    assert snapshot["summary"]["source_faults"] == fault["count"] == 8
+    fault = find_alert(snapshot, group)
+    assert snapshot["summary"][group] == fault["count"] == 8
     assert fault["scene_count"] == 7
-    assert rollover_id not in {row["id"] for row in snapshot["sessions"]}
+    assert [row["id"] for row in snapshot["sessions"]] == [visible_id]
     expected.sort(key=lambda item: (NOW - item[4], item[0]))
     assert fault["scenes"] == [
         {"id": scene_id, "workspace_name": "开播准备", "room_label": name, "status": status,
@@ -82,7 +101,7 @@ def test_source_fault_alert_keeps_occurrence_count_and_links_recent_ended_and_pa
         for scene_id, name, status, count, observed, code in expected[:5]
     ]
     assert "private-provider-error" not in response.text and "platform_session_id" not in response.text
-    detail = data(send(client, "GET", f"/admin/analytics/sessions/{rollover_id}", admin))
+    detail = data(send(client, "GET", f"/admin/analytics/sessions/{ended_id}", admin))
     assert detail["status"] == "ended"
 
 

@@ -7,6 +7,23 @@ export function audioFocusReason(code) {
   return typeof code === 'string' && Object.hasOwn(audioFocusLabels, code) ? audioFocusLabels[code] : null;
 }
 
+const componentFaultLabels = {
+  voice_unavailable: '音色不可用', tts_unconfigured: '语音服务未配置', tts_timeout: '语音合成超时',
+  tts_quota_unavailable: '暂时无法核对 MiniMax 调用额度',
+  tts_http_error: '语音服务请求失败', tts_transport_error: '语音服务连接异常',
+  tts_provider_error: '语音服务返回错误', tts_invalid_input: '语音合成请求无效', tts_invalid_response: '语音服务响应无效',
+  tts_invalid_audio: '音频校验失败', tts_response_too_large: '语音服务响应超过大小限制',
+  tts_audio_too_long: '合成音频超过 12 秒', audio_storage_error: '音频存储失败',
+  audio_missing: '待播音频缺失', narration_audio_too_long: '讲解音频超过单句时长',
+  device_disconnected: '设备已断开', device_route_unavailable: '音频路由不可用',
+  device_heartbeat_timeout: '设备心跳超时', device_reconnected: '设备通道已重新连接',
+  usb_unavailable: 'USB 路由不可用', device_playback_failed: '设备播放失败', lease_expired: '播报租约已过期',
+};
+
+export function componentFaultReason(code) {
+  return audioFocusReason(code) || (Object.hasOwn(componentFaultLabels, code) ? componentFaultLabels[code] : null);
+}
+
 const labels = {
   user_paused: '用户主动暂停',
   manual_takeover: '用户已接管播报',

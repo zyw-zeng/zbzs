@@ -1,6 +1,6 @@
 import { el, button, heading, panel, table, empty, pill, datetime } from './ui.js';
 import { showSessionDetail, sourceFaultName } from './reports.js';
-import { audioFocusReason, sessionStatusReason } from './session-status-reason.js';
+import { componentFaultReason, sessionStatusReason } from './session-status-reason.js';
 
 const units = new Intl.NumberFormat('zh-CN');
 const refreshInterval = 15_000;
@@ -27,6 +27,8 @@ const deliveryStates = {
 };
 const drilldownAlerts = {
   source_faults: { label: '评论源故障', unit: '次', sceneCount: '本场评论源故障', sceneUnit: '次', timeLabel: '最近故障时间' },
+  tts_faults: { label: '语音合成故障', unit: '次', sceneCount: '本场语音合成故障', sceneUnit: '次', timeLabel: '最近故障时间' },
+  device_faults: { label: '设备故障', unit: '次', sceneCount: '本场设备故障', sceneUnit: '次', timeLabel: '最近故障时间' },
   reply_queue_backlog: { label: '回复队列积压', unit: '个场次', sceneCount: '待发回复', sceneUnit: '条', timeLabel: '最早进入队列' },
   reply_latency_over_budget: { label: '回复起播时延超限', unit: '条任务', sceneCount: '超限回复', sceneUnit: '条', timeLabel: '最近超限起播回执' },
   lease_flapping: { label: '租约或心跳反复异常', unit: '个场次', sceneCount: '相关异常', sceneUnit: '次', timeLabel: '最近租约或心跳异常' },
@@ -34,17 +36,12 @@ const drilldownAlerts = {
 const taskKinds = { reply: '答复', narration: '讲解' };
 const taskStatuses = { queued: '排队', generating: '合成中', ready: '待发', dispatched: '已下发', accepted: '已接收', playing: '播放中' };
 const faultLabels = {
-  worker_not_online: '暂无在线后台进程', tts_faults: '语音合成故障', device_faults: '设备故障',
+  worker_not_online: '暂无在线后台进程',
   authorization_revoked: '授权已撤销',
   password_changed: '商户已修改账号密码',
-  tts_timeout: '语音合成超时', tts_unconfigured: '语音服务未配置', tts_provider_error: '语音服务返回错误',
   tts_quota_exhausted: 'MiniMax 今日调用额度已用完', model_quota_exhausted: 'DeepSeek 今日调用额度已用完',
-  tts_quota_unavailable: '暂时无法核对 MiniMax 调用额度', model_quota_unavailable: '暂时无法核对 DeepSeek 调用额度',
-  tts_http_error: '语音服务请求失败', tts_transport_error: '语音服务连接异常', tts_invalid_audio: '音频校验失败',
-  tts_audio_too_long: '合成音频超过 12 秒', audio_storage_error: '音频存储失败', voice_unavailable: '音色不可用',
+  model_quota_unavailable: '暂时无法核对 DeepSeek 调用额度',
   voice_disabled: '播报音色已停用',
-  device_disconnected: '设备已断开', device_heartbeat_timeout: '设备心跳超时', device_route_unavailable: '音频路由不可用',
-  device_playback_failed: '设备播放失败', usb_unavailable: 'USB 路由不可用', lease_expired: '播报租约已过期',
   narration_changed: '讲解稿已撤回或变更', product_fact_changed: '商品资料已撤回或变更',
 };
 
@@ -62,7 +59,7 @@ function badge(choices, value) {
 
 function faultName(code) {
   if (Object.hasOwn(drilldownAlerts, code)) return drilldownAlerts[code].label;
-  const knownReason = sourceFaultName(code) || audioFocusReason(code);
+  const knownReason = sourceFaultName(code) || componentFaultReason(code);
   if (knownReason) return knownReason;
   if (Object.hasOwn(faultLabels, code)) return faultLabels[code];
   return typeof code === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(code) ? code : '其他运行异常';
@@ -127,11 +124,11 @@ function affectedScenes(alert, kind, openScene, expanded) {
   return el('details', { class: 'operations-affected', 'data-alert-code': alert.code, open: expanded.has(alert.code) },
     el('summary', { id: `operations-alert-${alert.code}`, 'aria-label': `${kind.label}的${summary}` }, summary),
     el('ul', { class: 'operations-affected-scenes' }, scenes.map((scene) => {
-      const sourceFault = alert.code === 'source_faults' && sourceFaultName(scene.last_fault_code);
+      const reason = sourceFaultName(scene.last_fault_code) || componentFaultReason(scene.last_fault_code);
       return el('li', {}, el('div', { class: 'operation-cell' }, el('strong', {}, scene.room_label || '直播间'),
         el('div', { class: 'muted small' }, scene.workspace_name, scene.workspace_name && ' · ', sceneStatus(scene.status)),
         el('div', { class: 'small' }, `${kind.sceneCount} ${count(scene.count)} ${kind.sceneUnit}`),
-        sourceFault && el('div', { class: 'small' }, '最近原因 ', sourceFault),
+        reason && el('div', { class: 'small' }, '最近原因 ', reason),
         detail(kind.timeLabel, scene.observed_at)), sceneAction(scene, alert.code, openScene));
     })));
 }

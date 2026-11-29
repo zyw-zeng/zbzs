@@ -46,8 +46,6 @@ FAULT_GROUPS = {
     ),
 }
 FAULT_CODES = tuple(code for codes in FAULT_GROUPS.values() for code in codes)
-SOURCE_FAULT_CODES = FAULT_GROUPS["source_faults"]
-OTHER_FAULT_CODES = (*FAULT_GROUPS["tts_faults"], *FAULT_GROUPS["device_faults"])
 
 
 def worker_snapshot(db, now):
@@ -72,7 +70,7 @@ def recent_faults(now, codes=FAULT_CODES):
                 LiveIncident.occurred_at <= now)
 
 
-def summary_snapshot(db, now, source_fault_count):
+def summary_snapshot(db, now, fault_alerts):
     active = select(func.count()).select_from(LiveSession).where(LiveSession.status == "active")
     devices = select(func.count()).select_from(DeviceSignal).where(
         DeviceSignal.seen_at > now - SIGNAL_TIMEOUT, DeviceSignal.seen_at <= now,
@@ -83,13 +81,9 @@ def summary_snapshot(db, now, source_fault_count):
     active_count, device_count, waiting_count = db.execute(select(
         active.scalar_subquery(), devices.scalar_subquery(), waiting.scalar_subquery(),
     )).one()
-    faults = dict(db.execute(select(LiveIncident.code, func.count()).where(recent_faults(now, OTHER_FAULT_CODES))
-                             .group_by(LiveIncident.code)).all())
     return {
         "active_sessions": active_count, "online_devices": device_count, "queue_waiting": waiting_count,
-        "source_faults": source_fault_count,
-        **{name: sum(faults.get(code, 0) for code in codes)
-           for name, codes in FAULT_GROUPS.items() if name != "source_faults"},
+        **{code: alert["count"] if alert else 0 for code, alert in fault_alerts.items()},
     }
 
 
@@ -182,13 +176,13 @@ def alert_details(db, now, findings):
     } for code, total, scene_count, picks in previews]
 
 
-def source_fault_alert(db, now):
+def fault_alert(db, now, group):
     ranked = select(
         LiveIncident.session_id, LiveIncident.code, LiveIncident.occurred_at,
         func.count().over(partition_by=LiveIncident.session_id).label("incidents"),
         func.row_number().over(partition_by=LiveIncident.session_id,
                                order_by=(LiveIncident.occurred_at.desc(), LiveIncident.id.desc())).label("rank"),
-    ).where(recent_faults(now, SOURCE_FAULT_CODES)).subquery()
+    ).where(recent_faults(now, FAULT_GROUPS[group])).subquery()
     latest = db.execute(select(
         LiveSession.id, Workspace.name.label("workspace_name"), LiveSession.room_label, LiveSession.status,
         ranked.c.code, ranked.c.occurred_at, ranked.c.incidents,
@@ -201,7 +195,7 @@ def source_fault_alert(db, now):
     if not latest:
         return None
     return {
-        "code": "source_faults", "severity": "warning", "count": int(latest[0].total_count),
+        "code": group, "severity": "warning", "count": int(latest[0].total_count),
         "scene_count": latest[0].scene_count,
         "scenes": [{"id": row.id, "workspace_name": row.workspace_name, "room_label": row.room_label,
                     "status": row.status, "count": row.incidents, "observed_at": stamp(row.occurred_at),
@@ -282,15 +276,12 @@ def admin_operations(request: Request, db: Db, _actor: Admin, limit: int = Query
     state = request.app.state
     source_mode = "fixture" if state.runtime_fixture else "configured" if state.runtime_source else "disabled"
     workers = worker_snapshot(db, now)
-    source_faults = source_fault_alert(db, now)
-    summary = summary_snapshot(db, now, source_faults["count"] if source_faults else 0)
+    fault_alerts = {group: fault_alert(db, now, group) for group in FAULT_GROUPS}
+    summary = summary_snapshot(db, now, fault_alerts)
     alerts = []
     if source_mode == "configured" and not fresh_worker_capabilities(db, now)[0]:
         alerts.append({"code": "worker_not_online", "severity": "error", "count": 1})
-    if source_faults:
-        alerts.append(source_faults)
-    alerts.extend({"code": code, "severity": "warning", "count": summary[code]}
-                  for code in ("tts_faults", "device_faults") if summary[code])
+    alerts.extend(alert for alert in fault_alerts.values() if alert is not None)
     queues, findings = operational_alerts(db, now)
     alerts.extend(alert_details(db, now, findings))
     include_operations = source_mode == "configured"
