@@ -1,5 +1,6 @@
 import { idempotencyKey } from './api.js';
 import { adminVoicesPanel } from './admin-voices.js';
+import { providerLimitChanges, providerUsagePanel } from './provider-usage.js';
 import { roomGrantsPanel } from './room-grants.js';
 import {
   el, button, field, options, heading, panel, table, facts, empty, notice, errorArea, run,
@@ -163,6 +164,7 @@ const auditLabels = {
   password_changed: '商户修改密码',
   operator_provision_room: '录入房间授权', operator_revoke_room: '撤销房间授权', operator_provision_voice: '录入音色',
   operator_disable_voice: '停用音色', operator_enable_voice: '恢复音色',
+  provider_limits_changed: '调整每日服务调用额度',
   merchant_revoke_installation: '停用 Android 设备',
   session_device_transferred: '同场更换 Android 设备',
 };
@@ -174,6 +176,7 @@ function auditDetail(event) {
   const notes = event.action === 'session_device_transferred'
     ? [previous && `原设备 ${previous.slice(-8)}`, next && `新设备 ${next.slice(-8)}`,
       Number.isInteger(changes.generation) && `场次代次 ${changes.generation}`]
+    : event.action === 'provider_limits_changed' ? providerLimitChanges(changes)
     : [changes.room_key, changes.installation_label, changes.authorization_ref, changes.voice_label];
   return [...notes, event.reason].filter(Boolean).join(' · ') || null;
 }
@@ -280,7 +283,8 @@ export async function renderUser(container, api, id, routeSearch) {
   drawAccount();
   const grants = roomGrantsPanel(api, path, loadAudit);
   const voices = adminVoicesPanel(api, path, loadAudit);
-  container.replaceChildren(accountArea, panel('近 7 天助播', '', activity), grants.element, voices.element,
-    panel('管理记录', '账号、设备、房间授权和音色的操作审计。', audit));
-  await Promise.all([loadActivity(), grants.load(), voices.load(), loadAudit()]);
+  const usage = providerUsagePanel(api, { accountPath: path, workspaceId: account.workspace_id, refreshAudit: loadAudit });
+  container.replaceChildren(accountArea, panel('近 7 天助播', '', activity), grants.element, voices.element, usage.element,
+    panel('管理记录', '账号、设备、房间授权、音色和调用额度的操作审计。', audit));
+  await Promise.all([loadActivity(), grants.load(), voices.load(), usage.load(), loadAudit()]);
 }

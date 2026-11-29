@@ -23,6 +23,7 @@ from .mutations import idempotent
 from .prewarm_audio import audio_key_status, pending_audio
 from .prewarm_faq import COMMAND as FAQ
 from .prewarm_narration import COMMAND as NARRATION
+from .provider_usage import reserve_provider_call
 from .runtime import fixture_audio
 from .security import WEB, get_principal, require_merchant
 
@@ -102,7 +103,8 @@ def reserve_batch(request, room_id, data, command, profile, *, configured, fixtu
             if not configured:
                 raise ApiError(503, "audio_preparation_unconfigured", "语音合成服务尚未配置。")
             result = {"room_id": room_id, "kind": data.kind, "source": "fixture" if fixture else "provider",
-                      "status": "completed", "pending": 0, "stored": 0, "cached": 0, "stale": 0, "failed": 0}
+                      "status": "completed", "pending": 0, "stored": 0, "cached": 0,
+                      "stale": 0, "failed": 0, "quota_exhausted": 0}
             counts = {"inspected": 0, "cached": 0, "pending": 0}
             now = utc_now()
             recent = db.scalar(rows.where(IdempotencyRecord.status.in_((200, 202)),
@@ -138,20 +140,29 @@ def reserve_batch(request, room_id, data, command, profile, *, configured, fixtu
         return response, batch
 
 
-def process_key(request, batch, command, key, profile, *, audio=None):
+def process_key(request, batch, command, key, profile, *, audio=None, reserve=False):
+    write = audio is not None or reserve
     with request.app.state.session_factory.begin() as db:
-        if audio is not None:
+        if write:
             reserve_sqlite_writer(db)
         try:
-            actor = merchant(db, request, lock=audio is not None)
-            voice = room_voice(db, actor, batch.room_id, batch.settings_revision, lock=audio is not None)
+            actor = merchant(db, request, lock=write)
+            voice = room_voice(db, actor, batch.room_id, batch.settings_revision, lock=write)
         except ApiError:
             return "stale"
         if utc_now() >= batch.expires_at:
             return "stale"
         status = audio_key_status(db, command, key, batch.room_id, voice, profile)
-        if status == "pending" and audio is not None:
+        if status != "pending":
+            return status
+        if audio is not None:
             return "stored" if command.store_audio(db, key, profile, audio) else "stale"
+        if reserve:
+            admission = reserve_provider_call(db, actor.workspace_id, "minimax", deadline=batch.expires_at)
+            if admission == "exhausted":
+                return "quota_exhausted"
+            if admission == "expired":
+                return "stale"
         return status
 
 
@@ -176,7 +187,7 @@ async def prepare_audio(room_id: str, data: PreparationInput, request: Request):
         return response
     result = {k: v for k, v in batch.result.items() if k != "retry_after_seconds"}
     for key in batch.keys:
-        status = await run_in_threadpool(process_key, request, batch, command, key, profile)
+        status = await run_in_threadpool(process_key, request, batch, command, key, profile, reserve=not fixture)
         if status == "pending":
             try:
                 remaining = (batch.expires_at - utc_now()).total_seconds()

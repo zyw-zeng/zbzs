@@ -16,6 +16,7 @@ from .audio_cache import audio_fingerprint, valid_audio, verified_audio
 from .contracts import ApiError, success
 from .db import Base, as_utc, new_id, reserve_sqlite_writer, utc_now
 from .models import User, VoiceProfile, Workspace
+from .provider_usage import reserve_provider_call
 from .runtime import fixture_audio
 from .security import get_principal, require_merchant
 
@@ -108,6 +109,11 @@ def read_or_reserve(request: Request, voice_id: str, *, fixture: bool) -> AudioR
             if wait > timedelta(0):
                 raise ApiError(429, "voice_preview_cooldown", "请稍等片刻，再请求新的音色试听。",
                                {"retry_after_seconds": ceil(wait.total_seconds())})
+        admission = reserve_provider_call(db, voice.workspace_id, "minimax")
+        if admission == "exhausted":
+            raise ApiError(429, "tts_quota_exhausted", "今日 MiniMax 调用额度已用完，已缓存的音频仍可使用。")
+        if admission != "accepted":
+            raise ApiError(404, "voice_profile_not_found", "未找到可用音色。")
         record = db.get(VoicePreview, voice.id)
         if record is None:
             record = VoicePreview(voice_profile_id=voice.id)

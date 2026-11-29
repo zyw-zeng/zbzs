@@ -127,7 +127,9 @@ export function audioReadinessPanel(api, getRoom, refreshScope, signal, getSetti
         if (result?.room_id !== room.id || result.kind !== kind ||
             !['running', 'completed', 'expired'].includes(result.status) ||
             !['fixture', 'provider'].includes(result.source) ||
-            resultCounts.some((key) => !Number.isSafeInteger(result[key]) || result[key] < 0)) {
+            resultCounts.some((key) => !Number.isSafeInteger(result[key]) || result[key] < 0) ||
+            (Object.hasOwn(result, 'quota_exhausted') &&
+              (!Number.isSafeInteger(result.quota_exhausted) || result.quota_exhausted < 0))) {
           throw new Error('Unexpected audio preparation response');
         }
         if (result.status === 'running') {
@@ -143,7 +145,8 @@ export function audioReadinessPanel(api, getRoom, refreshScope, signal, getSetti
           feedback.replaceChildren(
             notice(result.source === 'fixture' ? '本批已结束 · 本地联调' : '本批已结束 · 语音合成服务'),
             facts([['本批待准备', result.pending], ['实际新准备', result.stored], ['已有有效音频', result.cached],
-              ['内容或配置变更', result.stale], ['准备失败', result.failed]]));
+              ['内容或配置变更', result.stale], ['准备失败', result.failed],
+              ...(result.quota_exhausted > 0 ? [['MiniMax 额度用尽，未准备', result.quota_exhausted]] : [])]));
         }
         load(room.id);
       } catch (error) {

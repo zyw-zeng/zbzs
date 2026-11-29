@@ -38,6 +38,8 @@ const faultLabels = {
   authorization_revoked: '授权已撤销',
   password_changed: '商户已修改账号密码',
   tts_timeout: '语音合成超时', tts_unconfigured: '语音服务未配置', tts_provider_error: '语音服务返回错误',
+  tts_quota_exhausted: 'MiniMax 今日调用额度已用完', model_quota_exhausted: 'DeepSeek 今日调用额度已用完',
+  tts_quota_unavailable: '暂时无法核对 MiniMax 调用额度', model_quota_unavailable: '暂时无法核对 DeepSeek 调用额度',
   tts_http_error: '语音服务请求失败', tts_transport_error: '语音服务连接异常', tts_invalid_audio: '音频校验失败',
   tts_audio_too_long: '合成音频超过 12 秒', audio_storage_error: '音频存储失败', voice_unavailable: '音色不可用',
   voice_disabled: '播报音色已停用',

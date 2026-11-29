@@ -17,6 +17,7 @@ from .adapters.minimax import MiniMaxTTS, TtsError
 from .config import Settings
 from .db import create_engine_for, reserve_sqlite_writer
 from .models import Entitlement, Room, VoiceProfile, WorkspaceSettings, get_active_room_grant
+from .provider_usage import reserve_provider_call
 from .provision import ProvisionError, resolve_scope
 from .security import account_state
 
@@ -108,8 +109,15 @@ def audio_key_status(db, command, key, room_id, voice, profile):
 
 async def apply_batch(engine, command, args, pending, tts, profile, counts):
     for key in pending:
-        with Session(engine) as db:
+        with Session(engine) as db, db.begin():
+            reserve_sqlite_writer(db)
             status = current_key_status(db, command, key, args, profile)
+            if status == "pending":
+                admission = reserve_provider_call(db, key.workspace_id, "minimax")
+                if admission == "exhausted":
+                    status = "quota_exhausted"
+                elif admission == "expired":
+                    status = "stale"
         if status != "pending":
             counts[status] += 1
             continue
@@ -134,7 +142,7 @@ def prewarm(command, argv, *, settings=None, tts=None) -> int:
     if settings is None and not os.getenv("ZBZS_DATABASE_URL", "").strip():
         print("请显式设置目标数据库环境变量 ZBZS_DATABASE_URL。", file=sys.stderr)
         return 2
-    counts = dict.fromkeys(("inspected", "cached", "pending", "stored", "stale", "failed"), 0)
+    counts = dict.fromkeys(("inspected", "cached", "pending", "stored", "stale", "failed", "quota_exhausted"), 0)
     try:
         speech = tts if tts is not None else MiniMaxTTS.from_env()
         profile = speech.cache_profile
@@ -154,4 +162,4 @@ def prewarm(command, argv, *, settings=None, tts=None) -> int:
         print("预生成失败，请核对数据库连接、迁移和语音服务配置。", file=sys.stderr)
         return 1
     print(json.dumps({"mode": "apply" if args.apply else "preview", **counts}))
-    return 1 if counts["failed"] else 0
+    return 1 if counts["failed"] or counts["quota_exhausted"] else 0

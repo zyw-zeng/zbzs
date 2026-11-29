@@ -25,6 +25,7 @@ from .faq_audio import FaqAudioKey, read_faq_audio
 from .models import AuthSession, Entitlement, Installation, WorkspaceSettings
 from .narration_audio import NarrationAudioKey, read_narration_audio
 from .narration_runtime import MAX_NARRATION_MS, NARRATION_ORIGIN, current_task_content, disable_narration, enabled_voice
+from .provider_usage import lock_provider_workspace, reserve_provider_call
 from .reply_decisions import ReplyDecision, current_product_evidence, determine_reply, model_question
 from .runtime import (SIGNAL_TIMEOUT, expire_active, faq_revision, id_value, incident, invalidate, lease_deadline,
                       media_directory, reply_deadline, reply_queue_blocked, room_grant)
@@ -240,6 +241,7 @@ class ModelJob:
     question: str
     choices: list[dict]
     replies: dict[int, ReplyDecision]
+    workspace_id: str
 
 
 def allowed_model_settings(db, row, event, now):
@@ -278,7 +280,28 @@ def claim_model_decision(sessions):
             return None
         event.model_owner = id_value()
         event.decision = "model_running"
-        return ModelJob(row.id, event.id, event.model_owner, as_utc(event.model_deadline), question, choices, replies)
+        return ModelJob(row.id, event.id, event.model_owner, as_utc(event.model_deadline), question, choices, replies,
+                        row.workspace_id)
+
+
+def reserve_model_attempt(sessions, job):
+    with worker_transaction(sessions) as db:
+        if not lock_provider_workspace(db, job.workspace_id):
+            return "cancelled"
+        row = db.get(LiveSession, job.session_id, with_for_update=True)
+        event = db.get(CommentEvent, job.comment_id, with_for_update=True)
+        now = utc_now()
+        if job.deadline <= now:
+            return "expired"
+        if (not row or row.workspace_id != job.workspace_id or not event or event.session_id != row.id
+                or event.decision != "model_running" or event.model_owner != job.owner):
+            return "cancelled"
+        if event.model_deadline is None or as_utc(event.model_deadline) <= now:
+            return "expired"
+        expire_active(db, row, now)
+        if row.status != "active" or row.generation != event.model_generation or not allowed_model_settings(db, row, event, now):
+            return "cancelled"
+        return reserve_provider_call(db, row.workspace_id, "deepseek", deadline=job.deadline)
 
 
 def finish_model_decision(sessions, job, *, candidate_id=None, error=None):
@@ -323,6 +346,13 @@ def expire_model_decisions(sessions):
         ).values(decision="handoff", reply_action="handoff", reason_code="model_timeout"))
 
 
+async def reserve_worker_attempt(sessions, reserve, job):
+    try:
+        return await worker_db(sessions, reserve, job) or "unavailable"
+    except SQLAlchemyError:
+        return "unavailable"
+
+
 async def classify_comments(sessions, selector):
     next_sweep = 0.0
     loop = asyncio.get_running_loop()
@@ -335,6 +365,11 @@ async def classify_comments(sessions, selector):
             await asyncio.sleep(0.2)
             continue
         try:
+            reservation = await reserve_worker_attempt(sessions, reserve_model_attempt, job)
+            if reservation != "accepted":
+                code = {"cancelled": "model_cancelled", "expired": "model_timeout", "exhausted": "model_quota_exhausted",
+                        "unavailable": "model_quota_unavailable"}[reservation]
+                raise SelectorError(code)
             remaining = (job.deadline - utc_now()).total_seconds()
             if remaining <= 0:
                 raise TimeoutError
@@ -548,7 +583,32 @@ def claim_generation(sessions, kind=None):
                           narration_audio_key=_narration_audio_key(db, row, task, voice))
 
 
-def finish_generation(sessions, generation, media, *, audio=None, error=None):
+def reserve_generation_attempt(sessions, generation):
+    with worker_transaction(sessions) as db:
+        if not lock_provider_workspace(db, generation.workspace_id):
+            return "cancelled"
+        row = db.get(LiveSession, generation.session_id, with_for_update=True)
+        task = db.get(PlaybackTask, generation.task_id, with_for_update=True)
+        now = utc_now()
+        if generation.expires_at <= now:
+            return "expired"
+        if (not row or row.workspace_id != generation.workspace_id or not task or task.session_id != row.id
+                or task.generation != row.generation or task.status != "generating"
+                or task.generation_worker != generation.worker):
+            return "cancelled"
+        if task.generation_expires_at is None or min(as_utc(task.generation_expires_at), as_utc(task.expires_at)) <= now:
+            return "expired"
+        expire_active(db, row, now)
+        if (row.status != "active" or authorization(db, row, now)[2]
+                or not current_task_content(db, row, task, now)):
+            return "cancelled"
+        voice = enabled_voice(db, row.workspace_id, task.voice_profile_id)
+        if voice is None or voice.availability_revision != generation.voice_revision:
+            return "cancelled"
+        return reserve_provider_call(db, row.workspace_id, "minimax", deadline=generation.expires_at)
+
+
+def finish_generation(sessions, generation, media, *, audio=None, error=None, cancelled=False):
     with worker_transaction(sessions) as db:
         row = db.get(LiveSession, generation.session_id, with_for_update=True)
         if not row:
@@ -574,6 +634,9 @@ def finish_generation(sessions, generation, media, *, audio=None, error=None):
             return
         if generation.expires_at <= now or task.generation_expires_at is None or as_utc(task.generation_expires_at) <= now:
             return
+        if cancelled:
+            task.status = "stopped"
+            return
         if audio is not None and task.kind == "narration" and audio.duration_ms > MAX_NARRATION_MS:
             error = "narration_audio_too_long"
         if audio is not None and error is None:
@@ -589,6 +652,11 @@ def finish_generation(sessions, generation, media, *, audio=None, error=None):
         if error:
             if task.kind == "narration":
                 disable_narration(db, row)
+            elif error in {"tts_quota_exhausted", "tts_quota_unavailable"}:
+                event = db.get(CommentEvent, task.comment_id)
+                if event and event.session_id == row.id:
+                    event.decision = event.reply_action = "handoff"
+                    event.reason_code = error
             task.status = "failed"
             incident(db, row, error, now)
             return
@@ -625,6 +693,16 @@ async def synthesize(sessions, tts, media: Path, kind: str):
                 except SQLAlchemyError:
                     audio = None
             if audio is None:
+                if not tts.configured:
+                    raise TtsError("tts_unconfigured")
+                reservation = await reserve_worker_attempt(sessions, reserve_generation_attempt, generation)
+                if reservation == "cancelled":
+                    await worker_db(sessions, finish_generation, generation, media, cancelled=True)
+                    continue
+                if reservation != "accepted":
+                    code = {"expired": "tts_timeout", "exhausted": "tts_quota_exhausted",
+                            "unavailable": "tts_quota_unavailable"}[reservation]
+                    raise TtsError(code)
                 remaining = (generation.expires_at - utc_now()).total_seconds()
                 if remaining <= 0:
                     raise TimeoutError

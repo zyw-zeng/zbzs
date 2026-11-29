@@ -3,6 +3,7 @@ import { audioReadinessPanel } from './audio-readiness.js';
 import { deviceStatusPanel } from './device-status.js';
 import { knowledgePanel } from './knowledge.js';
 import { narrationPanel } from './narration.js';
+import { providerUsagePanel } from './provider-usage.js';
 import { showReplyEvaluation, showReplyPreview } from './reply-preview.js';
 import { showSourceCheck } from './source-check.js';
 import { voicePreview } from './voice-preview.js';
@@ -610,13 +611,14 @@ export async function renderSettings(container, api, user, signal, { faqId, audi
     ['开场', '在 Android 确认房间并启动助播'], ['USB 音频', '连接设备后在 Android 自检'], ['直播中', '在 Android 暂停、接管或结束助播'],
   ])));
   const deviceStatus = deviceStatusPanel(api, { manage: true });
+  const usage = providerUsagePanel(api, { workspaceId: user.workspace_id });
   container.replaceChildren(heading('直播配置', `${user.workspace_name || '商户工作区'} · Web 和 Android 共享已保存的配置`), version, settingsError,
-    el('div', { class: 'settings-grid' }, el('div', { class: 'stack' }, roomPanel, voicePanel, modelPanel, narration.element),
+    el('div', { class: 'settings-grid' }, el('div', { class: 'stack' }, roomPanel, voicePanel, modelPanel, usage.element, narration.element),
       el('div', { class: 'stack' }, faqPanel, readiness.element, knowledge.element, deviceStatus.element, devicePanel)));
   if (audioRoomId) {
     readiness.element.focus({ preventScroll: true });
     readiness.element.scrollIntoView({ block: 'start' });
   }
-  await Promise.all([loadFaq(), readiness.load(), knowledge.load(), narration.load(), deviceStatus.load(), loadFirstRoom(),
+  await Promise.all([loadFaq(), readiness.load(), knowledge.load(), narration.load(), deviceStatus.load(), loadFirstRoom(), usage.load(),
     faqId && !audioRoomId ? faqEditor(faqId) : null]);
 }

@@ -301,6 +301,23 @@ Web 和 Android 商户可按房间读取音频准备快照。已发布数按当�
 
 音色试听使用后端固定短句和已启用的工作区音色，时长最多 6 秒。样音按音色、固定短句和供应商配置指纹存入私有缓存，每个音色保留一条。缺失样音时，同一工作区每 15 秒最多发起一次合成，生成完再核对当前会话和音色权限。Web 使用浏览器本机播放器，Android 在准备阶段使用已确认的 USB 路由。保存默认音色与试听分别操作。存量数据库通过迁移 `0017_voice_preview` 添加试听记录。
 
+### 7.4 工作区每日服务调用额度
+
+MiniMax 和 DeepSeek 分别按商户工作区、北京时间自然日累计外部调用尝试次数。MiniMax 汇总实时回复和讲解合成、音色试听、网页备音及运维命令的实际合成。DeepSeek 统计直播模型分类。已验证的缓存、本地联调音频、规则与候选试算、命令行预览均可直接使用，不增加次数。
+
+后端在缓存校验、身份范围和任务时效检查之后预留一次额度，并在数据库提交后调用供应商。同一工作区的管理员改限和并发请求串行判定最后一次额度。供应商失败、超时或提交后结果不明时保留已预留的次数。这里记录的是出站准入尝试，以供应商账单核对实际费用。存量商户在迁移 `0023_provider_usage` 后开始统计，两项额度初始均为不限。
+
+| 路径 | 额度用尽后的处理 |
+| --- | --- |
+| 直播模型分类 | 评论转人工，原因 `model_quota_exhausted`。已匹配的规则回复可继续走语音流程 |
+| 直播语音 | 已缓存音频继续按当前授权和任务有效期派发。动态回复转人工并保留原决策依据，缺少缓存的讲解暂停连续讲解。诊断记录 `tts_quota_exhausted` |
+| 音色试听 | 无有效缓存时返回 `429 tts_quota_exhausted`。原工作区试听冷却独立执行 |
+| 网页备音、命令行预生成 | 保留已准备音频，按 `quota_exhausted` 返回本批未获额度的条数。命令行实际应用遇到该状态时退出码为 1 |
+
+管理员保存上限后，下一次准入立即使用新值。当日累计次数保持原值。额度为 `0` 时暂停新增外部调用。不限时仍统计。北京时间次日零点切换到新一日计数，沿用最后保存的上限。
+
+核对额度所需的数据库事务失败时，worker 跳过外部调用。相应评论记录 `tts_quota_unavailable` 或 `model_quota_unavailable` 并转人工。值守讲解的语音准入失败沿用合成故障处理。
+
 [PostgreSQL 相似度检索](https://www.postgresql.org/docs/current/pgtrgm.html) · [DeepSeek JSON 输出](https://api-docs.deepseek.com/guides/json_mode/) · [扣子工作流 API](https://docs.coze.cn/developer_guides_workflow_run) · [MiniMax 同步语音合成](https://platform.minimax.io/docs/api-reference/speech-t2a-http) · [Android TextToSpeech](https://developer.android.com/reference/android/speech/tts/TextToSpeech)
 
 ## 8. Android 交付与 USB 入流
@@ -462,6 +479,7 @@ P50、P95 采用最近秩法。把有效时延从小到大排序，分别读取�
 | `GET/PATCH /admin/users/{id}` | 管理员查看账号详情或更新服务有效期。有效期所选日期当天有效，后台按业务时区次日零点换算为 UTC 截止 |
 | `POST /admin/users/{id}/disable`、`/reactivate`、`/reset-password` | 管理员提交 `reason` 写审计。停用与重置撤销目标会话、刷新权限和关联播放租约，终止旧任务。重新启用后由商户重新登录及开场。历史数据保留 |
 | `GET /admin/users/{id}/audit` | 管理员查看账号、房间授权和设备变更审计，返回操作者、动作、理由、时间和结果 |
+| `GET/PATCH /admin/users/{id}/provider-usage` | 管理员读取目标商户工作区的用量并更新两项上限。PATCH 同时提交 `minimax_limit` 与 `deepseek_limit`，各自为 `null` 或 0 至 2147483647 的整数，并附策略 `If-Match` 与 `Idempotency-Key`。旧版本返回 `412 provider_limits_version_conflict` 和当前快照 |
 | `GET/POST /admin/users/{id}/room-grants` | 只允许平台管理员读取及录入该商户的房间授权。列表按房间标识分页，支持 `room_key` 精确筛选，返回当前资格状态、已经绑定的房间名称、许可范围、UTC 截止时间和 `etag`。创建时提交 `room_key`、`authorization_ref`、`valid_until` 和 `Idempotency-Key` 请求头，许可字段默认关闭，重复房间返回 `409` |
 | `PATCH /admin/users/{id}/room-grants/{grant_id}`、`POST /admin/users/{id}/room-grants/{grant_id}/revoke` | 更新有效期或用途、恢复或撤权。带 `If-Match` 和 `Idempotency-Key`，过期版本返回 `412` 及当前记录。恢复提交 `restore_revoked=true` 和该房间未使用过的审批编号，撤权使用独立审批编号。CLI 与网页共享版本和管理员审计 |
 | `GET /admin/analytics/{summary,trends,sessions,exceptions}`、`GET /admin/analytics/sessions/{id}` | 管理员使用 `range_days=7` 或 `30` 与可选 `user_id`，获取平台统计、趋势、场次列表、异常明细或单场详情。`summary` 的 `account_status` 包含 `active`、`due_soon`、`expired`、`disabled`，与 `as_of` 取同一时点。管理员用户详情复用按账号筛选的 7 天汇总 |
@@ -479,14 +497,17 @@ P50、P95 采用最近秩法。把有效时延从小到大排序，分别读取�
 
 迁移 `0021_voice_availability` 为存量音色初始化状态版本。每次启停递增版本。FAQ、讲解和试听缓存，以及在途合成写回，按音色状态版本核验。存量音色在初始版本沿用原缓存标识。停用会清除该音色已保存的试听音频，保留试听限流记录。恢复启用后，预生成和实时合成使用新版本。
 
+额度快照含 `workspace_id`、北京时间日期 `business_day`、UTC `as_of` 和 `reset_at`、两个供应商各自的 `{used, limit}`，以及策略 `revision`。响应为 `private, no-store`。管理接口的 `ETag` 只标记额度策略版本，计数变化和跨日保持原策略版本。更改上限时记录 `provider_limits_changed`、前后值及新版本。重复保存相同上限保持原版本和审计条数。同一幂等键重放返回原保存结果。
+
 ### 10.3 商户共享配置、报表与 Android 操作
 
 | 方法与路径 | 契约与权限 |
 | --- | --- |
 | `GET/PATCH /settings` | Web 与 Android 商户读取默认房间、默认音色、配置版本及 `reply_model_mode`。模型模式为 `off`、`observe` 或 `assist`。更新只提交修改字段，带 `If-Match`，不匹配返回 `412` 与当前版本 |
+| `GET /provider-usage` | Web 与 Android 商户只读本工作区的每日用量快照。工作区从已登录会话解析 |
 | `GET /rooms/eligible` | Web 与 Android 商户读取当前工作区获准但尚未添加的抖音房间。每项包含 `room_key`、`allow_playback` 和 `valid_until`，有效期为 UTC 截止时刻或空值。用 `limit` 和 `cursor` 分页，响应含 `next_cursor`，审批编号保存在管理员审计中 |
 | `GET /rooms/{room_id}/audio-readiness` | Web 与 Android 商户读取本工作区房间的准备快照。返回 `room_id`、UTC `as_of`、`voice_label` 和 `faq` 与 `narration` 的 `published`／`prepared` 计数。状态为 `available`、`playback_not_authorized` 或 `voice_unavailable`，状态不可用时计数为零占位。响应不可缓存 |
-| `POST /rooms/{room_id}/audio-preparation` | 网页商户确认一批准备。请求附 `Idempotency-Key`、`kind`（`faq` 或 `narration`）和 `settings_revision`。每批最多 3 条。安卓商户可读取准备状态及从浏览器定位房间 |
+| `POST /rooms/{room_id}/audio-preparation` | 网页商户确认一批准备。请求附 `Idempotency-Key`、`kind`（`faq` 或 `narration`）和 `settings_revision`。每批最多 3 条。返回 `quota_exhausted` 表示本批未获额度的条数。安卓商户可读取准备状态及从浏览器定位房间 |
 | `GET/POST /rooms` | 查看当前工作区已添加的房间及授权状态，或按 `room_key` 和 `label` 加入房间。有效授权附带 `allow_playback` 和 `authorization_window`。无有效授权时这两个字段为空。添加请求可以传 `prefer_as_default: true`，共享默认房间为空时在同一事务保存默认并更新配置版本。旧客户端可传已有授权记录的内部 ID `authorization_ref` |
 | `POST /rooms/{room_id}/source-check` | Web 和 Android 商户显式检查本工作区已授权房间。请求体为空或 `{}`。授权仅允许观察时也可调用。响应包含 `room_id`、检查结束时间 `as_of`、`observation_seconds`、`source_probe`、`source_observation`，以及可空的 `observation`。响应不可缓存 |
 | `POST /rooms/{room_id}/reply-preview` | Web 和 Android 商户提交 `{text}`，在本工作区且仍获准的房间试算。返回 `room_id`、UTC `as_of`、`allow_playback`、规则结果 `rule` 及模型候选状态 `model`。响应为 `private, no-store` |
@@ -602,6 +623,7 @@ Android 在 `/app/sessions/{id}/controls` 请求体中附上当前读取到的�
 | `comment_events`、`reply_decisions` | 最小化事件、UTC 入站、来源 ID、场次代次、决策、所引用的知识版本 | 来源 ID 有效时 `(session_id, source, source_message_id)` 唯一，决策幂等关联评论与策略版本 |
 | `playback_tasks`、`playback_receipts`、`device_commands`、`media_assets` | 阶段、类型、任务与场次代次、原送达设备、TTS 版本、到期、领取者与期限、设备回执和调度消息、资产校验值及清理时间 | 回执事件 ID 唯一，设备下发 `(device_id, seq)` 唯一，任务终态只前进。待播按状态和调度时间索引，媒体引用受任务和工作区约束。转移后的旧回执按原送达设备查询 |
 | `listener_checks` | 任务 ID、登记人、听音结论、观察和登记时间、实测延迟、收听设备说明和备注 | 工作区通过所属任务和场次确定。按任务和观察时间索引。幂等响应仅保存结果及时间等元数据 |
+| `workspace_provider_limits`、`workspace_provider_usage` | 工作区两个供应商的上限和策略版本。调用计数以工作区、供应商、北京时间日期为主键 | PostgreSQL 按工作区行锁串行提交新次数和上限变更。SQLite 使用写事务。在取得锁后计算业务日期和检查截止时间 |
 | `live_incidents`、`audit_events`、`idempotency_keys` | 场次异常、异常归并键、操作者、目标、前后状态摘要、错误分类、请求摘要和响应引用 | 异常按场次与事件去重。审计按争议时间可追溯。幂等键按主体、操作与键唯一 |
 
 关键事务包括开户与审计、资格和租约截止更新、配置修订校验、场次所有权与代次、回执推进。资格撤销和密码重置先写失效状态，再通过设备连接送出停声。终端在本地租约到期时自行停声。确认音频已送出或发送结果不明时，恢复流程禁止重放当前任务。
@@ -618,7 +640,7 @@ SQLite 联调中，评论入库和设备通道先取得写事务，再读场次�
 | --- | --- |
 | 数据库与密钥 | `DATABASE_URL`、登录签名密钥和轮换参数。Web、Android 与设备令牌区分用途和有效期 |
 | 评论来源 | 采集适配器与私网地址、内部 Bearer、测试房间允许范围和重连策略。应用读取状态时分清采集进程、业务会话和真实抖音场次 |
-| 模型与语音 | 供应商账号、模型和音色白名单、任务截止时间、输入和生成长度、工作区费用配额、已审离线资产 |
+| 模型与语音 | 供应商账号、模型和音色白名单、任务截止时间、输入和生成长度、工作区每日调用上限、已审离线资产 |
 | 媒体与队列 | 私有路径或对象存储、签名有效期、文件大小、过期清理、领取租约、重试限额与队列容量 |
 | 时间与监控 | 默认报表时区 `Asia/Shanghai`。配置结构化日志、请求关联、队列与语音指标、设备心跳与报警阈值 |
 

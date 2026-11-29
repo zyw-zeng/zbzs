@@ -115,6 +115,7 @@ class MainActivity : Activity() {
     private var diagnosticDialog: AlertDialog? = null
     private var refreshDiagnosticControls: (() -> Unit)? = null
     private var audioReadinessDialog: AlertDialog? = null
+    private var providerUsageDialog: AlertDialog? = null
     private var startReadinessDialog: AlertDialog? = null
     private var roomDialog: AlertDialog? = null
     private var transferDialog: AlertDialog? = null
@@ -256,6 +257,7 @@ class MainActivity : Activity() {
         liveViewEpoch++
         diagnosticDialog?.dismiss()
         audioReadinessDialog?.dismiss()
+        providerUsageDialog?.dismiss()
         startReadinessDialog?.dismiss()
         passwordDialog?.dismiss()
         replyPreviewDialog?.dismiss()
@@ -271,6 +273,7 @@ class MainActivity : Activity() {
         foregroundAuth.leaveForeground()
         diagnosticDialog?.dismiss()
         audioReadinessDialog?.dismiss()
+        providerUsageDialog?.dismiss()
         startReadinessDialog?.dismiss()
         roomDialog?.dismiss()
         transferDialog?.dismiss()
@@ -339,6 +342,7 @@ class MainActivity : Activity() {
                             liveViewEpoch++
                             diagnosticDialog?.dismiss()
                             audioReadinessDialog?.dismiss()
+                            providerUsageDialog?.dismiss()
                             startReadinessDialog?.dismiss()
                             roomDialog?.dismiss()
                             replyPreviewDialog?.dismiss()
@@ -1434,6 +1438,7 @@ class MainActivity : Activity() {
             description("共享配置版本  ${config?.data?.text("revision").orEmpty().ifEmpty { "待同步" }}")
             action("同步配置", false) { reload() }
             api.loginScope?.takeIf(foregroundAuth::ownsLogin)?.let { scope ->
+                action("今日服务调用", false) { showProviderUsage(scope) }
                 action("修改密码", false) { showPasswordChange(scope) }
                 action("打开网页数据端", false) {
                     if (currentPage == "我的") openMerchantReports(scope)
@@ -1451,6 +1456,86 @@ class MainActivity : Activity() {
                 }
             }
         }
+    }
+
+    private fun showProviderUsage(scope: LoginScope) {
+        val visit = foregroundAuth.foregroundVisit ?: return
+        val workspace = api.user?.text("workspace_id").orEmpty()
+        if (!loggedIn || currentPage != "我的" || workspace.isEmpty() ||
+            !foregroundAuth.ownsLogin(scope) || !api.isCurrent(scope)) return
+        providerUsageDialog?.dismiss()
+        val panel = linear().apply { setPadding(dp(22), dp(6), dp(22), dp(10)) }
+        panel.description("按工作区统计调用尝试次数。")
+        val content = linear().apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+        panel.addView(content)
+        val dialog = AlertDialog.Builder(this).setTitle("今日服务调用")
+            .setView(ScrollView(this).apply { addView(panel) })
+            .setPositiveButton("关闭", null).setNeutralButton("刷新", null).create()
+        val open = AtomicBoolean(true)
+        fun showing() = providerUsageDialog === dialog && dialog.isShowing && !isDestroyed && loggedIn &&
+            currentPage == "我的" && foregroundAuth.foregroundVisit == visit && foregroundAuth.ownsLogin(scope)
+        fun isCurrent() = showing() && api.isCurrent(scope) && api.user?.text("workspace_id") == workspace
+
+        dialog.setOnDismissListener {
+            open.set(false)
+            if (providerUsageDialog === dialog) providerUsageDialog = null
+        }
+        dialog.setOnShowListener {
+            val refresh = dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
+            fun load() {
+                if (!isCurrent()) {
+                    dialog.dismiss()
+                    return
+                }
+                refresh.isEnabled = false
+                content.removeAllViews()
+                content.description("正在读取调用量…")
+                commentJobs.execute {
+                    val result = runCatching {
+                        val data = api.call("GET", "provider-usage", expectedScope = scope,
+                            canSend = { open.get() && foregroundAuth.foregroundVisit == visit }).data
+                        val minimax = data.optJSONObject("minimax")?.providerUsageCount()
+                        val deepseek = data.optJSONObject("deepseek")?.providerUsageCount()
+                        if (minimax == null || deepseek == null) throw IOException("调用量不可用")
+                        providerUsageLines(workspace, ProviderUsageSnapshot(data.text("workspace_id"),
+                            data.text("business_day"), data.text("as_of"), data.text("reset_at"), minimax, deepseek))
+                            ?: throw IOException("调用量不可用")
+                    }
+                    main.post {
+                        if (!showing()) return@post
+                        val error = result.exceptionOrNull() as? ApiError
+                        if (foregroundAuth.confirmRevocation(scope, error?.status, api.loginScope) &&
+                            applyForegroundRevocation()) return@post
+                        if (!isCurrent()) {
+                            dialog.dismiss()
+                            return@post
+                        }
+                        refresh.isEnabled = true
+                        content.removeAllViews()
+                        result.onSuccess { lines -> lines.forEach { content.description(it) } }.onFailure {
+                            val message = if (error?.status in listOf(404, 405)) "当前服务暂未提供调用量查询。"
+                                else "暂时无法读取调用量，请刷新重试。"
+                            content.description(message).setTextColor(ERROR)
+                        }
+                    }
+                }
+            }
+            refresh.setOnClickListener { load() }
+            load()
+        }
+        providerUsageDialog = dialog
+        dialog.show()
+    }
+
+    private fun JSONObject.providerUsageCount(): ProviderUsageCount? {
+        fun integer(key: String): Long? = when (val value = opt(key)) {
+            is Int -> value.toLong()
+            is Long -> value
+            else -> null
+        }
+        val used = integer("used") ?: return null
+        val limit = if (has("limit") && isNull("limit")) null else integer("limit") ?: return null
+        return ProviderUsageCount(used, limit)
     }
 
     private fun JSONObject?.qualificationText(): String =
@@ -3148,6 +3233,8 @@ class MainActivity : Activity() {
         "shadow_mode" -> "影子观察"
         "queue_full" -> "播报队列已满"
         "voice_unavailable" -> "语音不可用"
+        "tts_quota_exhausted" -> "今日语音调用额度已用完"
+        "tts_quota_unavailable" -> "暂时无法核对语音调用额度"
         "model_selected" -> "模型选中已审回复"
         "model_observed" -> "模型建议已记录"
         "model_abstained" -> "模型未选出可用回复"
@@ -3157,6 +3244,8 @@ class MainActivity : Activity() {
         "model_forbidden" -> "房间未获模型处理授权"
         "model_sensitive_input" -> "评论含敏感内容，已跳过模型处理"
         "model_rate_limited" -> "达到模型处理频率限制"
+        "model_quota_exhausted" -> "今日模型调用额度已用完"
+        "model_quota_unavailable" -> "暂时无法核对模型调用额度"
         "model_evidence_changed" -> "回复依据已更新"
         "model_cancelled" -> "模型处理已取消"
         else -> reason
@@ -3379,6 +3468,7 @@ class MainActivity : Activity() {
         voicePreviewMessage = ""
         diagnosticDialog?.dismiss()
         audioReadinessDialog?.dismiss()
+        providerUsageDialog?.dismiss()
         startReadinessDialog?.dismiss()
         roomDialog?.dismiss()
         transferDialog?.dismiss()

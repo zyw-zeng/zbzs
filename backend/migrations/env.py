@@ -11,6 +11,7 @@ from app import narration_audio  # noqa: F401 - register private narration audio
 from app import voice_preview  # noqa: F401 - register private voice auditions
 from app import listener_check_models  # noqa: F401 - register independent listener checks
 from app import ops_alert_state  # noqa: F401 - register operator notification episodes
+from app import provider_usage  # noqa: F401 - register workspace provider limits and usage
 
 try:
     from app import runtime_models  # noqa: F401 - register runtime tables for comparison

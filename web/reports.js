@@ -20,6 +20,8 @@ export function sourceFaultName(code) {
 const incidentLabels = {
   source_disconnect: '评论源断连', comment_disconnect: '评论源断连',
   tts_failed: '语音合成失败', tts_timeout: '语音合成超时',
+  tts_quota_exhausted: 'MiniMax 今日调用额度已用完', model_quota_exhausted: 'DeepSeek 今日调用额度已用完',
+  tts_quota_unavailable: '暂时无法核对 MiniMax 调用额度', model_quota_unavailable: '暂时无法核对 DeepSeek 调用额度',
   tts_audio_too_long: '合成音频超过 12 秒',
   device_offline: '终端失联', device_disconnect: '终端断连', usb_disconnect: 'USB 音频断开', usb_route_lost: 'USB 路由中断',
   device_disconnected: '设备已断开', usb_unavailable: 'USB 路由不可用',
@@ -52,6 +54,8 @@ const decisionReasons = {
   queue_full: '播报队列已满', voice_unavailable: '音色不可用', comment_too_long: '评论过长，已记录',
   duplicate_question: '8 秒内已有相同问题的播报任务，本条仅记录。',
   model_pending: '等待模型筛选', model_selected: '模型选中已审核资料', model_observed: '模型候选已记录',
+  tts_quota_exhausted: 'MiniMax 今日调用额度已用完', model_quota_exhausted: 'DeepSeek 今日调用额度已用完',
+  tts_quota_unavailable: '暂时无法核对 MiniMax 调用额度', model_quota_unavailable: '暂时无法核对 DeepSeek 调用额度',
   model_abstained: '模型选择转人工', model_timeout: '模型请求超时', model_unavailable: '模型服务不可用',
   model_invalid_result: '模型结果校验失败', model_forbidden: '模型使用受授权限制', model_sensitive_input: '敏感信息触发保护',
   model_rate_limited: '模型调用达到频率上限', model_evidence_changed: '候选资料已变化', model_cancelled: '模型任务已取消',
