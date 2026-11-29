@@ -60,6 +60,16 @@ def valid_playing_receipt(received_floor=CommentEvent.received_at):
     )
 
 
+def has_device_completion(as_of):
+    completed_receipt = select(PlaybackReceipt.task_id).where(
+        PlaybackReceipt.task_id == PlaybackTask.id, PlaybackReceipt.status == "completed",
+        PlaybackReceipt.device_id == func.coalesce(PlaybackTask.delivery_device_id, LiveSession.device_id),
+        PlaybackReceipt.received_at >= func.coalesce(PlaybackTask.dispatched_at, PlaybackTask.created_at),
+        PlaybackReceipt.received_at <= as_of,
+    ).correlate(PlaybackTask, LiveSession).exists()
+    return and_(PlaybackTask.created_at <= as_of, completed_receipt)
+
+
 def _reply_attempts(db: Session, now: datetime, *scope, played_after: datetime | None = None):
     first_play = (
         select(func.min(PlaybackReceipt.received_at))

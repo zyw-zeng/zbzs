@@ -56,5 +56,26 @@ fun main() {
     check(diagnosticCommentEvidenceText(scene.id, "1-2-3-4-5", seventhTime) == null)
     check(diagnosticCommentEvidenceText("1-2-3-4-5", seventh, seventhTime) == null)
     check(diagnosticCommentEvidenceText(scene.id, seventh, "2026-11-29T15:45:01") == null)
+
+    val outcomes = mapOf(
+        "received" to 11L, "played" to 2L, "pending" to 3L, "unplayed" to 1L,
+        "protected" to 2L, "unmatched" to 1L, "handoff" to 1L, "ignored" to 1L,
+    )
+    val outcomeLines = checkNotNull(diagnosticCommentOutcomeLines("douyinlive", "douyinlive", outcomes::get))
+    check(outcomeLines == listOf(
+        "抖音评论源 · 收到 11 条",
+        "已完成送音 2 · 处理中 3 · 任务未完成 1",
+        "保护转人工 2 · 无可用答复 1 · 其他转人工 1 · 仅记录及其他 1",
+        "已完成送音按设备完成回执统计。观众端听音请查看独立听音记录。",
+    ))
+    val zeros = outcomes.mapValues { 0L }
+    check(diagnosticCommentOutcomeLines("fixture", "fixture", zeros::get)?.first() == "本地联调数据 · 收到 0 条")
+    check(diagnosticCommentOutcomeLines("douyinlive", "fixture", outcomes::get) == null)
+    check(diagnosticCommentOutcomeLines("fixture", "fixture") { null } == null)
+    check(diagnosticCommentOutcomeLines("douyinlive", "douyinlive", (outcomes - "protected")::get) == null)
+    check(diagnosticCommentOutcomeLines("douyinlive", "douyinlive", (outcomes + ("ignored" to -1L))::get) == null)
+    check(diagnosticCommentOutcomeLines("douyinlive", "douyinlive", (outcomes + ("received" to 12L))::get) == null)
+    val overflow = outcomes + ("received" to Long.MAX_VALUE) + ("played" to Long.MAX_VALUE)
+    check(diagnosticCommentOutcomeLines("douyinlive", "douyinlive", overflow::get) == null)
     println("Diagnostic summary checks passed.")
 }

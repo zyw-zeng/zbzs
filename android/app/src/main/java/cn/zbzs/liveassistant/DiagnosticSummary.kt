@@ -72,6 +72,33 @@ internal fun diagnosticCommentEvidenceText(sceneId: String, eventId: String, rec
 internal fun diagnosticSummaryCurrent(accepted: DiagnosticSummaryScene?, current: DiagnosticSummaryScene?): Boolean =
     accepted != null && accepted == current
 
+private val commentOutcomeLabels = listOf(
+    "played" to "已完成送音", "pending" to "处理中", "unplayed" to "任务未完成",
+    "protected" to "保护转人工", "unmatched" to "无可用答复", "handoff" to "其他转人工", "ignored" to "仅记录及其他",
+)
+
+internal fun diagnosticCommentOutcomeLines(sceneSource: String, reportedSource: String,
+                                           count: (String) -> Long?): List<String>? {
+    if (sceneSource != reportedSource) return null
+    val sourceLabel = when (sceneSource) {
+        "douyinlive" -> "抖音评论源"
+        "fixture" -> "本地联调数据"
+        else -> return null
+    }
+    val received = count("received")?.takeIf { it >= 0 } ?: return null
+    var remaining = received
+    val outcomes = commentOutcomeLabels.map { (key, label) ->
+        val value = count(key)?.takeIf { it in 0..remaining } ?: return null
+        remaining -= value
+        "$label $value"
+    }
+    if (remaining != 0L) return null
+    return listOf(
+        "$sourceLabel · 收到 $received 条", outcomes.take(3).joinToString(" · "), outcomes.drop(3).joinToString(" · "),
+        "已完成送音按设备完成回执统计。观众端听音请查看独立听音记录。",
+    )
+}
+
 internal fun diagnosticReportTaskId(accepted: DiagnosticSummaryScene?, current: DiagnosticSummaryScene?,
                                     trace: ((String) -> String?)?): String? {
     if (current?.mode != "attended" || !diagnosticSummaryCurrent(accepted, current) || trace == null) return null

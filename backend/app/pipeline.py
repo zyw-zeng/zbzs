@@ -2,17 +2,20 @@
 
 from datetime import timedelta
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 from sqlalchemy import and_, func, or_, select
+from sqlalchemy.orm import Session
 
+from .comment_outcomes import scene_comment_outcomes
 from .contracts import success
-from .db import as_utc, utc_now
+from .db import as_utc, get_read_snapshot, utc_now
 from .narration_runtime import NARRATION_ORIGIN
 from .operations import source_state
 from .playback_latency import scene_reply_latency, valid_playing_receipt
 from .playback_snapshot import playback_snapshot
-from .runtime import Android, Db, SIGNAL_TIMEOUT, session_for, stamp
+from .runtime import SIGNAL_TIMEOUT, session_for, stamp
 from .runtime_models import CommentEvent, DeviceSignal, PlaybackReceipt, PlaybackTask
+from .security import get_principal, require_android, require_merchant
 
 
 pipeline_router = APIRouter()
@@ -93,11 +96,13 @@ def pipeline_snapshot(db, scene, *, now=None):
         "last_comment_at": stamp(events[0].received_at) if events else None, "last_receipt_at": stamp(last_receipt_at),
         "playback": playback_snapshot(db, scene, now),
         "reply_latency": scene_reply_latency(db, scene, now),
+        "comment_outcomes": scene_comment_outcomes(db, scene, now),
         "traces": [trace_view(event, stages, now) for event in events],
     }
 
 
 @pipeline_router.get("/app/sessions/{session_id}/diagnostics")
-def session_diagnostics(session_id: str, request: Request, db: Db, actor: Android):
+def session_diagnostics(session_id: str, request: Request, db: Session = Depends(get_read_snapshot)):
+    actor = require_android(require_merchant(get_principal(request, db)))
     scene = session_for(db, actor, session_id)
     return success(request, pipeline_snapshot(db, scene), headers={"Cache-Control": "private, no-store"})

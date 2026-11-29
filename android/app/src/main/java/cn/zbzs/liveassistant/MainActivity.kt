@@ -2973,7 +2973,7 @@ class MainActivity : Activity() {
                         }
                         selectedTrace = null
                         snapshot?.let { displayed ->
-                            showDiagnosticSnapshot(content, displayed, selectedEventId) { id, trace ->
+                            showDiagnosticSnapshot(content, displayed, identity.source, selectedEventId) { id, trace ->
                                 if (snapshot === displayed && diagnosticDialog === dialog) {
                                     selectedEventId = id
                                     selectedTrace = trace
@@ -3087,7 +3087,7 @@ class MainActivity : Activity() {
         listenerTaskText(task, ::diagnosticTime) ?: return null
     }
 
-    private fun showDiagnosticSnapshot(content: LinearLayout, snapshot: JSONObject, selectedEventId: String,
+    private fun showDiagnosticSnapshot(content: LinearLayout, snapshot: JSONObject, sceneSource: String, selectedEventId: String,
                                        selectEvent: (String, JSONObject) -> Unit) {
         val source = diagnosticSourceStateLabel(snapshot.text("source_state"))
         val device = diagnosticDeviceStateLabel(snapshot.text("device_state"))
@@ -3095,6 +3095,7 @@ class MainActivity : Activity() {
         content.description("$source · $device · $usbStatus")
         content.diagnosticTimes(snapshot, diagnosticSnapshotTimes)
 
+        renderCommentOutcomes(content, sceneSource, snapshot.optJSONObject("comment_outcomes"))
         renderReplyLatency(content, snapshot.optJSONObject("reply_latency"))
         content.heading("最近送音链路", 17)
         val rows = snapshot.optJSONArray("traces")
@@ -3126,6 +3127,21 @@ class MainActivity : Activity() {
         }
         content.addView(details)
         showTrace(selected)
+    }
+
+    private fun renderCommentOutcomes(content: LinearLayout, sceneSource: String, outcomes: JSONObject?) {
+        content.heading("本场弹幕结果", 17)
+        val row = outcomes?.optJSONArray("items")?.takeIf { it.length() == 1 }?.optJSONObject(0)
+        val lines = row?.let {
+            diagnosticCommentOutcomeLines(sceneSource, it.text("source")) { field ->
+                when (val value = it.opt(field)) {
+                    is Int -> value.toLong()
+                    is Long -> value
+                    else -> null
+                }
+            }
+        }
+        (lines ?: listOf("本场弹幕结果统计暂不可用。")).forEach { content.description(it) }
     }
 
     private fun renderReplyLatency(content: LinearLayout, latency: JSONObject?) {

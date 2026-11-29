@@ -9,14 +9,15 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from .accounts import REDACT_HEADERS, SHANGHAI, canonical_entitled_workspaces, due_soon_filter, merchant as merchant_account
+from .comment_outcomes import comment_outcomes
 from .contracts import ApiError, success
 from .db import get_read_snapshot
 from .models import Entitlement, Installation, Room, User, Workspace
 from .pipeline import pipeline_snapshot
-from .playback_latency import playback_latency_report
+from .playback_latency import has_device_completion, playback_latency_report
 from .runtime import Db, SIGNAL_TIMEOUT, recent_comments, session_view, stamp
 from .runtime_contracts import DEVICE_TRANSFER_EVENT, report_window, safe_status_reason_code, utc
-from .runtime_models import CommentEvent, DeviceSignal, LiveIncident, LiveSession, PlaybackReceipt, PlaybackTask
+from .runtime_models import CommentEvent, DeviceSignal, LiveIncident, LiveSession, PlaybackTask
 from .security import Principal, get_principal, require_admin, require_merchant
 
 reports_router = APIRouter()
@@ -49,16 +50,6 @@ def report_rows(db, start, end, workspace_id, room_id, source):
     )
     query = filter_scenes(query, workspace_id, room_id, source)
     return list(db.scalars(query.order_by(LiveSession.started_at.desc(), LiveSession.id.desc())))
-
-
-def has_device_completion(as_of):
-    completed_receipt = select(PlaybackReceipt.task_id).where(
-        PlaybackReceipt.task_id == PlaybackTask.id, PlaybackReceipt.status == "completed",
-        PlaybackReceipt.device_id == func.coalesce(PlaybackTask.delivery_device_id, LiveSession.device_id),
-        PlaybackReceipt.received_at >= func.coalesce(PlaybackTask.dispatched_at, PlaybackTask.created_at),
-        PlaybackReceipt.received_at <= as_of,
-    ).correlate(PlaybackTask, LiveSession).exists()
-    return and_(PlaybackTask.created_at <= as_of, completed_receipt)
 
 
 def report_counts(db, ids, as_of, *, kinds=("reply",)):
@@ -322,6 +313,7 @@ def dashboard_result(db, request, actor, days, workspace_id, *, room_id=None, us
             trends={"items": list(day_counts.values())},
             exceptions=exceptions,
             playback_latency={**times, **playback_latency_report(db, as_of, start, end, workspace_id, room_id, source=source)},
+            comment_outcomes=comment_outcomes(db, cohort, as_of, source=source),
         )
     return result
 

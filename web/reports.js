@@ -43,6 +43,11 @@ const reportRefreshInterval = 60_000;
 const maxDashboardPage = 100;
 const latencyColumns = ['来源', '回复任务', '有效样本', '过期且无起播回执', 'P50（毫秒）', 'P95（毫秒）'];
 const latencyDescription = '从服务端收到评论算到收到设备的开始送音回执。观众侧听音需独立核对。';
+const commentOutcomeRows = [
+  ['received', '已接收评论'], ['played', '已完成送音'], ['pending', '处理中'], ['unplayed', '任务未完成'],
+  ['protected', '保护转人工'], ['unmatched', '无可用答复'], ['handoff', '其他转人工'], ['ignored', '仅记录及其他'],
+];
+const commentOutcomeEvidence = '已完成送音取自设备回执，观众侧听音另行登记。';
 function incidentName(code) {
   const knownReason = sourceFaultName(code) || audioFocusReason(code);
   if (knownReason) return knownReason;
@@ -180,7 +185,25 @@ function sceneLatency(item) {
     item.reply_tasks > 0 ? table(latencyColumns, [latencyCells(item)]) : empty('本场暂无符合条件的回复任务。'));
 }
 
-function pipelineSection(pipeline) {
+function commentOutcomeTable(outcomes, source) {
+  if (outcomes == null) return empty('当前服务暂未提供评论处理统计。');
+  const { items } = outcomes;
+  if (!Array.isArray(items) || items.length > 2 || items.some((item) =>
+    !['douyinlive', 'fixture'].includes(item?.source) || (source && item.source !== source) ||
+    commentOutcomeRows.some(([key]) => !Number.isSafeInteger(item[key]) || item[key] < 0) ||
+    commentOutcomeRows.slice(1).reduce((total, [key]) => total + item[key], 0) !== item.received) ||
+    new Set(items.map((item) => item.source)).size !== items.length) {
+    return empty('暂时无法核对评论处理统计。');
+  }
+  if (!items.length) return empty('当前范围内暂无评论处理记录。');
+  const columns = ['处理结果', ...items.map((item) => sessionSourceLabel(item.source))];
+  return el('div', { class: 'table-scroll' }, el('table', { class: 'data-table' },
+    el('thead', {}, el('tr', {}, columns.map((label) => el('th', { scope: 'col' }, label)))),
+    el('tbody', {}, commentOutcomeRows.map(([key, label]) => el('tr', {},
+      el('th', { scope: 'row' }, label), items.map((item) => el('td', {}, number(item[key]))))))));
+}
+
+function pipelineSection(pipeline, source) {
   const traces = Array.isArray(pipeline?.traces) ? pipeline.traces.slice(0, 5) : [];
   const timeText = (label, value) => el('p', { class: 'muted small' }, `${label} ${pipelineTime(value) || '暂无记录'}`);
   return el('section', { class: 'stack pipeline-section' }, el('h3', {}, '送音链路'),
@@ -191,6 +214,9 @@ function pipelineSection(pipeline) {
       el('div', {}, el('h4', {}, 'USB 送音'), el('span', { class: 'small' }, pipeline.device_state === 'online'
         ? (pipeline.usb_ready ? 'USB 已就绪' : 'USB 待就绪') : 'USB 暂无在线确认'), timeText('最近回执', pipeline.last_receipt_at))),
     el('p', { class: 'muted small' }, `快照 ${pipelineTime(pipeline.as_of) || '时间暂无记录'} · 北京时间`),
+    el('section', { class: 'stack', 'data-scene-comment-outcomes': true },
+      el('h4', {}, '本场评论处理结果'), el('p', { class: 'muted small' }, commentOutcomeEvidence),
+      commentOutcomeTable(pipeline.comment_outcomes, source)),
     sceneLatency(pipeline.reply_latency),
     traces.length ? el('div', { class: 'stack' }, traces.map(traceCard)) : empty('本场暂无评论送音记录。')]
       : empty('本场暂无送音链路记录。'));
@@ -312,7 +338,7 @@ export async function showSessionDetail(api, id, roomName, { admin = false, task
         ['异常次数', number(data.incident_count)], ['场次绑定终端', data.device_id], ['平台场次', data.platform_session_id],
       ]), ...(voiceRecovery ? [notice(`${admin ? '请让商户在' : '请在'}直播配置选择可用的默认音色并保存，再到 Android 手动恢复。`, 'notice warning')] : []),
       ...(audioFocusRecovery ? [notice(`${admin ? '请让商户在' : '请在'}现场 Android 确认系统音频可用，检查 USB 音频后手动恢复。`, 'notice warning')] : []),
-      ...(!admin ? [playbackStatusSection(data, playbackWarning)] : []), pipelineSection(data.pipeline),
+      ...(!admin ? [playbackStatusSection(data, playbackWarning)] : []), pipelineSection(data.pipeline, data.source),
       ...transferSections(data.device_transfers), el('h3', {}, '运行异常'),
       incidents.length ? table(['异常类型', '发生时间'], incidents.map((event) => [incidentName(event.code), datetime(event.occurred_at)])) : empty('本场暂无异常记录。'),
       ...(!admin ? [decisionSection(data.comment_decisions)] : []));
@@ -353,13 +379,17 @@ export async function renderReports(container, api, mode, { overview = false, us
   const sessionBody = el('div');
   const trendBody = el('div');
   const exceptionBody = el('div');
+  const outcomeBody = el('div');
   const latencyBody = el('div');
   const recentStatus = el('div');
+  const reportSections = [sessionBody, trendBody, exceptionBody, recentStatus, outcomeBody, latencyBody];
   const windowNode = el('p', { class: 'muted small' });
   const paginationNote = el('p', { class: 'surface-body muted small', hidden: true }, '已展开超过 100 条场次。自动刷新已暂停，已展开的场次仍在当前快照。');
   const sessions = panel(overview ? '最近助播' : '场次明细', '列出当前筛选范围内的会话。', el('div', {}, sessionBody, paginationNote));
   const exceptions = panel('异常分类', '按异常事件次数汇总。', exceptionBody);
   const trends = panel('助播趋势', '按北京时间和场次开场日期统计。', trendBody);
+  const outcomes = panel('评论处理结果', `统计筛选范围内已开场的值守场次。${commentOutcomeEvidence}`, outcomeBody);
+  outcomes.id = 'report-comment-outcomes';
   const latency = panel('回复送音时延', latencyDescription, latencyBody);
   const current = panel('当前资格与设备', '资格和在线设备按所选商户显示，正在助播随评论来源筛选。', recentStatus,
     el('a', { href: '#/admin/users', class: 'btn btn-small' }, '管理用户'));
@@ -372,7 +402,7 @@ export async function renderReports(container, api, mode, { overview = false, us
   container.replaceChildren(heading(title, admin ? '查看账号使用和直播运行情况。' : '查看本工作区的助播记录和运行异常。', filters), filterWarning, refreshWarning, metrics,
     ...(deviceStatus ? [deviceStatus.element] : []),
     overview ? el('div', { class: 'report-grid' }, sessions, current) : el('div', { class: 'report-grid' }, trends, exceptions),
-    ...(!overview ? [exceptionEvents.element, latency, sessions] : []), windowNode, ...(diagnostics ? [diagnostics.element] : []));
+    ...(!overview ? [exceptionEvents.element, outcomes, latency, sessions] : []), windowNode, ...(diagnostics ? [diagnostics.element] : []));
 
   let selectedUser = admin ? userId : '';
   let sequence = 0;
@@ -505,7 +535,7 @@ export async function renderReports(container, api, mode, { overview = false, us
       updatePagination();
       refreshWarning.hidden = true;
       windowNode.textContent = '';
-      for (const section of [metrics, sessionBody, trendBody, exceptionBody, recentStatus, latencyBody]) {
+      for (const section of [metrics, ...reportSections]) {
         section.replaceChildren(empty('正在读取…'));
       }
     }
@@ -532,6 +562,7 @@ export async function renderReports(container, api, mode, { overview = false, us
           if (!overview) {
             drawTrends(trendBody, data.trends.items);
             drawExceptions(data, selection);
+            outcomeBody.replaceChildren(commentOutcomeTable(data.comment_outcomes, selection.source));
             drawLatency(latencyBody, data.playback_latency);
           }
           shownScope = key;
@@ -544,7 +575,7 @@ export async function renderReports(container, api, mode, { overview = false, us
             refreshWarning.hidden = false;
           } else {
             metrics.replaceChildren(loadError(error, () => load()));
-            for (const section of [sessionBody, trendBody, exceptionBody, recentStatus, latencyBody]) section.replaceChildren(empty('暂时无可用数据。'));
+            for (const section of reportSections) section.replaceChildren(empty('暂时无可用数据。'));
           }
         }
       }
