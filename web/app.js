@@ -69,7 +69,7 @@ async function render() {
   try {
     if (detail) await renderUser(content, scoped, detail[1]);
     else if (path === '/admin/users') await renderUsers(content, scoped);
-    else if (path === '/admin/operations' && user.role === 'platform_admin') await renderOperations(content, scoped);
+    else if (path === '/admin/operations' && user.role === 'platform_admin') await renderOperations(content, scoped, controller.signal);
     else if (path === '/merchant') await renderSettings(content, scoped, user);
     else await renderReports(content, scoped, user.role === 'platform_admin' ? 'admin' : 'merchant', {
       overview: path === '/admin', userId: search.get('user_id') || '',

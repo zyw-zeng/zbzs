@@ -104,7 +104,7 @@ class PlaybackTask(Base):
     faq_revision: Mapped[int] = mapped_column(Integer)
     config_revision: Mapped[int] = mapped_column(Integer)
     voice_profile_id: Mapped[str | None] = mapped_column(String(64))
-    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     audio_sha256: Mapped[str] = mapped_column(String(64))
     audio_size: Mapped[int] = mapped_column(Integer)
@@ -132,7 +132,7 @@ class LiveIncident(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     session_id: Mapped[str] = mapped_column(ForeignKey("live_sessions.id"), index=True)
     code: Mapped[str] = mapped_column(String(64))
-    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 
 class RuntimeWorker(Base):

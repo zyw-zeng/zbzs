@@ -60,7 +60,7 @@ def valid_playing_receipt():
     )
 
 
-def reply_attempts(db: Session, now: datetime, *scope):
+def _reply_attempts(db: Session, now: datetime, *scope, played_after: datetime | None = None):
     first_play = (
         select(func.min(PlaybackReceipt.received_at))
         .where(
@@ -73,7 +73,8 @@ def reply_attempts(db: Session, now: datetime, *scope):
         .scalar_subquery()
     )
     query = (
-        select(LiveSession.source, LiveSession.started_at, PlaybackTask.status, CommentEvent.received_at, first_play)
+        select(LiveSession.id, LiveSession.source, LiveSession.started_at, PlaybackTask.status,
+               CommentEvent.received_at, first_play)
         .select_from(LiveSession)
         .join(PlaybackTask, PlaybackTask.session_id == LiveSession.id)
         .join(CommentEvent, and_(
@@ -86,10 +87,18 @@ def reply_attempts(db: Session, now: datetime, *scope):
             CommentEvent.decision != "shadow", CommentEvent.received_at <= now, *scope,
         )
     )
+    if played_after is not None:
+        # Filter after MIN so a repeated playing receipt cannot move the first start into the window.
+        query = query.where(PlaybackTask.expires_at > played_after, first_play > played_after)
     with db.execute(query.execution_options(yield_per=512)) as rows:
-        for source, started_at, status, received_at, played_at in rows:
+        for scene_id, source, started_at, status, received_at, played_at in rows:
             latency_ms = (utc(played_at) - utc(received_at)) // MILLISECOND if played_at is not None else None
-            yield source, utc(started_at), status, latency_ms
+            yield scene_id, source, utc(started_at), status, latency_ms
+
+
+def recent_slow_replies(db: Session, now: datetime, since: datetime, budget_ms: int) -> Counter[str]:
+    rows = _reply_attempts(db, now, LiveSession.source == "douyinlive", played_after=since)
+    return Counter(scene_id for scene_id, _, _, _, latency_ms in rows if latency_ms is not None and latency_ms > budget_ms)
 
 
 def playback_latency_report(db: Session, now: datetime, start: datetime, end: datetime,
@@ -101,7 +110,7 @@ def playback_latency_report(db: Session, now: datetime, start: datetime, end: da
         scope.append(LiveSession.room_id == room_id)
     totals = {source: ReplyLatency() for source in SOURCES}
     days = defaultdict(lambda: defaultdict(ReplyLatency))
-    for source, started_at, status, latency_ms in reply_attempts(db, now, *scope):
+    for _, source, started_at, status, latency_ms in _reply_attempts(db, now, *scope):
         totals[source].add(status, latency_ms)
         days[started_at.astimezone(SHANGHAI).date()][source].add(status, latency_ms)
     return {
@@ -115,7 +124,7 @@ def scene_reply_latency(db: Session, scene: LiveSession, now: datetime) -> dict 
     if scene.mode != "attended" or scene.source not in SOURCES or not scene.started_at or utc(scene.started_at) > now:
         return None
     result = ReplyLatency()
-    for _, _, status, latency_ms in reply_attempts(
+    for _, _, _, status, latency_ms in _reply_attempts(
         db, now, LiveSession.id == scene.id, LiveSession.workspace_id == scene.workspace_id,
     ):
         result.add(status, latency_ms)

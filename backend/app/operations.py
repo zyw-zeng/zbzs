@@ -9,6 +9,7 @@ from sqlalchemy import and_, case, func, select
 from .contracts import success
 from .db import as_utc, utc_now
 from .models import Workspace
+from .playback_latency import recent_slow_replies
 from .runtime import Db, OCCUPIED, OPEN_TASKS, SIGNAL_TIMEOUT, stamp
 from .runtime_contracts import WAITING_TASKS
 from .runtime_models import CommentEvent, DeviceSignal, LiveIncident, LiveSession, PlaybackReceipt, PlaybackTask, RuntimeWorker
@@ -18,7 +19,12 @@ from .worker_health import WORKER_STALE_AFTER
 
 operations_router = APIRouter()
 Admin = Annotated[Principal, Depends(require_admin)]
-FAULT_WINDOW = timedelta(minutes=15)
+ALERT_LIMITS = {
+    "queue_wait_seconds": 3, "queue_waiting_replies": 4, "reply_latency_ms": 6000,
+    "lease_incidents": 3, "window_minutes": 15,
+}
+FAULT_WINDOW = timedelta(minutes=ALERT_LIMITS["window_minutes"])
+LEASE_ALERT_CODES = ("source_lease_expired", "lease_expired", "device_heartbeat_timeout")
 FAULT_GROUPS = {
     "source_faults": (
         "source_lease_expired", "source_disconnected", "source_unavailable", "source_offline", "source_ended",
@@ -102,6 +108,48 @@ def scene_faults(db, ids, now):
     return {row.session_id: row for row in db.execute(select(ranked).where(ranked.c.rank == 1))}
 
 
+def reply_queues(db, now):
+    rows = db.execute(
+        select(PlaybackTask.session_id, func.count(), func.min(PlaybackTask.created_at))
+        .join(LiveSession, LiveSession.id == PlaybackTask.session_id)
+        .where(
+            LiveSession.status == "active", LiveSession.source == "douyinlive", LiveSession.mode == "attended",
+            matching_tasks(now), PlaybackTask.kind == "reply", PlaybackTask.status.in_(WAITING_TASKS),
+            PlaybackTask.created_at <= now,
+        )
+        .group_by(PlaybackTask.session_id)
+    )
+    second = timedelta(seconds=1)
+    return {scene_id: (waiting, (now - as_utc(oldest)) // second) for scene_id, waiting, oldest in rows}
+
+
+def lease_flapping_scenes(db, now, since):
+    return set(db.scalars(
+        select(LiveIncident.session_id)
+        .join(LiveSession, LiveSession.id == LiveIncident.session_id)
+        .where(
+            LiveSession.source == "douyinlive", LiveSession.mode == "attended",
+            LiveIncident.code.in_(LEASE_ALERT_CODES), LiveIncident.occurred_at > since, LiveIncident.occurred_at <= now,
+        )
+        .group_by(LiveIncident.session_id)
+        .having(func.count() >= ALERT_LIMITS["lease_incidents"])
+    ))
+
+
+def operational_alerts(db, now):
+    queues = reply_queues(db, now)
+    backlogged = {scene_id for scene_id, (waiting, age) in queues.items()
+                  if waiting >= ALERT_LIMITS["queue_waiting_replies"] or age >= ALERT_LIMITS["queue_wait_seconds"]}
+    since = now - FAULT_WINDOW
+    slow_replies = recent_slow_replies(db, now, since, ALERT_LIMITS["reply_latency_ms"])
+    flapping = lease_flapping_scenes(db, now, since)
+    return queues, (
+        ("reply_queue_backlog", len(backlogged), backlogged),
+        ("reply_latency_over_budget", slow_replies.total(), slow_replies),
+        ("lease_flapping", len(flapping), flapping),
+    )
+
+
 def source_state(row, now):
     if row.status not in ("starting", "active"):
         return "inactive"
@@ -114,7 +162,7 @@ def source_state(row, now):
     return "connected" if row.source_owner and row.platform_session_id else "expired"
 
 
-def session_snapshot(db, now, limit):
+def session_snapshot(db, now, limit, queues, operational_findings):
     rows = db.execute(select(LiveSession, Workspace.name, DeviceSignal.seen_at, DeviceSignal.usb_ready)
                       .join(Workspace, Workspace.id == LiveSession.workspace_id)
                       .outerjoin(DeviceSignal, and_(DeviceSignal.device_id == LiveSession.device_id,
@@ -139,6 +187,7 @@ def session_snapshot(db, now, limit):
         device_state = "missing" if seen_at is None else "online" if as_utc(seen_at) > now - SIGNAL_TIMEOUT else "stale"
         task = tasks.get(row.id)
         fault = faults.get(row.id)
+        waiting, oldest = queues.get(row.id, (0, None))
         result.append({
             "id": row.id, "workspace_name": workspace_name, "room_label": row.room_label,
             "status": row.status, "mode": row.mode, "source": row.source, "source_state": source_state(row, now),
@@ -151,6 +200,8 @@ def session_snapshot(db, now, limit):
             "last_receipt_at": stamp(receipts.get(row.id)), "last_fault_code": fault.code if fault else None,
             "last_fault_at": stamp(fault.occurred_at) if fault else None,
             "current_task_kind": task.kind if task else None, "current_task_status": task.status if task else None,
+            "alert_codes": [code for code, _, scene_ids in operational_findings if row.id in scene_ids],
+            "reply_queue_waiting": waiting, "oldest_reply_wait_seconds": oldest,
         })
     return result
 
@@ -167,7 +218,9 @@ def admin_operations(request: Request, db: Db, _actor: Admin, limit: int = Query
         alerts.append({"code": "worker_not_online", "severity": "error", "count": 1})
     alerts.extend({"code": code, "severity": "warning", "count": summary[code]}
                   for code in FAULT_GROUPS if summary[code])
+    queues, findings = operational_alerts(db, now)
+    alerts.extend({"code": code, "severity": "warning", "count": count} for code, count, _ in findings if count)
     return success(request, {
         "as_of": stamp(now), "source_mode": source_mode, "workers": workers, "summary": summary,
-        "sessions": session_snapshot(db, now, limit), "alerts": alerts,
+        "sessions": session_snapshot(db, now, limit, queues, findings), "alerts": alerts, "alert_limits": ALERT_LIMITS,
     }, headers={"Cache-Control": "private, no-store"})

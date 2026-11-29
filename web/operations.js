@@ -1,6 +1,7 @@
 import { el, button, heading, panel, table, empty, pill } from './ui.js';
 
 const units = new Intl.NumberFormat('zh-CN');
+const refreshInterval = 15_000;
 const localTime = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
 });
@@ -18,6 +19,11 @@ const sourceStates = {
 const deviceStates = { online: ['active', '设备在线'], stale: ['expired', '设备心跳过期'], missing: ['', '设备暂无上报'] };
 const sessionModes = { attended: '值守助播', shadow: '影子模式' };
 const alertSeverities = { error: ['failed', '错误'], warning: ['expired', '警告'] };
+const playbackAlerts = {
+  reply_queue_backlog: { label: '回复队列积压', unit: '个场次' },
+  reply_latency_over_budget: { label: '回复起播时延超限', unit: '条任务' },
+  lease_flapping: { label: '租约或心跳反复异常', unit: '个场次' },
+};
 const taskKinds = { reply: '答复', narration: '讲解' };
 const taskStatuses = { queued: '排队', generating: '合成中', ready: '待发', dispatched: '已下发', accepted: '已接收', playing: '播放中' };
 const faultLabels = {
@@ -46,6 +52,7 @@ function badge(choices, value) {
 }
 
 function faultName(code) {
+  if (Object.hasOwn(playbackAlerts, code)) return playbackAlerts[code].label;
   if (Object.hasOwn(faultLabels, code)) return faultLabels[code];
   return typeof code === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(code) ? code : '其他运行异常';
 }
@@ -63,6 +70,9 @@ function sessionRow(session) {
   const source = session.source === 'fixture' ? '本地联调' : session.source === 'douyinlive' ? '正式来源' : null;
   const status = session.status === 'active' ? pill('active', '进行中') : pill(session.status);
   const usb = session.device_state === 'online' ? (session.usb_ready ? 'USB 已就绪' : 'USB 待就绪') : 'USB 暂无在线确认';
+  const hasReplyQueue = session.reply_queue_waiting != null
+    && session.status === 'active' && session.mode === 'attended' && session.source === 'douyinlive';
+  const alerts = session.alert_codes || [];
   return el('li', { class: 'operations-session' },
     el('div', { class: 'operation-cell operation-identity' }, el('h3', {}, session.room_label || '直播间'),
       el('div', { class: 'muted small' }, [session.workspace_name, sessionModes[session.mode], source].filter(Boolean).join(' · ')), status),
@@ -74,9 +84,23 @@ function sessionRow(session) {
     group('播放队列', el('div', {}, `${count(session.pending_tasks)} 条待发`),
       session.oldest_task_age_seconds != null && session.pending_tasks > 0
         && el('div', { class: 'muted small' }, `最长等待 ${count(session.oldest_task_age_seconds)} 秒`),
+      hasReplyQueue && el('div', { class: 'small' }, `回复待发 ${count(session.reply_queue_waiting)} 条`,
+        session.oldest_reply_wait_seconds != null ? ` · 最长等待 ${count(session.oldest_reply_wait_seconds)} 秒` : ''),
       task && el('div', { class: 'small' }, task), detail('最近回执', session.last_receipt_at)),
-    group('最近异常', session.last_fault_code ? pill('failed', faultName(session.last_fault_code)) : el('div', { class: 'muted small' }, '暂无异常记录'),
+    group('异常与告警', alerts.length > 0 && el('div', { class: 'operations-alert-badges' },
+      alerts.map((code) => pill('expired', faultName(code)))),
+      session.last_fault_code ? pill('failed', faultName(session.last_fault_code)) : el('div', { class: 'muted small' }, '暂无异常记录'),
       detail('发生时间', session.last_fault_at)));
+}
+
+function alertThresholds(limits) {
+  if (!limits) return null;
+  const window = count(limits.window_minutes);
+  return el('div', { class: 'surface-body stack small' }, el('strong', {}, '播报告警条件'),
+    el('ul', { class: 'operations-thresholds muted' },
+      el('li', {}, `抖音值守场次的待发回复达到 ${count(limits.queue_waiting_replies)} 条，或最久等待达到 ${count(limits.queue_wait_seconds)} 秒。`),
+      el('li', {}, `近 ${window} 分钟内收到的首次有效设备起播回执，距服务端收到评论超过 ${count(limits.reply_latency_ms)} 毫秒。`),
+      el('li', {}, `同场近 ${window} 分钟内评论源租约、播报租约或设备心跳过期累计达到 ${count(limits.lease_incidents)} 次。`)));
 }
 
 function snapshotPanels(data) {
@@ -94,48 +118,79 @@ function snapshotPanels(data) {
         el('div', { class: 'muted small' }, `模型${worker.model_configured ? '已配置' : '未配置'}`)),
     ]))
     : empty('暂无工作进程上报。'));
-  const alertPanel = panel('运维告警', '查看当前告警和发生次数。', alerts.length
-    ? el('ul', { class: 'operations-alerts' }, alerts.map((alert) => el('li', {},
-      badge(alertSeverities, alert.severity),
-      el('span', {}, faultName(alert.code)), el('strong', {}, count(alert.count)))))
-    : empty('当前暂无告警。'));
+  const alertPanel = panel('运维告警', '汇总可包含已结束的场次。场次列表标注当前可见场次。', el('div', {}, alerts.length
+    ? el('ul', { class: 'operations-alerts' }, alerts.map((alert) => {
+      const unit = Object.hasOwn(playbackAlerts, alert.code) ? ` ${playbackAlerts[alert.code].unit}` : '';
+      return el('li', {}, badge(alertSeverities, alert.severity),
+        el('span', {}, faultName(alert.code)), el('strong', {}, `${count(alert.count)}${unit}`));
+    })) : empty('当前暂无告警。'), alertThresholds(data.alert_limits)));
   const sessionPanel = panel('场次状态', '显示准备中、进行中、暂停和结束中的场次，最多 30 场。', sessions.length
     ? el('ul', { class: 'operations-sessions' }, sessions.map(sessionRow)) : empty('当前暂无场次记录。'));
   return [metrics, el('div', { class: 'report-grid' }, workerPanel, alertPanel), sessionPanel];
 }
 
-export async function renderOperations(container, api) {
-  const timestamp = el('span', { class: 'muted small', role: 'status' });
+export async function renderOperations(container, api, signal) {
+  const timestamp = el('span', { class: 'muted small' });
   const refresh = button('刷新诊断', load);
-  const error = el('div', { class: 'actions', hidden: true }, el('p', { class: 'inline-error', role: 'alert' }, '运行诊断加载失败，请重试。'), button('重试', load));
+  const errorMessage = el('p', { class: 'inline-error', role: 'alert' });
+  const retry = button('重试', load);
+  const error = el('div', { class: 'actions', hidden: true }, errorMessage, retry);
   const snapshot = el('div', { class: 'stack' }, empty('正在读取运行诊断…'));
-  let hasSnapshot = false;
-  container.replaceChildren(heading('运行诊断', '连接和队列为当前快照，异常统计近 15 分钟。',
+  let lastTime = '';
+  let refreshTimer;
+  let stopped = false;
+  container.replaceChildren(heading('运行诊断', '连接和队列显示当前快照。',
     el('div', { class: 'actions' }, timestamp, refresh)), error, snapshot);
 
+  function attached() { return !stopped && !signal.aborted && container.isConnected; }
+  function visible() { return attached() && document.visibilityState === 'visible'; }
+
+  function visibilityChanged() {
+    window.clearTimeout(refreshTimer);
+    if (visible()) load();
+  }
+
+  function stop() {
+    stopped = true;
+    window.clearTimeout(refreshTimer);
+    document.removeEventListener('visibilitychange', visibilityChanged);
+    signal.removeEventListener('abort', stop);
+  }
+
   async function load() {
-    if (refresh.disabled) return;
-    refresh.disabled = true;
+    if (refresh.disabled || !visible()) return;
+    window.clearTimeout(refreshTimer);
+    refresh.disabled = retry.disabled = true;
     refresh.textContent = '读取中…';
-    error.hidden = true;
     snapshot.setAttribute('aria-busy', 'true');
-    if (!hasSnapshot) snapshot.replaceChildren(empty('正在读取运行诊断…'));
+    if (!lastTime) snapshot.replaceChildren(empty('正在读取运行诊断…'));
     try {
       const { data } = await api('/admin/operations?limit=30');
+      if (!attached()) return;
       snapshot.replaceChildren(...snapshotPanels(data));
-      timestamp.textContent = `快照 ${time(data.as_of)} · 北京时间`;
-      hasSnapshot = true;
+      lastTime = time(data.as_of);
+      timestamp.textContent = `快照 ${lastTime} · 北京时间`;
+      error.hidden = true;
     } catch (failure) {
-      if (failure.name !== 'AbortError') {
-        error.hidden = false;
-        if (!hasSnapshot) snapshot.replaceChildren();
+      if (failure.name === 'AbortError') stop();
+      else if (attached()) {
+        if (error.hidden) {
+          errorMessage.textContent = lastTime ? '刷新诊断失败。下方保留上次成功的快照。' : '运行诊断读取失败，请重试。';
+          error.hidden = false;
+        }
+        if (lastTime) timestamp.textContent = `上次成功快照 ${lastTime} · 北京时间`;
+        else snapshot.replaceChildren();
       }
     } finally {
       snapshot.removeAttribute('aria-busy');
       refresh.textContent = '刷新诊断';
-      refresh.disabled = false;
+      refresh.disabled = retry.disabled = false;
+      if (visible()) refreshTimer = window.setTimeout(load, refreshInterval);
     }
   }
 
+  if (!attached()) return;
+  signal.addEventListener('abort', stop, { once: true });
+  document.addEventListener('visibilitychange', visibilityChanged);
   await load();
 }
