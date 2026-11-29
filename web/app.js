@@ -103,7 +103,7 @@ function currentRoute() {
   return { path, search: new URLSearchParams(query) };
 }
 
-const sceneIdPattern = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i;
+const uuidPattern = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i;
 
 async function render() {
   view?.abort();
@@ -121,6 +121,7 @@ async function render() {
     history.replaceState(null, '', `#${path}`);
   }
   const sessionId = search.get('session_id') || '';
+  const faqId = search.get('faq_id') || '';
   navigation.hidden = account.hidden = false;
   passwordButton.hidden = user.role !== 'merchant';
   accountName.textContent = user.role === 'platform_admin' ? `${user.username} · 平台管理员` : `${user.username} · ${user.workspace_name || '商户'}`;
@@ -134,10 +135,11 @@ async function render() {
     if (detail) await renderUser(content, scoped, detail[1], search);
     else if (path === '/admin/users') await renderUsers(content, scoped, search, controller.signal);
     else if (path === '/admin/operations' && user.role === 'platform_admin') await renderOperations(content, scoped, controller.signal);
-    else if (path === '/merchant') await renderSettings(content, scoped, user, controller.signal);
+    else if (path === '/merchant') await renderSettings(content, scoped, user, controller.signal,
+      uuidPattern.test(faqId) ? faqId.toLowerCase() : '');
     else await renderReports(content, scoped, user.role === 'platform_admin' ? 'admin' : 'merchant', {
       overview: path === '/admin', userId: search.get('user_id') || '',
-      sessionId: path === '/merchant/reports' && sceneIdPattern.test(sessionId) ? sessionId.toLowerCase() : '',
+      sessionId: path === '/merchant/reports' && uuidPattern.test(sessionId) ? sessionId.toLowerCase() : '',
       signal: controller.signal,
     });
   } catch (error) {

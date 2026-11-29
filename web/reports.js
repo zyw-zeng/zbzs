@@ -5,6 +5,7 @@ import { diagnosticSessionsPanel, sessionModeLabel, sessionSourceLabel } from '.
 import { sessionStatusReason } from './session-status-reason.js';
 import { listenerChecksPanel } from './listener-checks.js';
 import { exceptionEventsPanel } from './exception-events.js';
+import { commentReviewPanel } from './comment-review.js';
 
 const incidentLabels = {
   source_disconnect: '评论源断连', source_disconnected: '评论源断连', comment_disconnect: '评论源断连',
@@ -250,13 +251,16 @@ export async function showSessionDetail(api, id, roomName, { admin = false } = {
   const prefix = admin ? '/admin/analytics' : '/reports';
   const endpoint = `${prefix}/sessions/${encodeURIComponent(id)}`;
   const listenerChecks = listenerChecksPanel(api, endpoint, id, { admin });
+  const commentReview = !admin && commentReviewPanel(api, endpoint, id);
   const refreshDetail = button('刷新详情', readDetail, 'btn-small');
   const error = errorArea();
   const playbackWarning = el('p', { class: 'notice warning', role: 'status', hidden: true },
     '当前播报待确认。下方保留上次成功读取的快照。');
   const body = el('div', { class: 'stack' }, empty('正在读取场次…'));
-  const detailView = el('div', { class: 'stack' }, el('div', { class: 'actions' }, refreshDetail), error, body, listenerChecks.element);
+  const detailView = el('div', { class: 'stack' }, el('div', { class: 'actions' }, refreshDetail), error, body,
+    commentReview && commentReview.element, listenerChecks.element);
   showDialog(roomName || '场次详情', detailView);
+  if (commentReview) commentReview.mount();
   listenerChecks.mount();
   let shown = false;
 
@@ -287,6 +291,7 @@ export async function showSessionDetail(api, id, roomName, { admin = false } = {
       ...transferSections(data.device_transfers), el('h3', {}, '运行异常'),
       incidents.length ? table(['异常类型', '发生时间'], incidents.map((event) => [incidentName(event.code), datetime(event.occurred_at)])) : empty('本场暂无异常记录。'),
       ...(!admin ? [decisionSection(data.comment_decisions)] : []));
+      if (commentReview && data.id === id) commentReview.setRoom(data.room_id, data.room_label || roomName);
       listenerChecks.element.hidden = false;
       shown = true;
     } catch (failure) {

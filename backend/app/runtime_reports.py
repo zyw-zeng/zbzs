@@ -28,6 +28,7 @@ DASHBOARD_CURSOR_ISSUER = "zbzs-report-dashboard"
 DIAGNOSTIC_CURSOR_ISSUER = "zbzs-report-diagnostic-sessions"
 EXCEPTION_SNAPSHOT_ISSUER = "zbzs-report-exception-snapshot"
 EXCEPTION_CURSOR_ISSUER = "zbzs-report-exception-events"
+COMMENT_REVIEW_CURSOR_ISSUER = "zbzs-report-comment-review"
 PRIVATE_REPORT_HEADERS = {"Cache-Control": "private, no-store"}
 
 
@@ -512,6 +513,40 @@ def report_detail(db, session_id, workspace_id):
 def merchant_detail(session_id: str, request: Request, db: Snapshot):
     actor = require_merchant(get_principal(request, db))
     return success(request, report_detail(db, session_id, actor.workspace_id), headers=PRIVATE_REPORT_HEADERS)
+
+
+@reports_router.get("/reports/sessions/{session_id}/comment-review")
+def merchant_comment_review(session_id: str, request: Request, db: Snapshot,
+                            cursor: str | None = Query(None, min_length=1, max_length=1200),
+                            limit: int = Query(20, ge=1, le=50)):
+    actor = require_merchant(get_principal(request, db))
+    scene = db.execute(select(LiveSession.room_id, LiveSession.source).where(
+        LiveSession.id == session_id, LiveSession.workspace_id == actor.workspace_id,
+    )).one_or_none()
+    if scene is None:
+        raise ApiError(404, "session_not_found", "场次不存在。")
+    scope = [actor.user_id, actor.workspace_id, session_id, scene.source]
+    signing_key = request.app.state.settings.signing_key
+    cursor_format = {"issuer": COMMENT_REVIEW_CURSOR_ISSUER, "order_field": "received_at"}
+    as_of = datetime.now(UTC)
+    query = select(CommentEvent.id, CommentEvent.text, CommentEvent.received_at, CommentEvent.reason_code).where(
+        CommentEvent.session_id == session_id, CommentEvent.source == scene.source,
+        CommentEvent.reply_action == "handoff", CommentEvent.reason_code.in_(("no_match", "model_abstained")),
+    )
+    if cursor is not None:
+        as_of, before, before_id = decode_report_cursor(cursor, scope, signing_key, **cursor_format)
+        query = query.where(or_(CommentEvent.received_at < before,
+                                and_(CommentEvent.received_at == before, CommentEvent.id < before_id)))
+    rows = db.execute(query.where(CommentEvent.received_at <= as_of)
+                      .order_by(CommentEvent.received_at.desc(), CommentEvent.id.desc()).limit(limit + 1)).all()
+    items = [{"id": row.id, "text": row.text or None, "received_at": stamp(row.received_at),
+              "reason_code": row.reason_code} for row in rows[:limit]]
+    next_cursor = None
+    if len(rows) > limit:
+        last = rows[limit - 1]
+        next_cursor = encode_report_cursor(scope, signing_key, as_of, last.received_at, last.id, **cursor_format)
+    return success(request, {"session_id": session_id, "room_id": scene.room_id, "items": items, "next_cursor": next_cursor},
+                   headers=PRIVATE_REPORT_HEADERS)
 
 
 @reports_router.get("/admin/analytics/sessions/{session_id}")

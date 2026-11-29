@@ -104,7 +104,7 @@ function showRoomForm(api, onCreated) {
   loadEligible();
 }
 
-export async function renderSettings(container, api, user, signal) {
+export async function renderSettings(container, api, user, signal, faqId) {
   const [settingsAnswer, initialRooms, voicesAnswer] = await Promise.all([api('/settings'), readBoundRooms(api, signal), api('/voice-profiles')]);
   if (signal.aborted || !container.isConnected) return;
   let settings = settingsAnswer.data;
@@ -480,5 +480,6 @@ export async function renderSettings(container, api, user, signal) {
   container.replaceChildren(heading('直播配置', `${user.workspace_name || '商户工作区'} · Web 和 Android 共享已保存的配置`), version, settingsError,
     el('div', { class: 'settings-grid' }, el('div', { class: 'stack' }, roomPanel, voicePanel, modelPanel, narration.element),
       el('div', { class: 'stack' }, faqPanel, readiness.element, knowledge.element, deviceStatus.element, devicePanel)));
-  await Promise.all([loadFaq(), readiness.load(), knowledge.load(), narration.load(), deviceStatus.load()]);
+  await Promise.all([loadFaq(), readiness.load(), knowledge.load(), narration.load(), deviceStatus.load(),
+    faqId ? faqEditor(faqId) : null]);
 }
