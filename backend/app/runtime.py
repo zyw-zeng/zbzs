@@ -172,7 +172,8 @@ def invalidate(db: Session, row: LiveSession, next_status: str, *, reason: str, 
     row.lease_id = None
     row.source_owner = None
     row.source_expires_at = None
-    if not retain_lease:
+    # A later stop must preserve occupancy until the last issued deadline or device confirmation.
+    if not retain_lease and next_status != "paused":
         row.lease_expires_at = None
     db.execute(update(PlaybackTask).where(
         PlaybackTask.session_id == row.id, PlaybackTask.status.in_(OPEN_TASKS),
@@ -386,11 +387,16 @@ def transfer_session_device(session_id: str, payload: DeviceTransfer, request: R
         raise ApiError(409, "device_busy", "备用设备已有场次，请结束该场次后重试。")
 
     previous_device_id = row.device_id
+    transfer_until = now + LEASE_DURATION
+    for deadline in (row.transfer_ready_at, row.lease_expires_at):
+        if deadline is not None:
+            transfer_until = max(transfer_until, utc(deadline))
     invalidate(db, row, "paused", reason=DEVICE_TRANSFER_EVENT)
     disable_narration(db, row)
     row.device_id = device.id
     row.controller_session_id = actor.session_id
-    row.transfer_ready_at = now + LEASE_DURATION
+    row.transfer_ready_at = transfer_until
+    row.lease_expires_at = None
     incident(db, row, DEVICE_TRANSFER_EVENT, now)
     db.add(AuditEvent(
         actor_id=actor.user_id, target_id=actor.user_id, workspace_id=actor.workspace_id,

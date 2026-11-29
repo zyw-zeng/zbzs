@@ -12,7 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import event, select
 
-from app import runtime_stream, security, worker
+from app import runtime, runtime_stream, security, worker
 from app.adapters.douyinlive import CommentCandidate, RoomProbe, RoomStatus
 from app.adapters.minimax import AudioResult
 from app.config import Settings
@@ -76,6 +76,103 @@ def provision(client, *, mode="attended"):
         "room_id": room["id"], "device_id": installation["id"], "mode": mode,
     }), 201)
     return android, device, created["id"]
+
+
+@pytest.mark.parametrize("release", ["ack", "expiry"])
+def test_paused_stop_waits_for_original_device_ack_or_lease_expiry(real_source_client, monkeypatch, release):
+    client = real_source_client
+    android, original_token, old_id = provision(client)
+    state = client.app.state
+    sessions = state.session_factory
+    clock = utc_now()
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(clock.timestamp(), tz)
+
+    monkeypatch.setattr(runtime, "datetime", FrozenDateTime)
+    monkeypatch.setattr(runtime_stream, "datetime", FrozenDateTime)
+    monkeypatch.setattr(worker, "utc_now", lambda: clock)
+    old_path = f"/app/sessions/{old_id}"
+    room_id = data(send(client, "GET", old_path, android))["room_id"]
+    spare = data(send(client, "POST", "/app/installations", android,
+                      {"installation_id": str(uuid4()), "label": "备用 Android"}), 201)
+    spare_token = data(send(client, "POST", f"/app/installations/{spare['id']}/token", android))["device_token"]
+    replacement = data(send(client, "POST", "/app/sessions", android,
+                             {"room_id": room_id, "device_id": spare["id"], "mode": "attended"}), 201)
+    new_path = f"/app/sessions/{replacement['id']}"
+    heartbeat = {"v": 1, "type": "heartbeat", "payload": {"usb_ready": True, "route": "USB"}}
+
+    def connect(token):
+        return client.websocket_connect(PREFIX + "/devices/stream", headers={"Authorization": f"Bearer {token}"})
+
+    def control(path, action, generation):
+        return send(client, "POST", path + "/controls", android, {"action": action, "expected_generation": generation})
+
+    with connect(original_token) as old_stream, connect(spare_token) as spare_stream:
+        for stream in (old_stream, spare_stream):
+            stream.send_json({**heartbeat, "type": "hello"})
+            assert stream.receive_json()["payload"]["status"] == "idle"
+        data(control(old_path, "start", 0), 202)
+        assert old_stream.receive_json()["payload"]["status"] == "starting"
+        subscription = worker.claim_source(sessions)
+        assert worker.maintain_source(sessions, subscription, PLATFORM_SESSION_ID)
+        active = old_stream.receive_json()
+        assert active["payload"]["status"] == "active"
+        issued_until = datetime.fromisoformat(active["payload"]["server_time"]) + timedelta(
+            milliseconds=active["payload"]["remaining_ms"],
+        )
+        assert issued_until == clock + worker.SOURCE_LEASE
+        worker.record_comment(sessions, subscription, candidate("spoken-before-pause", clock))
+        task = worker.claim_generation(sessions, "reply")
+        worker.finish_generation(sessions, task, state.runtime_media, audio=sample_audio())
+        play = old_stream.receive_json()
+        assert play["type"] == "play" and play["task_id"] == task.task_id
+        media_path = f"/devices/media/{task.task_id}?task_id={task.task_id}"
+        assert send(client, "GET", media_path, original_token).status_code == 200
+
+        paused = data(control(old_path, "pause", active["generation"]))
+        cancel = old_stream.receive_json()
+        assert cancel["type"] == "cancel" and cancel["lease_id"] is None and cancel["payload"]["remaining_ms"] == 0
+        assert paused["status"] == "paused" and paused["stop_confirmation"] is None
+        assert send(client, "GET", media_path, original_token).status_code == 404
+        old_ack = {"v": 1, "type": "stop_ack", "session_id": old_id, "generation": paused["generation"]}
+        old_stream.send_json(old_ack)
+        old_stream.send_json(heartbeat)
+        assert old_stream.receive_json()["type"] == "heartbeat_ack"
+        assert data(send(client, "GET", old_path, android))["status"] == "paused"
+
+        stopping = data(control(old_path, "stop", paused["generation"]), 202)
+        assert stopping["status"] == "stopping" and stopping["stop_confirmation"] is None
+        stop_frame = old_stream.receive_json()
+        assert stop_frame["payload"]["status"] == "stopping" and stop_frame["payload"]["remaining_ms"] == 0
+        old_stream.send_json(old_ack)
+        old_stream.send_json(heartbeat)
+        assert old_stream.receive_json()["type"] == "heartbeat_ack"
+        blocked = control(new_path, "start", 0)
+        assert (blocked.status_code, blocked.json()["error"]["code"]) == (409, "live_conflict")
+
+        if release == "ack":
+            old_stream.send_json({**old_ack, "generation": stopping["generation"]})
+            assert old_stream.receive_json()["payload"]["status"] == "ended"
+        else:
+            clock = issued_until - timedelta(milliseconds=1)
+            assert data(send(client, "GET", old_path, android))["status"] == "stopping"
+            clock = issued_until
+        ended = data(send(client, "GET", old_path, android))
+        assert ended["status"] == "ended" and ended["status_reason_code"] == "user_stopped"
+        assert ended["stop_confirmation"] == ("device_ack" if release == "ack" else "lease_expired")
+        spare_stream.send_json(heartbeat)
+        assert spare_stream.receive_json()["type"] == "heartbeat_ack"
+        data(control(new_path, "start", 0), 202)
+        assert spare_stream.receive_json()["payload"]["status"] == "starting"
+        next_subscription = worker.claim_source(sessions)
+        assert next_subscription.session_id == replacement["id"]
+        assert worker.maintain_source(sessions, next_subscription, PLATFORM_SESSION_ID)
+        assert spare_stream.receive_json()["payload"]["status"] == "active"
+        with sessions() as db:
+            assert db.get(PlaybackTask, task.task_id).status == "stopped"
 
 
 @pytest.mark.parametrize("device_login", ["controller", "separate"])

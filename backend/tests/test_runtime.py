@@ -329,6 +329,9 @@ def test_committed_control_response_loss_requires_fresh_pause_and_resume(tmp_pat
                 stale = control("pause", before)
                 assert stale.status_code == 409 and stale.json()["error"]["code"] == "generation_conflict"
                 assert stale.json()["error"]["details"]["current_generation"] == found["generation"]
+                with app.state.session_factory() as db:
+                    issued_deadline = db.get(LiveSession, scene["id"]).lease_expires_at
+                    assert issued_deadline is not None
                 paused = data(control("pause", found["generation"]))
                 assert (paused["status"], paused["generation"]) == ("paused", before + 2)
                 cancelled = stream.receive_json()
@@ -338,7 +341,7 @@ def test_committed_control_response_loss_requires_fresh_pause_and_resume(tmp_pat
                 assert (replayed["status"], replayed["generation"]) == ("paused", before + 2)
                 with app.state.session_factory() as db:
                     row = db.get(LiveSession, scene["id"])
-                    assert row.lease_id is None and row.lease_expires_at is None
+                    assert row.lease_id is None and row.lease_expires_at == issued_deadline
                     assert all(db.get(PlaybackTask, task_id).status == "stopped" for task_id in old_tasks)
                 stream.send_json({"v": 1, "type": "heartbeat", "payload": usb})
                 assert stream.receive_json()["type"] == "heartbeat_ack"
