@@ -423,6 +423,8 @@ Android 保存默认音色遇到 `412`，或收到 `422 voice_unavailable` 时�
 | 服务端 → 设备 | `sync`、`lease`、`play`、`cancel` | `sync` 返回场次、代次、有效租约和当前序号。`lease` 包含服务端时间和剩余有效时长。`play` 在租约内投递，`cancel` 撤销任务或整个代次。 |
 | 设备 → 服务端 | `playback_ack` | 回传本回执的 `event_id`、任务内递增的 `ack_seq`、`task_id`、`session_id`、`generation`、`lease_id`，以及 `payload.status` 和可选的 `payload.error_code`。服务端记录接收时间。`accepted` 表明接单，`playing` 表明开始本机送音，`completed` 表明本机送音完成。 |
 
+设备路由名称为可选诊断信息，服务端最多保存 100 个字符。该片段包含 NUL 或无法编码为 UTF-8 时，将名称置空，仍处理本次的心跳和 USB 就绪状态。
+
 派发状态和 `device_commands` 下发记录在同一事务提交。服务端 `seq` 在设备维度持久递增，用于查漏和恢复顺序，由 `sync` 确认最新有效的基线序号和代次。WSS 转发器只投递已提交记录，按原任务 ID 重发。后端记录 `accepted → playing → completed` 或 `expired`、`stopped`、`failed`，重复回执幂等。设备在第一次送 PCM 前持久记录已开始。重连只重投明确未开始且仍有效的任务，开始状态不明时按已开始处理。
 
 值守换场进入结束流程时，服务端发送原场次 ID、结束代次、空租约和零剩余时间。当前连接根据前一帧状态收到 `cancel` 或 `sync`。满足当前设备通道、场次及代次条件的结束消息会停止本机供音、取消下载并清除原租约，再回传 `stop_ack`。场次已经结束时，服务端还可发送 `status=idle` 且 `session_id`、`generation` 和 `lease_id` 均为 `null` 的 `cancel`，用来撤销终端仍持有的送音状态。

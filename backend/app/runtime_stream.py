@@ -129,6 +129,19 @@ def next_play(db, row, signal, now, media):
     }, dispatched_at
 
 
+def device_route_label(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    label = value[:100]
+    if "\0" in label:
+        return None
+    try:
+        label.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return label
+
+
 def tick(app, token, connection_id, incoming, marker, previous_auth_until=None):
     received_at = datetime.now(UTC)
     with app.state.session_factory() as db:
@@ -160,8 +173,7 @@ def tick(app, token, connection_id, incoming, marker, previous_auth_until=None):
         if fresh:
             signal.seen_at = received_at
             signal.usb_ready = payload["usb_ready"]
-            route = payload.get("route")
-            signal.route = route[:100] if isinstance(route, str) else None
+            signal.route = device_route_label(payload.get("route"))
         row = db.scalar(select(LiveSession).where(
             LiveSession.device_id == device_id, LiveSession.workspace_id == actor.workspace_id,
             LiveSession.status.in_(OCCUPIED),

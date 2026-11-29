@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import io
+import json
 import wave
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -310,6 +311,43 @@ def test_media_requires_fresh_device_route_before_the_socket_can_cancel(real_sou
 
         cancel = stream.receive_json()
         assert cancel["type"] == "cancel" and cancel["payload"]["status_reason_code"] == "device_heartbeat_timeout"
+
+
+def test_socket_keeps_usb_state_when_optional_hardware_label_cannot_be_stored(real_source_client):
+    client = real_source_client
+    android, device, session_id = provision(client)
+    sessions = client.app.state.session_factory
+    path = f"/app/sessions/{session_id}"
+    device_id = data(send(client, "GET", path, android))["device_id"]
+
+    def route(stream, kind, ready, label):
+        stream.send_text(json.dumps({"v": 1, "type": kind, "payload": {"usb_ready": ready, "route": label}}))
+
+    with client.websocket_connect(PREFIX + "/devices/stream", headers={"Authorization": f"Bearer {device}"}) as stream:
+        route(stream, "hello", True, "声卡\0接口")
+        assert stream.receive_json()["payload"]["status"] == "idle"
+        with sessions() as db:
+            signal = db.get(DeviceSignal, device_id)
+            assert signal.usb_ready and signal.route is None
+
+        data(send(client, "POST", path + "/controls", android, {"action": "start", "expected_generation": 0}), 202)
+        assert stream.receive_json()["payload"]["status"] == "starting"
+        source = worker.claim_source(sessions)
+        assert worker.maintain_source(sessions, source, PLATFORM_SESSION_ID)
+        assert stream.receive_json()["payload"]["status"] == "active"
+
+        route(stream, "heartbeat", True, "USB 声卡" * 30)
+        assert stream.receive_json()["type"] == "lease"
+        with sessions() as db:
+            signal = db.get(DeviceSignal, device_id)
+            assert signal.usb_ready and signal.route == ("USB 声卡" * 30)[:100]
+
+        route(stream, "route_status", False, "声卡\ud800接口")
+        cancel = stream.receive_json()
+        assert cancel["type"] == "cancel" and cancel["payload"]["status_reason_code"] == "usb_unavailable"
+        with sessions() as db:
+            signal = db.get(DeviceSignal, device_id)
+            assert not signal.usb_ready and signal.route is None
 
 
 def candidate(message_id, source_at, text=QUESTION):
