@@ -30,15 +30,17 @@ internal class SharedContentRead<Scope : Any> {
     fun finish(request: Request<Scope>, scope: Scope?, visit: Long?, success: Boolean): Boolean {
         if (!canSend(request, scope, visit)) return false
         if (success) recordSnapshot()
-        else {
-            active = null
-            failed = true
-        }
+        else markStale()
         return true
     }
 
     fun discardPending() {
         active = null
+    }
+
+    fun markStale() {
+        discardPending()
+        failed = true
     }
 
     fun recordSnapshot() {

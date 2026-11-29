@@ -2130,14 +2130,14 @@ class MainActivity : Activity() {
             } catch (error: ApiError) {
                 val voiceUnavailable = error.status == 422 && error.code == "voice_unavailable"
                 if (key == "voice_profile_id" && (voiceUnavailable || error.status == 412)) {
-                    val refreshed = try {
-                        api.call("GET", "settings", expectedScope = scope) to collection("voice-profiles", scope)
+                    val settings = try {
+                        api.call("GET", "settings", expectedScope = scope)
                     } catch (refreshError: IOException) {
                         if (refreshError is ApiError && (refreshError.status == 401 ||
                                 refreshError.status == 403 && !api.hasCredentials)) throw refreshError
                         null
                     }
-                    throw VoiceSettingsConflict(scope, value.takeIf { voiceUnavailable }, refreshed)
+                    throw VoiceSettingsConflict(scope, value.takeIf { voiceUnavailable }, settings)
                 }
                 if (error.status == 412) {
                     config = api.call("GET", "settings", expectedScope = scope)
@@ -4105,20 +4105,18 @@ class MainActivity : Activity() {
             }
         }
         if (error is VoiceSettingsConflict) {
-            if (!api.isCurrent(error.scope)) return
-            voiceRead.discardPending()
-            error.refreshed?.let { (settings, available) ->
-                config = settings
-                voices = available
-                voiceRead.recordSnapshot()
-            }
+            if (!api.isCurrent(error.scope) || !foregroundAuth.ownsLogin(error.scope)) return
+            error.settings?.let { config = it }
+            voiceRead.markStale()
             error.rejectedVoiceId?.let { id ->
-                if (error.refreshed == null) voices = voices.filterNot { it.text("id") == id }
+                voices = voices.filterNot { it.text("id") == id }
                 if (selectedPreviewVoice == id) choosePreviewVoice("")
             }
+            if (foregroundAuth.foregroundVisit == null) reloadSharedContentOnForeground = true
+            else reloadVoiceList()
             val reason = if (error.rejectedVoiceId == null) "共享配置已更新，本次音色尚未保存。" else "所选音色已不可用。"
-            val next = if (error.refreshed == null) "暂时无法刷新。请在「我的」同步配置后再试。"
-                else "已刷新音色，请重新选择可用音色并保存。"
+            val next = if (error.settings == null) "暂时无法读取最新设置。请在「我的」同步配置后再保存。"
+                else "已读取最新设置。请核对默认音色和所选音色后，再手动保存。"
             failure = "$reason$next"
             return
         }
@@ -4364,7 +4362,7 @@ class MainActivity : Activity() {
                                           val original: IOException) : IOException(original.message, original)
     private class ModelModeConflict : IOException()
     private class VoiceSettingsConflict(val scope: LoginScope, val rejectedVoiceId: String?,
-                                        val refreshed: Pair<ApiReply, List<JSONObject>>?) : IOException()
+                                        val settings: ApiReply?) : IOException()
 
     companion object {
         private const val ACTIVATION_OUTCOME_UNKNOWN = "启动或恢复结果待核对。请查看场次状态后再操作。"

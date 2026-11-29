@@ -54,6 +54,8 @@ $roomKey = '替换为已授权房间标识'
 
 使用新建的正式来源商户核对开户流程。录入音色前，管理员和商户的可用列表均应为空，Android 的值守开播检查提示缺少默认音色。管理员录入后，商户在 Web 刷新音色列表或在 Android 同步配置，核对新选项可见、默认仍为空。商户保存默认后，再从另一端刷新配置并核对相同音色和开播检查结果。
 
+Android 选音色后，先在另一个端保存共享设置。在隔离联调中让音色列表暂时返回 `503`，然后在 Android 保存音色。核对 App 提示共享设置已更新，列表可单独重试。保留或重选仍可用的音色后手动保存，核对使用最新设置版本且另一端可读到默认音色。另在管理员端停用所选音色，核对 Android 移除该音色和试听选择。
+
 ```powershell
 & $python -m app.launch --env-file .env run preflight --workspace $workspace --room-key $roomKey --mode attended --observe-seconds 20
 ```

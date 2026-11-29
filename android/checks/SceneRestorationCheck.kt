@@ -49,6 +49,15 @@ fun main() {
     check(voices.finish(retry, login, 1, success = false))
     check(voices.hasSnapshot && voices.state == SharedContentReadState.STALE)
 
+    val beforeVoiceConflict = checkNotNull(voices.begin(login, 1))
+    voices.markStale()
+    check(voices.hasSnapshot && voices.state == SharedContentReadState.STALE)
+    check(!voices.finish(beforeVoiceConflict, login, 1, success = true))
+    val afterVoiceConflict = checkNotNull(voices.begin(login, 1))
+    check(!voices.finish(beforeVoiceConflict, login, 1, success = true))
+    check(voices.finish(afterVoiceConflict, login, 1, success = true))
+    check(voices.state == SharedContentReadState.CURRENT)
+
     val olderFaq = checkNotNull(faq.begin(login, 1))
     check(faq.canSend(olderFaq, login, 1))
     check(!faq.canSend(olderFaq, login, 2) && !faq.canSend(olderFaq, Any(), 1))
