@@ -1,4 +1,5 @@
 import { sessionSourceLabel } from './diagnostic-sessions.js';
+import { reportMerchant } from './report-merchant.js';
 import { button, el, empty, errorArea, message, panel, query, table } from './ui.js';
 
 export function exceptionEventsPanel(api, { admin, prefix, signal, showDetail, formatTime }) {
@@ -61,7 +62,7 @@ export function exceptionEventsPanel(api, { admin, prefix, signal, showDetail, f
     const columns = ['发生时间', ...(admin ? ['商户'] : []), '直播间', '评论来源', '场次'];
     listing.replaceChildren(table(columns, rows.map((item) => [
       el('time', { datetime: item.occurred_at }, formatTime(item.occurred_at) || '—'),
-      ...(admin ? [item.workspace_name] : []), item.room_label, sessionSourceLabel(item.source),
+      ...(admin ? [reportMerchant(item)] : []), item.room_label, sessionSourceLabel(item.source),
       el('button', { type: 'button', class: 'button-link', 'aria-label': `查看场次 ${item.room_label || ''}`.trim(),
         onclick: () => showDetail(item) }, '查看场次'),
     ])));

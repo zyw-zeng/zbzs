@@ -453,9 +453,10 @@ def exception_event_result(db, request, actor, days, workspace_id, code, snapsho
         LiveSession.room_label, LiveSession.source,
     ).subquery()
     query = select(LiveIncident.id, LiveIncident.session_id, LiveIncident.code, LiveIncident.occurred_at,
-                   scenes.c.room_label, Workspace.name.label("workspace_name"), scenes.c.source).select_from(
-        LiveIncident,
-    ).join(scenes, scenes.c.id == LiveIncident.session_id).join(Workspace, Workspace.id == scenes.c.workspace_id).where(
+                   scenes.c.room_label, Workspace.name.label("workspace_name"), scenes.c.source,
+                   scenes.c.user_id, scenes.c.workspace_id).select_from(LiveIncident).join(
+        scenes, scenes.c.id == LiveIncident.session_id,
+    ).join(Workspace, Workspace.id == scenes.c.workspace_id).where(
         LiveIncident.code == code, LiveIncident.code != DEVICE_TRANSFER_EVENT, LiveIncident.occurred_at <= as_of,
     )
     cursor_scope = [*scope, code]
@@ -467,9 +468,11 @@ def exception_event_result(db, request, actor, days, workspace_id, code, snapsho
         query = query.where(or_(LiveIncident.occurred_at < before,
                                 and_(LiveIncident.occurred_at == before, LiveIncident.id < before_id)))
     rows = db.execute(query.order_by(LiveIncident.occurred_at.desc(), LiveIncident.id.desc()).limit(limit + 1)).all()
+    page = rows[:limit]
+    merchants = scene_merchant_fields(db, page) if actor.role == "platform_admin" else {}
     items = [{"id": row.id, "session_id": row.session_id, "code": row.code, "occurred_at": stamp(row.occurred_at),
-              "room_label": row.room_label, "workspace_name": row.workspace_name, "source": row.source}
-             for row in rows[:limit]]
+              "room_label": row.room_label, "workspace_name": row.workspace_name, "source": row.source,
+              **merchants.get(row.id, {})} for row in page]
     next_cursor = None
     if len(rows) > limit:
         last_event = rows[limit - 1]

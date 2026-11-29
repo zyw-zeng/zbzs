@@ -30,6 +30,8 @@ def test_admin_scene_reports_link_the_recorded_account_with_the_correct_managed_
                 scene = add_scene(db, actor, room_id, device, now - timedelta(minutes=5), mode=mode)
                 scene.ended_at = now - timedelta(minutes=1)
                 expected[scene.id] = owner
+                if mode == "attended":
+                    db.add(LiveIncident(id=str(uuid4()), session_id=scene.id, code="usb_unavailable", occurred_at=scene.ended_at))
 
     def get(path, token=admin):
         return data(send(client, "GET", path, token))
@@ -43,6 +45,15 @@ def test_admin_scene_reports_link_the_recorded_account_with_the_correct_managed_
     dashboard = get(prefix + "/dashboard?limit=1")
     second = get(f"{prefix}/dashboard?limit=1&{urlencode({'cursor': dashboard['sessions']['next_cursor']})}")
     pages = dashboard["sessions"]["items"] + second["sessions"]["items"]
+
+    def usb_exceptions(prefix, dashboard, token=admin):
+        params = urlencode({"code": "usb_unavailable", "snapshot": dashboard["exceptions"]["snapshot"]})
+        return get(f"{prefix}/exception-events?{params}", token)["items"]
+
+    exceptions = usb_exceptions(prefix, dashboard)
+    assert {row["session_id"] for row in exceptions} == set(expected_scenes)
+    for row in exceptions:
+        assert_identity(row, expected_scenes[row["session_id"]])
     for rows, expected in (
         (pages, expected_scenes),
         (get(prefix + "/sessions")["items"], expected_scenes),
@@ -58,11 +69,13 @@ def test_admin_scene_reports_link_the_recorded_account_with_the_correct_managed_
     owner, web, _, _ = merchants[0]
     other = merchants[1][0]
     own_scene, = [scene for scene, account in expected_scenes.items() if account["id"] == owner["id"]]
+    merchant_dashboard = get("/reports/dashboard", web)
     merchant_rows = [
-        *get("/reports/dashboard", web)["sessions"]["items"],
+        *merchant_dashboard["sessions"]["items"],
         *get("/reports/sessions", web)["items"],
         *get("/reports/diagnostic-sessions", web)["items"],
         get(f"/reports/sessions/{own_scene}", web),
+        *usb_exceptions("/reports", merchant_dashboard, web),
     ]
     assert all("merchant_user_id" not in row and "merchant_username" not in row for row in merchant_rows)
     assert send(client, "GET", f"{prefix}/sessions/{own_scene}", web).status_code == 403
@@ -72,6 +85,8 @@ def test_admin_scene_reports_link_the_recorded_account_with_the_correct_managed_
         db.add(Membership(workspace_id=other["workspace_id"], user_id=owner["id"], role="member"))
     moved = get(f"{prefix}/sessions/{own_scene}")
     assert moved["merchant_username"] == owner["username"] and moved["merchant_user_id"] is None
+    historical, = [row for row in usb_exceptions(prefix, dashboard) if row["session_id"] == own_scene]
+    assert historical["merchant_username"] == owner["username"] and historical["merchant_user_id"] is None
     assert get(f"/admin/users/{owner['id']}")["workspace_id"] == other["workspace_id"]
 
 
