@@ -1415,12 +1415,12 @@ class MainActivity : Activity() {
     private fun connectDevice() {
         if (showRevokedInstallation()) return
         val scope = api.loginScope ?: return
-        val connectionVersion = PlaybackStatus.stopVersion.get()
+        val stopVersion = PlaybackStatus.stopVersion.get()
         submit({ api.registerInstallation(scope) }) {
             if (!api.isCurrent(scope)) return@submit
             val deviceChanged = deviceId.isNotEmpty() && deviceId != it
             deviceId = it
-            if (!api.installationRevoked && connectionVersion == PlaybackStatus.stopVersion.get()) {
+            if (!api.installationRevoked && stopVersion == PlaybackStatus.stopVersion.get()) {
                 PlaybackService.start(this, deviceId)
             }
             render()
@@ -1644,7 +1644,7 @@ class MainActivity : Activity() {
                     failure = "暂未确认换机结果，请再次核对。"
                 } else {
                     pendingTransfer = null
-                    if (bound) PlaybackService.disarm(this)
+                    if (bound) PlaybackService.disarm()
                     if (bound && acceptSession(updated)) {
                         notice = if (updated.text("status") == "paused") "已接手。本机保持停声，请在保护期结束后手动恢复。"
                             else "已核对换机结果。"
@@ -1693,7 +1693,7 @@ class MainActivity : Activity() {
             return
         }
         val knownDevice = deviceId
-        val startedAtEpoch = PlaybackStatus.stopVersion.get()
+        val approval = PlaybackStatus.captureApproval(attended = mode == "attended")
         val signature = "$room:$mode:$narrationEnabled"
         val key = createSessionKey?.takeIf { it.signature == signature }?.value
             ?: UUID.randomUUID().toString().also { createSessionKey = ActionKey(signature, it) }
@@ -1712,7 +1712,7 @@ class MainActivity : Activity() {
             createSessionKey = null
             selectedNarration = false
             val accepted = acceptSession(created)
-            if (accepted && startedAtEpoch == PlaybackStatus.stopVersion.get()) startOrResume(created, "start")
+            if (accepted && PlaybackStatus.matchesApproval(approval)) startOrResume(created, "start")
             else {
                 if (accepted) notice = "已保留待启动场次，重新确认后可启动助播。"
                 render()
@@ -1733,10 +1733,13 @@ class MainActivity : Activity() {
         }
         val armAttended = armAfter && current.text("mode") == "attended"
         if (localStop || armAttended) {
-            PlaybackService.disarm(this)
+            PlaybackService.disarm()
             usb.stop()
         }
-        val startedAtEpoch = PlaybackStatus.stopVersion.get()
+        val approval = PlaybackStatus.captureApproval(attended = armAttended)
+        val canSend: (() -> Boolean)? = if (armAfter) {
+            { approval.requireCurrent(PlaybackStatus.stopVersion.get(), PlaybackStatus.connectionVersion.get()) }
+        } else null
         val scenePath = "app/sessions/${requested.id}"
         val generation = current.optLong("generation", -1L)
         val signature = "${requested.id}:$generation:$action"
@@ -1745,7 +1748,7 @@ class MainActivity : Activity() {
         submit({
             try {
                 api.call("POST", "$scenePath/controls", json("action" to action, "expected_generation" to generation),
-                    idempotencyKey = key, expectedScope = scope).data
+                    idempotencyKey = key, expectedScope = scope, canSend = canSend).data
             } catch (error: IOException) {
                 val status = (error as? ApiError)?.status
                 if (error is ApiError && status == 409) {
@@ -1772,11 +1775,11 @@ class MainActivity : Activity() {
                 "narration_off" -> notice = "已关闭空闲讲解，正在播的这一句会播完。"
             }
             if (accepted && armAttended && requestedGenerationIsCurrent && api.isCurrent(scope) && deviceId == localId &&
-                startedAtEpoch == PlaybackStatus.stopVersion.get() &&
+                PlaybackStatus.matchesApproval(approval) &&
                 sceneActivationResultMayArm(requested, generation, sceneIdentity(result), result.optLong("generation", -1L),
                     result.text("mode")) &&
                 PlaybackStatus.connected && verifiedUsb()) {
-                PlaybackService.start(this, localId, armVersion = startedAtEpoch)
+                PlaybackService.arm(localId, approval)
             }
             render()
         }
@@ -1821,7 +1824,7 @@ class MainActivity : Activity() {
         value.text("id"), value.text("device_id"), value.text("source"), value.text("status"))
 
     private fun releaseLocalScene(message: String = "场次已由其他设备或登录会话接管，本机已退出场控。") {
-        PlaybackService.disarm(this)
+        PlaybackService.disarm()
         if (failure == ACTIVATION_OUTCOME_UNKNOWN) failure = ""
         session = null
         api.lastSessionId = ""
@@ -2716,7 +2719,7 @@ class MainActivity : Activity() {
             val current = session
             if (current != null && api.isCurrent(error.scope) && current.text("id") == error.sceneId) {
                 if (current.text("mode") == "attended" && sceneUsesLocalDevice(deviceId, current.text("device_id"))) {
-                    PlaybackService.disarm(this)
+                    PlaybackService.disarm()
                     usb.stop()
                 }
                 failure = ACTIVATION_OUTCOME_UNKNOWN

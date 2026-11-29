@@ -13,6 +13,19 @@ internal fun sceneStartCheckAllowed(status: String, control: SceneCheckControl?,
 
 private val activatingSceneStates = setOf("starting", "active")
 
+internal data class SceneActivationApproval(val stopVersion: Int, val connectionVersion: Long?) {
+    fun matches(currentStopVersion: Int, currentConnectionVersion: Long): Boolean =
+        stopVersion == currentStopVersion && (connectionVersion == null || connectionVersion == currentConnectionVersion)
+
+    fun requireCurrent(currentStopVersion: Int, currentConnectionVersion: Long): Boolean {
+        if (!matches(currentStopVersion, currentConnectionVersion)) throw SceneActivationCancelled()
+        return true
+    }
+}
+
+// A local rejection before sending is distinct from a failed or missing HTTP response.
+internal class SceneActivationCancelled : IllegalStateException("本次开播或恢复确认已失效，请核对场次和设备后重新确认。")
+
 internal fun sceneActivationOutcomeUnknown(action: String, httpStatus: Int?): Boolean =
     (action == "start" || action == "resume") && (httpStatus == null || httpStatus == 408 || httpStatus in 500..599)
 

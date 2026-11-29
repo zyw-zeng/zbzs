@@ -25,6 +25,7 @@ import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 internal data class PlaybackCancellation(val revoke: Boolean, val acknowledgeStop: Boolean)
 
@@ -58,6 +59,12 @@ internal object PlaybackStatus {
     @Volatile var running = false
     @Volatile var armed = false
     val stopVersion = AtomicInteger()
+    val connectionVersion = AtomicLong()
+
+    fun captureApproval(attended: Boolean): SceneActivationApproval =
+        SceneActivationApproval(stopVersion.get(), if (attended) connectionVersion.get() else null)
+
+    fun matchesApproval(approval: SceneActivationApproval): Boolean = approval.matches(stopVersion.get(), connectionVersion.get())
 }
 
 internal class PlaybackService : Service() {
@@ -78,7 +85,6 @@ internal class PlaybackService : Service() {
     @Volatile private var mediaCall: Call? = null
     @Volatile private var lastServerSignal = 0L
     private var connecting = false
-    private var connectionAttempt = 0
     private var lastSequence: Long? = null
     private var lastFinished = "尚无送音记录"
     private val websocketClient by lazy { AppState.api.client.newBuilder().pingInterval(5, TimeUnit.SECONDS).build() }
@@ -118,11 +124,8 @@ internal class PlaybackService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_DISARM) {
-            stopAudio("已停止本机送音")
-            return START_NOT_STICKY
-        }
         if (intent?.action == ACTION_STOP) {
+            if (runningService === this) runningService = null
             PlaybackStatus.stopVersion.incrementAndGet()
             stopAudio("已执行本机急停")
             socket?.send(json("v" to 1, "type" to "route_status", "payload" to
@@ -137,11 +140,9 @@ internal class PlaybackService : Service() {
         }
         if (PlaybackStatus.running && device != requested) disconnected("已切换安装实例")
         device = requested
-        if (!AppState.api.installationRevoked && intent?.getIntExtra("armVersion", -1) == PlaybackStatus.stopVersion.get()) {
-            PlaybackStatus.armed = true
-        }
         startForeground(NOTIFICATION_ID, notification())
         PlaybackStatus.running = true
+        runningService = this
         if (!PlaybackStatus.connected) PlaybackStatus.description = "正在连接设备通道"
         main.removeCallbacks(heartbeat)
         main.post(heartbeat)
@@ -151,6 +152,7 @@ internal class PlaybackService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        if (runningService === this) runningService = null
         main.removeCallbacks(heartbeat)
         disconnected(if (AppState.api.installationRevoked) INSTALLATION_REVOKED_MESSAGE else "设备通道已关闭")
         PlaybackStatus.running = false
@@ -163,12 +165,12 @@ internal class PlaybackService : Service() {
     private fun connect() {
         if (!PlaybackStatus.running || device.isEmpty() || connecting || socket != null) return
         connecting = true
-        val attempt = ++connectionAttempt
+        val attempt = PlaybackStatus.connectionVersion.incrementAndGet()
         val deviceId = device
         setup.execute {
             val result = runCatching { AppState.api.deviceCredential(deviceId) }
             main.post {
-                if (!PlaybackStatus.running || attempt != connectionAttempt) return@post
+                if (!PlaybackStatus.running || attempt != PlaybackStatus.connectionVersion.get()) return@post
                 connecting = false
                 if (AppState.api.installationRevoked) {
                     stopRevokedInstallation()
@@ -470,6 +472,7 @@ internal class PlaybackService : Service() {
     }
 
     private fun disconnected(reason: String) {
+        PlaybackStatus.connectionVersion.incrementAndGet()
         stopAudio(reason)
         socket?.cancel()
         socket = null
@@ -481,8 +484,14 @@ internal class PlaybackService : Service() {
         lastServerSignal = 0
         lastSequence = null
         connecting = false
-        connectionAttempt++
         PlaybackStatus.connected = false
+    }
+
+    private fun armCurrentConnection(requested: String, approval: SceneActivationApproval) {
+        if (approval.connectionVersion == null || !PlaybackStatus.connected || device != requested || socket == null ||
+            !credentialIsCurrent() || AppState.api.installationRevoked || !PlaybackStatus.matchesApproval(approval) ||
+            !VerifiedRoute.matches(audio.route())) return
+        PlaybackStatus.armed = true
     }
 
     private fun stopRevokedInstallation() {
@@ -519,13 +528,17 @@ internal class PlaybackService : Service() {
 
     companion object {
         private const val ACTION_STOP = "cn.zbzs.liveassistant.LOCAL_STOP"
-        private const val ACTION_DISARM = "cn.zbzs.liveassistant.DISARM"
         private const val NOTIFICATION_ID = 11
+        private var runningService: PlaybackService? = null
         private fun parseTime(value: String) = runCatching { Instant.parse(value).toEpochMilli() }.getOrNull()
 
-        fun start(context: Context, deviceId: String, armVersion: Int = -1) {
-            context.startForegroundService(Intent(context, PlaybackService::class.java)
-                .putExtra("device", deviceId).putExtra("armVersion", armVersion))
+        fun start(context: Context, deviceId: String) {
+            context.startForegroundService(Intent(context, PlaybackService::class.java).putExtra("device", deviceId))
+        }
+
+        // Called on the main looper so approval can only reach the service already running there.
+        fun arm(deviceId: String, approval: SceneActivationApproval) {
+            runningService?.armCurrentConnection(deviceId, approval)
         }
 
         fun stop(context: Context) {
@@ -535,11 +548,10 @@ internal class PlaybackService : Service() {
                 Intent(context, PlaybackService::class.java).setAction(ACTION_STOP))
         }
 
-        fun disarm(context: Context) {
+        fun disarm() {
             PlaybackStatus.stopVersion.incrementAndGet()
             PlaybackStatus.armed = false
-            if (PlaybackStatus.running) context.startService(
-                Intent(context, PlaybackService::class.java).setAction(ACTION_DISARM))
+            runningService?.stopAudio("已停止本机送音")
         }
     }
 }
