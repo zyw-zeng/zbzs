@@ -17,6 +17,7 @@ const incidentLabels = {
   faq_withdrawn: '播报中的常用回复已撤回',
   product_fact_changed: '播报中的商品资料已撤回或变更',
   model_reply_invalidated: '模型回复的授权或资料已变更',
+  voice_disabled: '播报音色已停用',
   narration_changed: '播放中的讲解稿已撤回或变更', narration_audio_too_long: '讲解音频超过单句时长',
 };
 const counts = new Intl.NumberFormat('zh-CN');
@@ -270,6 +271,7 @@ export async function showSessionDetail(api, id, roomName, { admin = false } = {
       const incidents = data.incidents || [];
       const reason = sessionStatusReason(data);
       const stopEvidence = sceneStopEvidence(data);
+      const voiceRecovery = data.status === 'paused' && data.status_reason_code === 'voice_disabled';
       playbackWarning.hidden = true;
       body.replaceChildren(facts([
         ...(admin ? [['商户', data.workspace_name]] : []), ['直播间', data.room_label], ['业务场次编号', data.id],
@@ -279,7 +281,8 @@ export async function showSessionDetail(api, id, roomName, { admin = false } = {
         ...(reason ? [reason] : []), ...(stopEvidence ? [['停声确认', stopEvidence]] : []), ['已播答复', number(data.reply_count)],
         ...(data.narration_count != null ? [['已播讲解', number(data.narration_count)]] : []),
         ['异常次数', number(data.incident_count)], ['场次绑定终端', data.device_id], ['平台场次', data.platform_session_id],
-      ]), ...(!admin ? [playbackStatusSection(data, playbackWarning)] : []), pipelineSection(data.pipeline),
+      ]), ...(voiceRecovery ? [notice(`${admin ? '请让商户在' : '请在'}直播配置选择可用的默认音色并保存，再到 Android 手动恢复。`, 'notice warning')] : []),
+      ...(!admin ? [playbackStatusSection(data, playbackWarning)] : []), pipelineSection(data.pipeline),
       ...transferSections(data.device_transfers), el('h3', {}, '运行异常'),
       incidents.length ? table(['异常类型', '发生时间'], incidents.map((event) => [incidentName(event.code), datetime(event.occurred_at)])) : empty('本场暂无异常记录。'),
       ...(!admin ? [decisionSection(data.comment_decisions)] : []));

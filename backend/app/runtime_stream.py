@@ -9,10 +9,10 @@ from starlette.concurrency import run_in_threadpool
 from .contracts import ApiError
 from .db import reserve_sqlite_writer
 from .models import Installation
-from .narration_runtime import current_task_content, disable_narration, finish_sentence, prepare_sentence
+from .narration_runtime import current_task_content, disable_narration, finish_sentence, prepare_sentence, task_voice_available
 from .runtime import (OCCUPIED, SIGNAL_TIMEOUT, expire_active, fixture_audio, id_value, incident, invalidate,
                       lease_deadline, room_grant, stamp, transfer_protection_active)
-from .runtime_contracts import allows_receipt, safe_status_reason_code, utc
+from .runtime_contracts import VOICE_DISABLED, allows_receipt, safe_status_reason_code, utc
 from .runtime_models import CommentEvent, DeviceSignal, LiveSession, PlaybackReceipt, PlaybackTask
 from .security import authenticate_token
 
@@ -79,7 +79,8 @@ def next_play(db, row, signal, now, media):
         return None
     if not task or task.status != "ready":
         return None
-    if not current_task_content(db, row, task, now) or task.kind == "narration" and not row.narration_enabled:
+    if (not task_voice_available(db, row, task) or not current_task_content(db, row, task, now)
+            or task.kind == "narration" and not row.narration_enabled):
         task.status = "stopped"
         return None
     dispatched_at = datetime.now(UTC)
@@ -158,7 +159,10 @@ def tick(app, token, connection_id, incoming, marker):
                     PlaybackTask.session_id == row.id, PlaybackTask.generation == row.generation,
                     PlaybackTask.status.in_(("dispatched", "accepted", "playing")), PlaybackTask.expires_at > now,
                 ).limit(1))
-                if running and not current_task_content(db, row, running, now):
+                if running and not task_voice_available(db, row, running):
+                    disable_narration(db, row)
+                    reason = VOICE_DISABLED
+                elif running and not current_task_content(db, row, running, now):
                     if running.kind == "narration":
                         disable_narration(db, row)
                         reason = "narration_changed"

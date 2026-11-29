@@ -99,8 +99,9 @@ def record_voice_profile(db: Session, workspace_id: str, provider_voice_id: str,
             raise ApiError(409, "voice_profile_already_exists", "该工作区已录入这个音色 ID。")
         beforehand = {"enabled": voice.enabled}
         voice.label = label
-        if enable:
+        if enable and not voice.enabled:
             voice.enabled = True
+            voice.availability_revision += 1
     db.flush()
     return voice, {"record_id": voice.id, "voice_label": voice.label,
                    "before": beforehand, "after": {"enabled": voice.enabled}}

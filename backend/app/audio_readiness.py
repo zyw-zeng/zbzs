@@ -37,7 +37,7 @@ def faq_readiness(db: Session, room: Room, voice: VoiceProfile, profile: str) ->
             published += 1
             if row.cache_key is not None:
                 expected = FaqAudioKey(row.id, room.workspace_id, row.revision, row.publication_epoch,
-                                       voice.id, voice.provider_voice_id, row.answer)
+                                       voice.id, voice.provider_voice_id, row.answer, voice.availability_revision)
                 prepared += row.cache_key == audio_fingerprint(expected, profile)
     return {"published": published, "prepared": prepared}
 
@@ -66,7 +66,7 @@ def narration_readiness(db: Session, room: Room, voice: VoiceProfile, profile: s
     for _, _, position, fingerprint in rows:
         if position is not None and 0 <= position <= MAX_LINE_POSITION and position < published:
             expected = NarrationAudioKey(version.script_id, room.workspace_id, publication, position,
-                                         voice.id, voice.provider_voice_id, version.lines[position])
+                                         voice.id, voice.provider_voice_id, version.lines[position], voice.availability_revision)
             prepared += fingerprint == audio_fingerprint(expected, profile)
     return {"published": published, "prepared": prepared}
 

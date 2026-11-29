@@ -31,11 +31,13 @@ class GrantChange:
     restore_revoked: bool = False
 
 
-def lock_audited_workspace(db: Session, workspace_id: str, actor_id: str, owner_id: str) -> bool:
+def lock_audited_workspace(db: Session, workspace_id: str, actor_id: str, owner_id: str, *,
+                           no_key_update: bool = False) -> bool:
     # Account changes lock user rows first; acquire audit references before the workspace.
     db.execute(select(User.id).where(User.id.in_((actor_id, owner_id))).order_by(User.id)
                .with_for_update(read=True, key_share=True)).all()
-    return db.scalar(select(Workspace.id).where(Workspace.id == workspace_id).with_for_update()) is not None
+    return db.scalar(select(Workspace.id).where(Workspace.id == workspace_id)
+                     .with_for_update(key_share=no_key_update)) is not None
 
 
 def _locked_grant(db: Session, change: GrantChange, workspace_id: str, actor_id: str, owner_id: str,

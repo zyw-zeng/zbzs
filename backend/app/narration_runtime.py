@@ -58,6 +58,27 @@ def narration_current(db, row) -> bool:
     return bool(row.narration_publication and publication_key(published_script(db, row)) == row.narration_publication)
 
 
+def default_voice_is_enabled(db, workspace_id: str) -> bool:
+    return db.scalar(select(VoiceProfile.id).join(WorkspaceSettings, and_(
+        WorkspaceSettings.voice_profile_id == VoiceProfile.id,
+        WorkspaceSettings.workspace_id == VoiceProfile.workspace_id,
+    )).where(VoiceProfile.workspace_id == workspace_id, VoiceProfile.enabled.is_(True))) is not None
+
+
+def enabled_voice(db, workspace_id: str, voice_profile_id: str | None) -> VoiceProfile | None:
+    if voice_profile_id is None:
+        return None
+    return db.scalar(select(VoiceProfile).where(
+        VoiceProfile.id == voice_profile_id, VoiceProfile.workspace_id == workspace_id,
+        VoiceProfile.enabled.is_(True),
+    ).execution_options(populate_existing=True))
+
+
+def task_voice_available(db, row, task) -> bool:
+    return ((row.source == "fixture" and task.voice_profile_id is None)
+            or enabled_voice(db, row.workspace_id, task.voice_profile_id) is not None)
+
+
 def current_task_content(db, row, task, now) -> bool:
     if task.kind == "reply":
         return is_evidence_current(db, row, task.comment_id, now)
@@ -123,8 +144,8 @@ def prepare_sentence(db, row, now, media, fixture_audio, *, busy):
         row.narration_next_at = None
 
     settings = db.get(WorkspaceSettings, row.workspace_id)
-    voice = db.get(VoiceProfile, settings.voice_profile_id) if settings and settings.voice_profile_id else None
-    if not voice or not voice.enabled or voice.workspace_id != row.workspace_id:
+    voice = enabled_voice(db, row.workspace_id, settings.voice_profile_id) if settings else None
+    if voice is None:
         disable_narration(db, row)
         return None
     origin = CommentEvent(id=new_id(), session_id=row.id, source=NARRATION_ORIGIN, received_at=now,

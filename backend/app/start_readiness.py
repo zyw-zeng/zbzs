@@ -10,8 +10,8 @@ from sqlalchemy.orm import Session
 
 from .contracts import ApiError, success
 from .db import utc_now
-from .models import Installation, Room, VoiceProfile, WorkspaceSettings, get_active_room_grant
-from .narration_runtime import published_script
+from .models import Installation, Room, get_active_room_grant
+from .narration_runtime import default_voice_is_enabled, published_script
 from .runtime import Android, Db, stamp
 from .runtime_contracts import SIGNAL_TIMEOUT
 from .runtime_models import DeviceSignal
@@ -49,17 +49,6 @@ def device_check(db: Session, actor: Principal, mode: StartMode, device_id: str 
     if usb_ready is None:
         return "offline"
     return "usb_ready" if usb_ready else "usb_unready"
-
-
-def default_voice_is_enabled(db: Session, workspace_id: str) -> bool:
-    return db.scalar(
-        select(VoiceProfile.id)
-        .join(WorkspaceSettings, and_(
-            WorkspaceSettings.voice_profile_id == VoiceProfile.id,
-            WorkspaceSettings.workspace_id == VoiceProfile.workspace_id,
-        ))
-        .where(VoiceProfile.workspace_id == workspace_id, VoiceProfile.enabled.is_(True))
-    ) is not None
 
 
 @start_readiness_router.get("/app/rooms/{room_id}/start-readiness")

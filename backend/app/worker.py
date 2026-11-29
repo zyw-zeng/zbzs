@@ -22,9 +22,9 @@ from .config import (
 )
 from .db import as_utc, create_engine_for, reserve_sqlite_writer, utc_now
 from .faq_audio import FaqAudioKey, read_faq_audio
-from .models import AuthSession, Entitlement, Installation, VoiceProfile, WorkspaceSettings
+from .models import AuthSession, Entitlement, Installation, WorkspaceSettings
 from .narration_audio import NarrationAudioKey, read_narration_audio
-from .narration_runtime import MAX_NARRATION_MS, NARRATION_ORIGIN, current_task_content, disable_narration
+from .narration_runtime import MAX_NARRATION_MS, NARRATION_ORIGIN, current_task_content, disable_narration, enabled_voice
 from .reply_decisions import ReplyDecision, current_product_evidence, determine_reply, model_question
 from .runtime import (SIGNAL_TIMEOUT, expire_active, faq_revision, id_value, incident, invalidate, lease_deadline,
                       media_directory, reply_deadline, reply_queue_blocked, room_grant)
@@ -177,8 +177,8 @@ def apply_reply(db, row, result, reply, now):
         result.decision = "handoff"
         return
     settings = db.get(WorkspaceSettings, row.workspace_id)
-    voice = db.get(VoiceProfile, settings.voice_profile_id) if settings and settings.voice_profile_id else None
-    if not voice or not voice.enabled or voice.workspace_id != row.workspace_id:
+    voice = enabled_voice(db, row.workspace_id, settings.voice_profile_id) if settings else None
+    if voice is None:
         result.decision = "voice_unavailable"
         ReplyDecision("ignore", "voice_unavailable", evidence=reply.evidence).record(result)
         return
@@ -380,6 +380,7 @@ class Generation:
     expires_at: datetime
     kind: str
     workspace_id: str
+    voice_revision: int = 1
     faq_audio_key: FaqAudioKey | None = None
     narration_audio_key: NarrationAudioKey | None = None
 
@@ -400,7 +401,8 @@ def _faq_audio_key(db, row, task, voice) -> FaqAudioKey | None:
             or type(epoch) is not int or epoch < 0 or not isinstance(faq_id, str) or not faq_id):
         return None
     return FaqAudioKey(faq_id=faq_id, workspace_id=row.workspace_id, revision=revision, publication_epoch=epoch,
-                       voice_profile_id=voice.id, provider_voice_id=voice.provider_voice_id, text=task.answer)
+                       voice_profile_id=voice.id, provider_voice_id=voice.provider_voice_id, text=task.answer,
+                       voice_revision=voice.availability_revision)
 
 
 def _narration_audio_key(db, row, task, voice) -> NarrationAudioKey | None:
@@ -420,7 +422,7 @@ def _narration_audio_key(db, row, task, voice) -> NarrationAudioKey | None:
         return None
     return NarrationAudioKey(script_id=script_id, workspace_id=row.workspace_id, publication=publication,
                              position=position, voice_profile_id=voice.id, provider_voice_id=voice.provider_voice_id,
-                             text=task.answer)
+                             text=task.answer, voice_revision=voice.availability_revision)
 
 
 def _generation_ready(now: datetime, kind: str | None):
@@ -469,8 +471,8 @@ def claim_generation(sessions, kind=None):
         if not current_task_content(db, row, task, now):
             task.status = "stopped"
             return None
-        voice = db.get(VoiceProfile, task.voice_profile_id) if task.voice_profile_id else None
-        if not voice or not voice.enabled or voice.workspace_id != row.workspace_id:
+        voice = enabled_voice(db, row.workspace_id, task.voice_profile_id)
+        if voice is None:
             if task.kind == "narration":
                 disable_narration(db, row)
             task.status = "failed"
@@ -482,6 +484,7 @@ def claim_generation(sessions, kind=None):
         task.generation_expires_at = min(as_utc(task.expires_at), now + GENERATION_LEASE)
         return Generation(task.id, row.id, task.generation_worker, task.answer, voice.provider_voice_id,
                           as_utc(task.generation_expires_at), task.kind, row.workspace_id,
+                          voice_revision=voice.availability_revision,
                           faq_audio_key=_faq_audio_key(db, row, task, voice),
                           narration_audio_key=_narration_audio_key(db, row, task, voice))
 
@@ -505,6 +508,10 @@ def finish_generation(sessions, generation, media, *, audio=None, error=None):
             task.status = "expired"
             return
         if not current_task_content(db, row, task, now):
+            task.status = "stopped"
+            return
+        voice = enabled_voice(db, row.workspace_id, task.voice_profile_id)
+        if voice is None or voice.availability_revision != generation.voice_revision:
             task.status = "stopped"
             return
         if generation.expires_at <= now or task.generation_expires_at is None or as_utc(task.generation_expires_at) <= now:
@@ -545,7 +552,8 @@ async def synthesize(sessions, tts, media: Path, kind: str):
             continue
         narration_key = generation.narration_audio_key
         persistent_key = generation.faq_audio_key if kind == "reply" else narration_key
-        cache_key = (generation.workspace_id, generation.provider_voice_id, generation.text, narration_key)
+        cache_key = (generation.workspace_id, generation.provider_voice_id, generation.voice_revision,
+                     generation.text, narration_key)
         try:
             audio = cache.get(cache_key)
             if audio is None and cache_profile and persistent_key and generation.expires_at > utc_now():

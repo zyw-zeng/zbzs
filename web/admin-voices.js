@@ -29,10 +29,11 @@ export function adminVoicesPanel(api, accountPath, refreshAudit) {
   let failedCursor;
 
   function draw() {
-    listing.replaceChildren(rows.size ? table(['显示名称', 'MiniMax 音色 ID', '状态'], Array.from(rows.values(), (item) => [
+    listing.replaceChildren(rows.size ? table(['显示名称', 'MiniMax 音色 ID', '状态', '操作'], Array.from(rows.values(), (item) => [
       el('div', {}, item.label, item.is_default && el('div', { class: 'muted small' }, '默认音色')),
       el('code', { class: 'decision-text' }, item.provider_voice_id),
       item.enabled ? pill('active', '已启用') : pill('disabled', '已停用'),
+      item.etag ? button(item.enabled ? '停用音色' : '恢复音色', () => openStateEditor(item), item.enabled ? 'btn-small btn-danger' : 'btn-small') : null,
     ])) : empty('该商户暂无录入的音色。'));
     footer.hidden = !nextCursor;
   }
@@ -66,6 +67,16 @@ export function adminVoicesPanel(api, accountPath, refreshAudit) {
     }
   }
 
+  async function applyChange(item, form, text) {
+    if (!element.isConnected) return;
+    if (form.closest('dialog')?.open) closeDialog();
+    rows.set(item.id, item);
+    draw();
+    savedNotice.textContent = text;
+    feedbackArea.hidden = false;
+    await Promise.all([load(undefined, item), refreshAudit()]);
+  }
+
   function openEditor() {
     if (!element.isConnected) return;
     const provider = el('input', { name: 'provider_voice_id', required: true, autocomplete: 'off', spellcheck: 'false' });
@@ -89,16 +100,59 @@ export function adminVoicesPanel(api, accountPath, refreshAudit) {
           if (failure.code === 'voice_profile_already_exists') throw new Error('该商户已录入此 MiniMax 音色 ID，请核对后重试。');
           throw failure;
         }
-        if (!element.isConnected) return;
-        if (form.closest('dialog')?.open) closeDialog();
-        rows.set(item.id, item);
-        draw();
-        savedNotice.textContent = `已录入「${item.label}」。商户可在直播配置中选择。`;
-        feedbackArea.hidden = false;
-        await Promise.all([load(undefined, item), refreshAudit()]);
+        await applyChange(item, form, `已录入「${item.label}」。商户可在直播配置中选择。`);
       });
     });
     showDialog('录入音色', form);
+  }
+
+  function openStateEditor(initial) {
+    if (!element.isConnected) return;
+    let item = initial;
+    const enabled = !item.enabled;
+    const title = enabled ? '恢复音色' : '停用音色';
+    const detail = notice('');
+    const reason = el('textarea', { name: 'reason', rows: 3, required: true });
+    const submit = el('button', { type: 'submit', class: `btn ${enabled ? 'btn-primary' : 'btn-danger'}` }, enabled ? '确认恢复' : '确认停用');
+    const formError = errorArea();
+    const form = el('form', { class: 'form' }, el('strong', {}, item.label), detail, field('操作原因', reason), formError,
+      el('div', { class: 'actions' }, button('关闭', closeDialog), submit));
+    const writeKeys = new Map();
+    function describe() {
+      detail.textContent = enabled
+        ? '恢复后商户可选择此音色并保存为默认。已暂停的场次仍需在 Android 手动恢复。'
+        : `停用后，使用此音色的值守场次将暂停。${item.is_default ? '此音色是当前默认，默认选择将清空。' : '若此音色已被设为默认，默认选择也会清空。'}`;
+    }
+    describe();
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      if (item.enabled === enabled) return;
+      run(submit, formError, async () => {
+        const text = reason.value.trim();
+        if (!text || Array.from(text).length > 250) throw new Error('操作原因须填写 1 至 250 个字符。');
+        const body = { enabled, reason: text };
+        const fingerprint = JSON.stringify([item.etag, body]);
+        if (!writeKeys.has(fingerprint)) writeKeys.set(fingerprint, idempotencyKey());
+        try {
+          const { data } = await api(`${path}/${encodeURIComponent(item.id)}`, {
+            method: 'PATCH', body, headers: { 'If-Match': item.etag, 'Idempotency-Key': writeKeys.get(fingerprint) },
+          });
+          await applyChange(data, form, enabled ? `已恢复「${data.label}」。` : `已停用「${data.label}」。`);
+        } catch (failure) {
+          if (failure.code === 'idempotency_conflict') writeKeys.delete(fingerprint);
+          const current = failure.details?.current;
+          if (failure.code !== 'voice_profile_version_conflict' || current?.id !== item.id || !current.etag) throw failure;
+          if (!element.isConnected || !form.closest('dialog')?.open) return;
+          item = current;
+          rows.set(item.id, item);
+          draw();
+          describe();
+          submit.hidden = item.enabled === enabled;
+          throw new Error(submit.hidden ? '另一端已完成此操作，列表已更新。' : '音色状态已更新。操作原因已保留，请核对当前状态后再次确认。');
+        }
+      });
+    });
+    showDialog(title, form);
   }
 
   return { element, load };

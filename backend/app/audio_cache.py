@@ -13,7 +13,11 @@ from .adapters.minimax import AUDIO_CHANNELS, MAX_FRAMES, SAMPLE_RATE, SAMPLE_WI
 def audio_fingerprint(key, profile: str) -> str | None:
     if not isinstance(profile, str) or not re.fullmatch(r"[0-9a-f]{64}", profile):
         return None
-    payload = json.dumps([profile, asdict(key)], sort_keys=True, separators=(",", ":"))
+    identity = asdict(key)
+    if identity.get("voice_revision") == 1:
+        # Existing audio remains usable until this voice changes availability.
+        del identity["voice_revision"]
+    payload = json.dumps([profile, identity], sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 

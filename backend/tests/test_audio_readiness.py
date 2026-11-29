@@ -95,6 +95,22 @@ def test_room_reports_current_prepared_audio_without_sending_or_loading_wav(real
     assert statements
     assert all("faq_audio.wav" not in statement and "narration_audio.wav" not in statement for statement in statements)
 
+    voice_list = f"/admin/users/{owner['id']}/voice-profiles"
+    original, = data(send(client, "GET", voice_list, admin))["items"]
+    voice_path = f"{voice_list}/{original['id']}"
+    disabled = data(send(client, "PATCH", voice_path, admin,
+                         {"enabled": False, "reason": "验证已准备的音频暂停使用"}, etag=original["etag"]))
+    assert audio_readiness(path, client, web)["status"] == "voice_unavailable"
+    data(send(client, "PATCH", voice_path, admin, {"enabled": True, "reason": "试点音色获准恢复"},
+              etag=disabled["etag"]))
+    settings = send(client, "GET", "/settings", web)
+    assert data(settings)["voice_profile_id"] is None
+    data(send(client, "PATCH", "/settings", web, {"voice_profile_id": original["id"]}, etag=settings.headers["ETag"]))
+    counts(faq=(1, 0), narration=(2, 0))
+    assert prewarm_faq(prepare, settings=state.settings, tts=speech) == 0
+    assert prewarm_narration(prepare, settings=state.settings, tts=speech) == 0
+    counts(faq=(1, 1), narration=(2, 2))
+
     faq_edit = send(client, "PATCH", faq, web, {"answer": "折叠后收纳。"}, etag=published.headers["ETag"])
     data(faq_edit)
     narration_edit = send(client, "PATCH", narration, android, {"interval_seconds": 30},

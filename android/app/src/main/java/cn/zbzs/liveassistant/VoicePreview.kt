@@ -12,6 +12,18 @@ private val sha256Hex = Regex("[0-9a-f]{64}")
 
 internal data class VoicePreviewAudio(val pcm: Pcm, val fixture: Boolean)
 
+internal data class VoicePickerDisplay(val savedLabel: String, val selectedId: String)
+
+internal fun voicePickerDisplay(savedId: String, available: Map<String, String>, selectedId: String,
+                                previousDefaultId: String): VoicePickerDisplay {
+    val savedLabel = if (savedId.isEmpty()) "默认音色  尚未设置"
+        else available[savedId]?.let { "默认音色  $it" } ?: "已保存的默认音色不可用"
+    val retainedSelection = selectedId.takeIf {
+        it in available && (it != previousDefaultId || savedId == previousDefaultId)
+    }
+    return VoicePickerDisplay(savedLabel, retainedSelection ?: savedId.takeIf(available::containsKey).orEmpty())
+}
+
 internal fun decodeVoicePreview(selectedVoice: String, voice: String, format: String, source: String,
                                 durationMs: Int, sha256: String, base64: String): VoicePreviewAudio {
     if (selectedVoice.isEmpty() || voice != selectedVoice || format != "audio/wav" ||

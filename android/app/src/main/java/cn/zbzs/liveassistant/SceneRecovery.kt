@@ -45,6 +45,7 @@ internal data class SceneRecoveryGuidance(val reason: String, val check: String)
 private const val CHECK_SOURCE = "在抖音核对所选房间的直播状态，请管理员检查评论源连接。"
 private const val CHECK_DEVICE = "在设备页连接设备通道并验证 USB 回送，再检查开播条件。"
 private const val CHECK_AUTHORIZATION = "请管理员核对商户有效期、所选房间的授权及当前模式。"
+internal const val CHECK_DEFAULT_VOICE = "先在「我的」同步配置，再在「回复」选择并保存可用的默认音色。"
 
 private val sceneRecoveryReasons = mapOf(
     "user_paused" to SceneRecoveryGuidance("操作员暂停助播", "确认可以继续助播后，打开开播检查，再手动恢复。"),
@@ -77,6 +78,7 @@ private val sceneRecoveryReasons = mapOf(
     "faq_withdrawn" to SceneRecoveryGuidance("播报中的常用回复已撤回或变更", "在回复页的「共享问答」核对已发布版本，再检查开播条件。"),
     "model_reply_invalidated" to SceneRecoveryGuidance("模型回复的授权或依据已变化", "核对模型辅助模式、房间授权及已发布的回复依据。"),
     "product_fact_changed" to SceneRecoveryGuidance("播报中的商品事实已撤回或变更", "在回复页的「商品事实」核对已发布版本，再检查开播条件。"),
+    "voice_disabled" to SceneRecoveryGuidance("本场使用的音色已停用", "$CHECK_DEFAULT_VOICE 完成开播检查后手动恢复。"),
 )
 
 internal fun sceneRecoveryGuidance(status: String, reasonCode: String): SceneRecoveryGuidance? {

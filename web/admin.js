@@ -161,6 +161,7 @@ const auditLabels = {
   create_user: '开户', change_validity: '修改有效期', disable: '停用', reactivate: '恢复',
   'reset-password': '重置密码', reset_password: '重置密码',
   operator_provision_room: '录入房间授权', operator_revoke_room: '撤销房间授权', operator_provision_voice: '录入音色',
+  operator_disable_voice: '停用音色', operator_enable_voice: '恢复音色',
   merchant_revoke_installation: '停用 Android 设备',
   session_device_transferred: '同场更换 Android 设备',
 };

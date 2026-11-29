@@ -30,8 +30,8 @@ def test_admin_records_approved_voice_without_changing_default(client, monkeypat
 
     created = call(client, "POST", path, admin, headers, json=payload)
     voice = data(created, 201)
-    assert set(voice) == {"id", "provider_voice_id", "label", "enabled", "is_default"}
-    assert voice == {**payload, "id": voice["id"], "enabled": True, "is_default": False}
+    assert voice == {**payload, "id": voice["id"], "enabled": True, "is_default": False,
+                     "etag": f'"voice-profile-{voice["id"]}-1"'}
     assert created.headers["Cache-Control"] == "private, no-store"
     replay = call(client, "POST", path, admin, headers, json=payload)
     assert data(replay, 201) == voice and replay.headers["Idempotency-Replayed"] == "true"
@@ -72,3 +72,53 @@ def test_admin_records_approved_voice_without_changing_default(client, monkeypat
 
     other_voice = data(call(client, "POST", other_path, admin, headers, json=payload), 201)
     assert other_voice["id"] != voice["id"]
+
+
+def test_admin_voice_availability_clears_default_and_requires_current_version(client):
+    admin = login(client, "test_admin", "Test-only-pass-123")["access_token"]
+    _, _, owner = onboard(client, admin, "voice-state-owner")
+    _, _, other = onboard(client, admin, "voice-state-other")
+    merchant = login(client, owner["username"], owner["initial_password"])["access_token"]
+    path = f"/admin/users/{owner['id']}/voice-profiles"
+    voice, = data(call(client, "GET", path, admin))["items"]
+    assert voice["enabled"] and voice["is_default"]
+    endpoint = f"{path}/{voice['id']}"
+    before = call(client, "GET", "/settings", merchant)
+    disable = {"enabled": False, "reason": "试点音色授权到期"}
+    headers = {"If-Match": voice["etag"], "Idempotency-Key": "disable-voice"}
+    assert call(client, "PATCH", endpoint, merchant, headers, json=disable).status_code == 403
+    assert call(client, "PATCH", endpoint, admin, {"Idempotency-Key": "no-version"}, json=disable).status_code == 428
+    assert call(client, "PATCH", endpoint, admin, {"If-Match": voice["etag"]}, json=disable).status_code == 428
+    assert call(client, "PATCH", endpoint, admin, headers, json={**disable, "reason": " "}).status_code == 422
+    wrong_owner = f"/admin/users/{other['id']}/voice-profiles/{voice['id']}"
+    assert call(client, "PATCH", wrong_owner, admin, headers, json=disable).status_code == 404
+
+    disabled = data(call(client, "PATCH", endpoint, admin, headers, json=disable))
+    assert not disabled["enabled"] and not disabled["is_default"] and disabled["etag"] != voice["etag"]
+    replay = call(client, "PATCH", endpoint, admin, headers, json=disable)
+    assert data(replay) == disabled and replay.headers["Idempotency-Replayed"] == "true"
+    settings = call(client, "GET", "/settings", merchant)
+    assert data(settings)["voice_profile_id"] is None
+    assert data(settings)["revision"] == data(before)["revision"] + 1
+    assert not data(call(client, "GET", "/voice-profiles", merchant))["items"]
+    assert call(client, "PATCH", "/settings", merchant, {"If-Match": before.headers["ETag"]},
+                json={"voice_profile_id": voice["id"]}).status_code == 412
+    assert call(client, "PATCH", "/settings", merchant, {"If-Match": settings.headers["ETag"]},
+                json={"voice_profile_id": voice["id"]}).status_code == 422
+
+    enable = {"enabled": True, "reason": "已重新取得试点音色授权"}
+    conflict = call(client, "PATCH", endpoint, admin, {**headers, "Idempotency-Key": "stale-voice"}, json=enable)
+    assert conflict.status_code == 412 and conflict.json()["error"]["details"]["current"] == disabled
+    restored = data(call(client, "PATCH", endpoint, admin, {
+        "If-Match": disabled["etag"], "Idempotency-Key": "restore-voice",
+    }, json=enable))
+    assert restored["enabled"] and not restored["is_default"]
+    assert restored["etag"] not in (voice["etag"], disabled["etag"])
+    assert data(call(client, "GET", "/settings", merchant)) == data(settings)
+    assert data(call(client, "GET", "/voice-profiles", merchant))["items"] == [{"id": voice["id"], "label": voice["label"]}]
+    events = data(call(client, "GET", f"/admin/users/{owner['id']}/audit", admin))["items"]
+    changes = {event["action"]: event for event in events if event["action"] in {"operator_enable_voice", "operator_disable_voice"}}
+    assert len(events) == 3  # Account creation and two real changes, including no replay audit.
+    assert changes["operator_disable_voice"]["reason"] == disable["reason"]
+    assert changes["operator_disable_voice"]["changes"]["default_cleared"] is True
+    assert changes["operator_enable_voice"]["reason"] == enable["reason"]

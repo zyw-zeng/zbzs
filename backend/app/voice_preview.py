@@ -47,6 +47,7 @@ class PreviewAudioKey:
     voice_profile_id: str
     provider_voice_id: str
     text: str = PREVIEW_TEXT
+    voice_revision: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,7 +83,8 @@ def read_or_reserve(request: Request, voice_id: str, *, fixture: bool) -> AudioR
             return AudioResult(fixture_audio(), 350)
 
         provider = MiniMaxTTS.from_env()
-        key = PreviewAudioKey(voice.workspace_id, voice.id, voice.provider_voice_id)
+        key = PreviewAudioKey(voice.workspace_id, voice.id, voice.provider_voice_id,
+                              voice_revision=voice.availability_revision)
         cache_key = audio_fingerprint(key, provider.cache_profile)
         if cache_key is not None:
             cached = db.execute(select(VoicePreview.wav, VoicePreview.duration_ms, VoicePreview.sha256).where(
@@ -119,7 +121,9 @@ def save_preview(request: Request, attempt: PreviewAttempt, audio: AudioResult, 
     with request.app.state.session_factory.begin() as db:
         reserve_sqlite_writer(db)
         voice = scoped_voice(db, request, attempt.key.voice_profile_id, lock_scope=True)
-        if (voice.workspace_id, voice.provider_voice_id) != (attempt.key.workspace_id, attempt.key.provider_voice_id):
+        if (voice.workspace_id, voice.provider_voice_id, voice.availability_revision) != (
+            attempt.key.workspace_id, attempt.key.provider_voice_id, attempt.key.voice_revision,
+        ):
             raise ApiError(404, "voice_profile_not_found", "未找到可用音色。")
         record = db.get(VoicePreview, voice.id)
         if record is None or record.attempt_id != attempt.attempt_id:

@@ -20,7 +20,7 @@ def published_keys(db, workspace_id, room_id, voice, *, target=None):
         positions = (target.position,)
     for position in positions:
         yield NarrationAudioKey(version.script_id, workspace_id, publication, position,
-                                voice.id, voice.provider_voice_id, version.lines[position])
+                                voice.id, voice.provider_voice_id, version.lines[position], voice.availability_revision)
 
 
 COMMAND = PrewarmCommand("prewarm_narration", "为授权房间预生成已发布的讲解短句。", published_keys,

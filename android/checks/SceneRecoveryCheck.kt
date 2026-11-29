@@ -9,6 +9,9 @@ fun main() {
     check("USB" in usb.reason && "设备页" in usb.check)
     val transfer = checkNotNull(sceneRecoveryGuidance("paused", "device_transferred"))
     check("本机" in transfer.reason && "保护期" in transfer.check)
+    val voiceDisabled = checkNotNull(sceneRecoveryGuidance("paused", "voice_disabled"))
+    check("停用" in voiceDisabled.reason && "同步配置" in voiceDisabled.check &&
+        "保存" in voiceDisabled.check && "开播检查" in voiceDisabled.check && "手动恢复" in voiceDisabled.check)
     val ended = checkNotNull(sceneRecoveryGuidance("ended", "user_stopped"))
     check("发起结束助播" in ended.reason && "新的助播场次" in ended.check)
     check(sceneRecoveryGuidance("stopping", "user_stopped") == ended)

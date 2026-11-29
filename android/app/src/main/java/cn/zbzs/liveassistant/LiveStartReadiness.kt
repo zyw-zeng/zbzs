@@ -50,7 +50,7 @@ private val startChecks = mapOf(
     ),
     "voice" to mapOf(
         "ready" to "默认音色 · 已启用",
-        "missing" to "默认音色 · 不可用，请检查共享配置。",
+        "missing" to "默认音色 · 不可用。$CHECK_DEFAULT_VOICE",
         "not_required" to "",
     ),
     "device" to mapOf(

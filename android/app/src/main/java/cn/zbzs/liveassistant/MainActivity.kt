@@ -119,6 +119,7 @@ class MainActivity : Activity() {
     @Volatile private var voicePreview: VoicePreviewRequest? = null
     private var voicePreviewRoute: AudioDeviceCallback? = null
     private var selectedPreviewVoice = ""
+    private var previousDefaultVoice = ""
     private var voicePreviewMessage = ""
     private var voicePreviewStatus: TextView? = null
     private var voicePreviewButton: Button? = null
@@ -666,31 +667,36 @@ class MainActivity : Activity() {
         modelModeCard(page)
         page.card().apply {
             heading("当前音色", 18)
-            val choices = voices
+            val choices = voices.filter { it.text("id").isNotEmpty() }
+            val saved = config?.data?.text("voice_profile_id").orEmpty()
+            val labels = choices.associate { it.text("id") to it.text("label").ifEmpty { it.text("name") } }
+            val display = voicePickerDisplay(saved, labels, selectedPreviewVoice, previousDefaultVoice)
+            previousDefaultVoice = saved
+            choosePreviewVoice(display.selectedId)
+            description(display.savedLabel)
             if (choices.isEmpty()) {
                 cancelVoicePreview()
-                description("没有可用的音色")
+                description("没有可用的音色。请在「我的」同步配置，仍无可用音色时联系管理员。")
             } else {
-                val saved = config?.data?.text("voice_profile_id")
-                val labels = choices.map { it.text("label").ifEmpty { it.text("name") } }
-                val savedIndex = choices.indexOfFirst { it.text("id") == saved }
-                description("已保存音色  ${labels.getOrNull(savedIndex) ?: "尚未设置"}")
-                val selected = choices.indexOfFirst { it.text("id") == selectedPreviewVoice }.takeIf { it >= 0 }
-                    ?: savedIndex.coerceAtLeast(0)
-                choosePreviewVoice(choices[selected].text("id"))
-                val picker = selector(labels, selected)
-                fun pickedVoice() = choices.getOrNull(picker.selectedItemPosition)?.text("id").orEmpty()
-                picker.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-                    override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                        if (picker.isAttachedToWindow) choosePreviewVoice(pickedVoice())
-                    }
-
-                    override fun onNothingSelected(parent: AdapterView<*>?) = Unit
-                }
-                action("保存音色") {
+                val scope = api.loginScope
+                val selected = choices.indexOfFirst { it.text("id") == display.selectedId } + 1
+                val picker = selector(listOf("选择可用音色") + labels.values, selected)
+                fun pickedVoice() = if (scope == null || !api.isCurrent(scope) || currentPage != "回复" ||
+                    !picker.isAttachedToWindow) "" else choices.getOrNull(picker.selectedItemPosition - 1)?.text("id").orEmpty()
+                val save = action("保存音色") {
                     val id = pickedVoice().ifEmpty { return@action }
                     cancelVoicePreview("已停止试听。")
                     updateSettings("voice_profile_id", id)
+                }.apply { isEnabled = !busy && display.selectedId.isNotEmpty() }
+                picker.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                    override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                        if (!picker.isAttachedToWindow || scope == null || !api.isCurrent(scope)) return
+                        val voiceId = pickedVoice()
+                        choosePreviewVoice(voiceId)
+                        save.isEnabled = !busy && voiceId.isNotEmpty()
+                    }
+
+                    override fun onNothingSelected(parent: AdapterView<*>?) = Unit
                 }
                 description("开播前可通过 USB 试听所选音色。请先确认抖音或录音程序当前未采集此设备。")
                 voicePreviewButton = action("用 USB 试听音色", false) {
@@ -1340,13 +1346,13 @@ class MainActivity : Activity() {
         faqs = loadedFaqs
     }
 
-    private fun collection(path: String): List<JSONObject> {
+    private fun collection(path: String, scope: LoginScope? = null): List<JSONObject> {
         val items = mutableListOf<JSONObject>()
         var cursor = ""
         do {
             val requestPath = if (cursor.isEmpty()) path else
                 "$path${if ('?' in path) "&" else "?"}cursor=${URLEncoder.encode(cursor, "UTF-8")}"
-            val data = api.call("GET", requestPath).data
+            val data = api.call("GET", requestPath, expectedScope = scope).data
             val list = data.optJSONArray("items") ?: throw IOException("服务端列表响应格式有误")
             items += (0 until list.length()).mapNotNull(list::optJSONObject)
             val next = data.text("next_cursor")
@@ -1357,6 +1363,7 @@ class MainActivity : Activity() {
     }
 
     private fun updateSettings(key: String, value: String) {
+        val scope = api.loginScope ?: return
         val etag = config?.etag
         if (etag == null) {
             failure = "当前未读取共享配置版本，请先刷新。"
@@ -1365,15 +1372,30 @@ class MainActivity : Activity() {
         }
         submit({
             try {
-                api.call("PATCH", "settings", json(key to value), etag = etag)
+                api.call("PATCH", "settings", json(key to value), etag = etag, expectedScope = scope)
             } catch (error: ApiError) {
+                val voiceUnavailable = error.status == 422 && error.code == "voice_unavailable"
+                if (key == "voice_profile_id" && (voiceUnavailable || error.status == 412)) {
+                    val refreshed = try {
+                        api.call("GET", "settings", expectedScope = scope) to collection("voice-profiles", scope)
+                    } catch (refreshError: IOException) {
+                        if (refreshError is ApiError && (refreshError.status == 401 ||
+                                refreshError.status == 403 && !api.hasCredentials)) throw refreshError
+                        null
+                    }
+                    throw VoiceSettingsConflict(scope, value.takeIf { voiceUnavailable }, refreshed)
+                }
                 if (error.status == 412) {
-                    config = api.call("GET", "settings")
+                    config = api.call("GET", "settings", expectedScope = scope)
                     if (key == "reply_model_mode") throw ModelModeConflict()
                 }
                 throw error
             }
         }) {
+            if (!api.isCurrent(scope)) {
+                render()
+                return@submit
+            }
             config = it
             if (key == "reply_model_mode") pendingModelMode = null
             notice = "共享配置已保存"
@@ -2763,6 +2785,26 @@ class MainActivity : Activity() {
             }
             acceptSession(error.latest)
             currentActionKey = null
+            if (error.code == "voice_unavailable") {
+                failure = "默认音色不可用。$CHECK_DEFAULT_VOICE"
+                return
+            }
+        }
+        if (error is VoiceSettingsConflict) {
+            if (!api.isCurrent(error.scope)) return
+            error.refreshed?.let { (settings, available) ->
+                config = settings
+                voices = available
+            }
+            error.rejectedVoiceId?.let { id ->
+                if (error.refreshed == null) voices = voices.filterNot { it.text("id") == id }
+                if (selectedPreviewVoice == id) choosePreviewVoice("")
+            }
+            val reason = if (error.rejectedVoiceId == null) "共享配置已更新，本次音色尚未保存。" else "所选音色已不可用。"
+            val next = if (error.refreshed == null) "暂时无法刷新。请在「我的」同步配置后再试。"
+                else "已刷新音色，请重新选择可用音色并保存。"
+            failure = "$reason$next"
+            return
         }
         if (error is ApiError && error.status in listOf(401, 403) && (!api.hasCredentials || error.status == 401)) {
             PlaybackService.stop(this)
@@ -2794,6 +2836,7 @@ class MainActivity : Activity() {
     private fun signOut() {
         cancelVoicePreview()
         selectedPreviewVoice = ""
+        previousDefaultVoice = ""
         voicePreviewMessage = ""
         diagnosticDialog?.dismiss()
         audioReadinessDialog?.dismiss()
@@ -2966,6 +3009,8 @@ class MainActivity : Activity() {
     private class FactConflict : IOException()
     private class NarrationConflict : IOException()
     private class ModelModeConflict : IOException()
+    private class VoiceSettingsConflict(val scope: LoginScope, val rejectedVoiceId: String?,
+                                        val refreshed: Pair<ApiReply, List<JSONObject>>?) : IOException()
 
     companion object {
         private const val ACTIVATION_OUTCOME_UNKNOWN = "启动或恢复结果待核对。请查看场次状态后再操作。"

@@ -22,10 +22,13 @@ from .db import get_db
 from .models import (
     AuditEvent, Installation, Room, RoomGrant, User, Workspace, WorkspaceSettings, active_room_grant_filter, get_active_room_grant,
 )
-from .narration_runtime import NARRATION_ORIGIN, current_task_content, disable_narration, enable_narration, narration_current
+from .narration_runtime import (
+    NARRATION_ORIGIN, current_task_content, default_voice_is_enabled, disable_narration, enable_narration, enabled_voice,
+    narration_current, task_voice_available,
+)
 from .playback_snapshot import playback_snapshot
 from .reply_decisions import ReplyDecision, determine_reply
-from .runtime_contracts import DEVICE_TRANSFER_EVENT, OPEN_TASKS, SIGNAL_TIMEOUT, safe_status_reason_code, utc
+from .runtime_contracts import DEVICE_TRANSFER_EVENT, OPEN_TASKS, SIGNAL_TIMEOUT, VOICE_DISABLED, safe_status_reason_code, utc
 from .runtime_models import CommentEvent, DeviceSignal, LiveIncident, LiveSession, PlaybackTask, RuntimeRequest
 from .runtime_source_config import SourceConfig
 from .security import Principal, authenticate_token, get_principal, require_android, require_device, require_merchant
@@ -157,6 +160,24 @@ def invalidate(db: Session, row: LiveSession, next_status: str, *, reason: str, 
     db.execute(update(CommentEvent).where(
         CommentEvent.session_id == row.id, CommentEvent.decision.in_(("model_pending", "model_running")),
     ).values(decision="handoff", reply_action="handoff", reason_code="model_cancelled"))
+
+
+def pause_for_disabled_voice(db: Session, workspace_id: str, voice_id: str, *, was_default: bool) -> None:
+    # Recheck any open voice-bound task after taking its scene lock, including tasks queued by a concurrent worker.
+    rows = db.scalars(select(LiveSession).where(
+        LiveSession.workspace_id == workspace_id, LiveSession.mode == "attended",
+        LiveSession.status.in_(("starting", "active")),
+    ).order_by(LiveSession.id).with_for_update()).all()
+    now = datetime.now(UTC)
+    for row in rows:
+        if not was_default and not db.scalar(select(PlaybackTask.id).where(
+            PlaybackTask.session_id == row.id, PlaybackTask.generation == row.generation,
+            PlaybackTask.voice_profile_id == voice_id, PlaybackTask.status.in_(OPEN_TASKS),
+        ).limit(1)):
+            continue
+        invalidate(db, row, "paused", reason=VOICE_DISABLED)
+        disable_narration(db, row)
+        incident(db, row, VOICE_DISABLED, now)
 
 
 def transfer_protection_active(row: LiveSession, now: datetime) -> bool:
@@ -361,6 +382,11 @@ def control_session(session_id: str, payload: Control, request: Request, db: Db,
     operation = "session:" + session_id
     device = None
     if payload.action in {"start", "resume"}:
+        # Serialize with voice availability edits before taking any installation or scene lock.
+        db.scalar(select(User.id).where(User.id == actor.user_id).with_for_update(read=True, key_share=True))
+        db.scalar(select(Workspace.id).where(Workspace.id == actor.workspace_id).with_for_update(read=True))
+        db.expire_all()
+        actor = require_android(require_merchant(get_principal(request, db)))
         device_id = select(LiveSession.device_id).where(LiveSession.id == session_id).scalar_subquery()
         # Device revocation takes the installation lock before touching its scenes.
         device = lock_installation(db, actor, device_id)
@@ -398,6 +424,8 @@ def control_session(session_id: str, payload: Control, request: Request, db: Db,
         grant = room_grant(db, row, now)
         if not grant or row.mode == "attended" and not grant.allow_playback:
             raise ApiError(403, "room_authorization_required", "房间权限不允许当前模式。")
+        if row.source == "douyinlive" and row.mode == "attended" and not default_voice_is_enabled(db, row.workspace_id):
+            raise ApiError(409, "voice_unavailable", "请先为工作区选择已启用的默认音色。")
         if row.mode == "attended" and not device_route_ready(db, row.workspace_id, row.device_id, now):
             raise ApiError(409, "device_route_unavailable", "请在 Android 连接并确认 USB 音频路由。")
         stale = db.scalars(select(LiveSession).where(
@@ -513,7 +541,10 @@ def fixture_comment(session_id: str, payload: CommentText, request: Request, db:
     task = None
     if decision == "queued":
         settings = db.get(WorkspaceSettings, row.workspace_id)
-        if not reply_queue_blocked(db, row, event, reply, settings.voice_profile_id, now):
+        if settings.voice_profile_id and enabled_voice(db, row.workspace_id, settings.voice_profile_id) is None:
+            event.decision = "voice_unavailable"
+            ReplyDecision("ignore", "voice_unavailable", evidence=reply.evidence).record(event)
+        elif not reply_queue_blocked(db, row, event, reply, settings.voice_profile_id, now):
             audio = fixture_audio()
             task = PlaybackTask(
                 id=id_value(), session_id=row.id, comment_id=event.id, answer=reply.answer,
@@ -561,7 +592,7 @@ def device_media(media_id: str, task_id: str, request: Request, db: Db, device: 
             or task.delivery_device_id not in {None, device.installation_id}
             or task.status not in {"dispatched", "accepted", "playing"} or utc(task.expires_at) <= now):
         raise ApiError(404, "media_not_available", "音频不再可用。")
-    if not current_task_content(db, row, task, now):
+    if not task_voice_available(db, row, task) or not current_task_content(db, row, task, now):
         raise ApiError(404, "media_not_available", "音频不再可用。")
     path = request.app.state.runtime_media / f"{task.id}.wav"
     if not path.is_file():

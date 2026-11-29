@@ -59,6 +59,8 @@ $validUntil = '替换为有效期，格式 YYYY-MM-DD'
 
 在实例配置中填写 `ZBZS_MINIMAX_API_KEY`。管理员进入「用户管理 → 商户详情 → 商户音色」，点「录入音色」，填写已获准的 MiniMax 音色 ID 及商户可读的名称。录入后，商户在 Web 或 Android 试听并保存为工作区默认音色。录入和试听分别执行。 [MiniMax 语音接口](https://platform.minimax.cn/docs/api-reference/speech-t2a-http)
 
+管理员可在「商户音色」停用已经失去使用资格的音色。受影响的值守场次会暂停。若停用的是默认音色，共享默认值会清空。商户保存可用音色后，在 Android 重新执行开播检查并手动确认恢复。重新取得使用资格的音色可以恢复启用，商户可再将它选为默认。
+
 运维也可在同一实例使用命令行录入。
 
 ```powershell

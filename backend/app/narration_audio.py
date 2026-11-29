@@ -41,6 +41,7 @@ class NarrationAudioKey:
     voice_profile_id: str
     provider_voice_id: str = field(repr=False)
     text: str = field(repr=False)
+    voice_revision: int = 1
 
 
 def eligible_narration(key: NarrationAudioKey, *columns):
@@ -62,7 +63,7 @@ def eligible_narration(key: NarrationAudioKey, *columns):
         active_room_grant_filter(now), RoomGrant.allow_playback.is_(True), Room.platform == "douyin",
         Entitlement.disabled_at.is_(None), Entitlement.valid_until > now,
         VoiceProfile.id == key.voice_profile_id, VoiceProfile.provider_voice_id == key.provider_voice_id,
-        VoiceProfile.enabled.is_(True),
+        VoiceProfile.enabled.is_(True), VoiceProfile.availability_revision == key.voice_revision,
     )
 
 

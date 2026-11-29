@@ -2,11 +2,15 @@ import asyncio
 import base64
 import hashlib
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from threading import Event
 
+import pytest
+
 from app.adapters.minimax import AudioResult, MiniMaxTTS
-from app.models import VoiceProfile
+from app.db import utc_now
 from app.provision import main as provision
+from app.voice_preview import VoicePreview
 from test_audio_readiness import open_room
 from test_operations import admin_token
 from test_runtime import data, send
@@ -88,10 +92,11 @@ def test_voice_preview_uses_fixed_phrase_scopes_voice_and_reuses_wav_across_clie
     assert provider.calls == [(PREVIEW_TEXT, "female-shaonv")] * 2
 
 
-def test_voice_preview_does_not_hold_transaction_or_deliver_after_voice_disabled(real_source_client, monkeypatch):
+@pytest.mark.parametrize("restore_during_request", [False, True])
+def test_voice_preview_does_not_deliver_stale_synthesis(real_source_client, monkeypatch, restore_during_request):
     client = real_source_client
     admin = admin_token(client)
-    _, web, android, _ = open_room(client, admin, "preview-concurrent")
+    owner, web, android, _ = open_room(client, admin, "preview-concurrent")
     voice = voice_id(client, web)
     path = preview_path(voice)
     entered, complete = Event(), Event()
@@ -106,21 +111,36 @@ def test_voice_preview_does_not_hold_transaction_or_deliver_after_voice_disabled
     provider = HeldSpeech()
     monkeypatch.setattr(MiniMaxTTS, "from_env", lambda: provider)
     sessions = client.app.state.session_factory
+    listing = f"/admin/users/{owner['id']}/voice-profiles"
+    current, = data(send(client, "GET", listing, admin))["items"]
+
+    def availability(row, enabled):
+        return data(send(client, "PATCH", f"{listing}/{voice}", admin,
+                         {"enabled": enabled, "reason": "联调测试音色许可变更"}, etag=row["etag"]))
+
     with ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(send, client, "POST", path, web)
         try:
             assert entered.wait(4)
             repeated = pool.submit(send, client, "POST", path, android)
             error(repeated.result(timeout=4), 429, "voice_preview_cooldown")
-            with sessions.begin() as db:
-                db.get(VoiceProfile, voice).enabled = False
+            disabled = availability(current, False)
+            if restore_during_request:
+                availability(disabled, True)
         finally:
             complete.set()
         error(first.result(timeout=4), 404, "voice_profile_not_found")
+    if not restore_during_request:
+        availability(disabled, True)
     with sessions.begin() as db:
-        db.get(VoiceProfile, voice).enabled = True
+        record = db.get(VoicePreview, voice)
+        assert record.cache_key is None and record.wav is None
     error(send(client, "POST", path, web), 429, "voice_preview_cooldown")
     assert provider.calls == [(PREVIEW_TEXT, "female-shaonv")]
+    with sessions.begin() as db:
+        db.get(VoicePreview, voice).attempted_at = utc_now() - timedelta(seconds=16)
+    preview(send(client, "POST", path, web), voice, "provider")
+    assert provider.calls == [(PREVIEW_TEXT, "female-shaonv")] * 2
 
 
 def test_voice_preview_distinguishes_local_tone_and_rejects_bad_provider_audio(real_source_client, monkeypatch):

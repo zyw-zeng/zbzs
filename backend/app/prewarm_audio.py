@@ -55,7 +55,7 @@ def playback_scope(db, workspace_id, room_key, *, lock_entitlement=False):
                                               Room.platform == grant.platform, Room.room_key == room_key))
     if room_id is None:
         raise ProvisionError("工作区尚未添加目标房间。")
-    voice = db.execute(select(VoiceProfile.id, VoiceProfile.provider_voice_id).join(
+    voice = db.execute(select(VoiceProfile.id, VoiceProfile.provider_voice_id, VoiceProfile.availability_revision).join(
         WorkspaceSettings, WorkspaceSettings.voice_profile_id == VoiceProfile.id,
     ).where(WorkspaceSettings.workspace_id == workspace_id, VoiceProfile.workspace_id == workspace_id,
             VoiceProfile.enabled.is_(True))).one_or_none()

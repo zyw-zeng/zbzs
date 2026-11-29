@@ -106,6 +106,7 @@ class VoiceProfile(Base):
     label: Mapped[str] = mapped_column(String(100))
     provider_voice_id: Mapped[str] = mapped_column(String(100))
     enabled: Mapped[bool] = mapped_column(default=True)
+    availability_revision: Mapped[int] = mapped_column(default=1, server_default="1")
 
 
 class WorkspaceSettings(Base):

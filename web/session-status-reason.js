@@ -29,6 +29,7 @@ const labels = {
   model_reply_invalidated: '模型回复的授权或资料已变更',
   narration_changed: '播报使用的讲解稿已撤回或变更',
   product_fact_changed: '播报使用的商品资料已撤回或变更',
+  voice_disabled: '播报音色已停用',
 };
 const statusLabels = { paused: '暂停原因', stopping: '结束原因', ended: '结束原因', stopped: '结束原因',
   failed: '失败原因', interrupted: '中断原因' };
