@@ -1,12 +1,20 @@
 import json
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import Future, ThreadPoolExecutor, wait
+from datetime import timedelta
 from threading import Event
 from types import SimpleNamespace
 
 import httpx
 import pytest
 from sqlalchemy import event
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
+
+
+def completed_heartbeat_check(identity, state):
+    future = Future()
+    future.set_result((identity, state))
+    return future
 
 
 def test_launcher_passes_incomplete_profile_to_read_only_preflight(monkeypatch):
@@ -254,7 +262,7 @@ def test_running_launcher_recovers_only_worker_and_backs_off_until_it_is_healthy
     monkeypatch.setattr(launch, "spawn", spawn)
     monkeypatch.setattr(launch, "wait_ready", wait_ready)
     monkeypatch.setattr(launch, "create_engine_for", lambda _settings: SimpleNamespace(dispose=lambda: None))
-    monkeypatch.setattr(launch, "worker_is_ready", lambda _engine, _identity: True)
+    monkeypatch.setattr(launch, "start_worker_heartbeat_check", lambda _engine, identity: completed_heartbeat_check(identity, "online"))
     monkeypatch.setattr(launch, "mark_worker_stopped", lambda _engine, identity: marked.append((now, identity)))
     config = SimpleNamespace(mode="source", environment={"ZBZS_DATABASE_URL": "sqlite:///test.db"},
                              sqlite_path=None, media_dir=tmp_path)
@@ -275,6 +283,124 @@ def test_running_launcher_recovers_only_worker_and_backs_off_until_it_is_healthy
     assert events[0]["status"] == "ready"
     assert [event["delay_seconds"] for event in events if event["status"] == "worker_restart_scheduled"] == [6, 12, 24, 48, 60, 6]
     assert sum(event["status"] == "worker_restart_failed" for event in events) == 3
+
+
+def test_launcher_restarts_live_worker_only_after_two_consecutive_stale_heartbeats(monkeypatch, tmp_path, capsys):
+    from app import launch
+
+    now = 0.0
+    children = []
+    probes = []
+    marked = []
+    evidence = iter(("stale", "unknown", "stale", "online", "stale", "stale"))
+
+    class Child:
+        terminated_at = None
+
+        def poll(self):
+            return None if self.terminated_at is None else 0
+
+        def terminate(self):
+            self.terminated_at = now
+
+        def wait(self, timeout):
+            assert self.poll() == 0
+
+    def spawn(module, _args, environment):
+        child = Child()
+        children.append((module, environment.get("ZBZS_LAUNCH_WORKER_ID"), child, now))
+        return child
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+        if len(children) == 3 or now >= 45:
+            assert children[0][2].poll() is None
+            raise KeyboardInterrupt
+
+    def probe(_engine, identity):
+        state = next(evidence)
+        probes.append((now, identity, state))
+        return completed_heartbeat_check(identity, state)
+
+    monkeypatch.setattr(launch, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
+    monkeypatch.setattr(launch, "spawn", spawn)
+    monkeypatch.setattr(launch, "api_is_ready", lambda *_args: True)
+    monkeypatch.setattr(launch, "worker_is_ready", lambda *_args: True)
+    monkeypatch.setattr(launch, "start_worker_heartbeat_check", probe, raising=False)
+    monkeypatch.setattr(launch, "create_engine_for", lambda _settings: SimpleNamespace(dispose=lambda: None))
+    monkeypatch.setattr(launch, "mark_worker_stopped", lambda _engine, identity: marked.append(identity))
+    config = SimpleNamespace(mode="source", environment={"ZBZS_DATABASE_URL": "sqlite:///test.db"},
+                             sqlite_path=None, media_dir=tmp_path)
+
+    with pytest.raises(KeyboardInterrupt):
+        launch.serve(config, launch.options(["serve"]))
+
+    assert [module for module, _, _, _ in children] == ["uvicorn", "app.worker", "app.worker"]
+    (old_id, old, _), (new_id, replacement, restarted_at) = [child[1:] for child in children[1:]]
+    assert old_id != new_id and marked == [old_id, new_id]
+    assert all(identity == old_id for _, identity, _ in probes)
+    assert len(probes) == 6
+    assert old.terminated_at >= probes[-1][0]
+    assert restarted_at - old.terminated_at == launch.WORKER_RESTART_INITIAL_DELAY
+    assert replacement.terminated_at == children[0][2].terminated_at
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [event["status"] for event in events] == [
+        "ready", "worker_heartbeat_stalled", "worker_restart_scheduled", "worker_restarted",
+    ]
+    assert events[1] == {"status": "worker_heartbeat_stalled", "worker_id": old_id}
+
+
+def test_worker_heartbeat_distinguishes_stale_missing_and_uncertain(tmp_path, monkeypatch):
+    from app import launch
+
+    engine = launch.create_engine_for(launch.Settings(database_url=f"sqlite:///{(tmp_path / 'heartbeat.db').as_posix()}"))
+    now = launch.utc_now()
+    monkeypatch.setattr(launch, "utc_now", lambda: now)
+    try:
+        launch.RuntimeWorker.__table__.create(engine)
+        with Session(engine) as db, db.begin():
+            for identity, seen_at, stopped_at in (
+                ("online", now - launch.WORKER_STALE_AFTER + timedelta(microseconds=1), None),
+                ("boundary", now - launch.WORKER_STALE_AFTER, None),
+                ("future", now + timedelta(seconds=1), None),
+                ("stopped", now, now),
+            ):
+                db.add(launch.RuntimeWorker(id=identity, started_at=seen_at, seen_at=seen_at, stopped_at=stopped_at,
+                                            tts_configured=False, model_configured=False))
+
+        assert [launch.worker_heartbeat_state(engine, identity) for identity in
+                ("online", "boundary", "future", "stopped", "missing")] == [
+            "online", "stale", "unknown", "stale", "stale",
+        ]
+
+        def unreadable(*_args):
+            raise SQLAlchemyError("database could not be queried")
+
+        monkeypatch.setattr(launch, "Session", unreadable)
+        assert launch.worker_heartbeat_state(engine, "online") == "unknown"
+    finally:
+        engine.dispose()
+
+
+def test_worker_heartbeat_read_can_wait_without_blocking_the_supervisor(monkeypatch):
+    from app import launch
+
+    reading = Event()
+    finish = Event()
+
+    def blocked_read(_engine, _identity):
+        reading.set()
+        assert finish.wait(3)
+        return "stale"
+
+    monkeypatch.setattr(launch, "worker_heartbeat_state", blocked_read)
+    result = launch.start_worker_heartbeat_check(object(), "owned-worker")
+    try:
+        assert reading.wait(3) and not result.done()
+    finally:
+        finish.set()
+    assert result.result(timeout=3) == ("owned-worker", "stale")
 
 
 def test_running_launcher_abandons_worker_retry_if_api_exits_during_backoff(monkeypatch, tmp_path):

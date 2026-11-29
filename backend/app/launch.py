@@ -6,10 +6,12 @@ import json
 import subprocess
 import sys
 import time
+from concurrent.futures import Future
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
+from threading import Thread
 
-from sqlalchemy import update
+from sqlalchemy import text, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -28,6 +30,9 @@ PROCESS_POLL_INTERVAL = 0.25
 WORKER_RESTART_INITIAL_DELAY = 6.0
 WORKER_RESTART_MAX_DELAY = 60.0
 WORKER_RESTART_HEALTHY_SECONDS = 60.0
+WORKER_HEARTBEAT_POLL_SECONDS = 3.0
+WORKER_HEARTBEAT_STALE_READS = 2
+WORKER_HEARTBEAT_STATEMENT_TIMEOUT = text("SET LOCAL statement_timeout = '1500ms'")
 
 
 class LaunchFailure(RuntimeError):
@@ -77,13 +82,41 @@ def api_is_ready(host, port, identity):
         connection.close()
 
 
-def worker_is_ready(engine, identity):
+def worker_heartbeat_state(engine, identity):
     try:
         with Session(engine) as db:
+            if engine.dialect.name == "postgresql":
+                db.execute(WORKER_HEARTBEAT_STATEMENT_TIMEOUT)
             row = db.get(RuntimeWorker, identity)
-            return bool(row and row.stopped_at is None and as_utc(row.seen_at) > utc_now() - WORKER_STALE_AFTER)
+            if row is None:
+                return "stale"
+            now = utc_now()
+            seen_at = as_utc(row.seen_at)
+            if seen_at > now:
+                return "unknown"
+            return "stale" if row.stopped_at is not None or seen_at <= now - WORKER_STALE_AFTER else "online"
     except SQLAlchemyError:
-        return False
+        return "unknown"
+
+
+def worker_is_ready(engine, identity):
+    return worker_heartbeat_state(engine, identity) == "online"
+
+
+def start_worker_heartbeat_check(engine, identity):
+    result = Future()
+
+    def read():
+        try:
+            state = worker_heartbeat_state(engine, identity)
+        except Exception:
+            # A diagnostic read failure cannot interrupt the API supervisor.
+            state = "unknown"
+        result.set_result((identity, state))
+
+    # Even a stalled connection attempt must leave child polling and termination responsive.
+    Thread(target=read, name="zbzs-worker-heartbeat", daemon=True).start()
+    return result
 
 
 def mark_worker_stopped(engine, identity):
@@ -156,13 +189,19 @@ def serve(config, args):
     config.media_dir.mkdir(parents=True, exist_ok=True)
     api_id = new_id()
     api = worker = worker_id = worker_engine = None
+    heartbeat_check = None
+    heartbeat_deadline = next_heartbeat_at = 0.0
+    stale_reads = 0
 
     def start_worker():
-        nonlocal worker, worker_id
+        nonlocal worker, worker_id, next_heartbeat_at, stale_reads
         worker_id = new_id()
         worker = spawn("app.worker", [], {**config.environment, "ZBZS_LAUNCH_WORKER_ID": worker_id})
         wait_ready(worker, lambda: worker_is_ready(worker_engine, worker_id), args.startup_timeout, "worker", companion=api)
-        return time.monotonic() + WORKER_RESTART_HEALTHY_SECONDS
+        started = time.monotonic()
+        next_heartbeat_at = started + WORKER_HEARTBEAT_POLL_SECONDS
+        stale_reads = 0
+        return started + WORKER_RESTART_HEALTHY_SECONDS
 
     def retire_worker():
         nonlocal worker, worker_id
@@ -190,13 +229,26 @@ def serve(config, args):
             if worker is not None:
                 exit_code = worker.poll()
                 if exit_code is None:
-                    if delay > WORKER_RESTART_INITIAL_DELAY and time.monotonic() >= next_health_check:
-                        if worker_is_ready(worker_engine, worker_id):
-                            delay = WORKER_RESTART_INITIAL_DELAY
-                        next_health_check = time.monotonic() + WORKER_RESTART_HEALTHY_SECONDS
-                    time.sleep(PROCESS_POLL_INTERVAL)
-                    continue
-                worker_event("worker_exited", worker_id=worker_id, exit_code=exit_code)
+                    now = time.monotonic()
+                    if heartbeat_check is not None:
+                        if now > heartbeat_deadline:
+                            stale_reads = 0
+                        if heartbeat_check.done():
+                            observed_id, state = heartbeat_check.result()
+                            heartbeat_check = None
+                            if observed_id == worker_id and now <= heartbeat_deadline:
+                                stale_reads = stale_reads + 1 if state == "stale" else 0
+                                if state == "online" and now >= next_health_check:
+                                    delay = WORKER_RESTART_INITIAL_DELAY
+                    if stale_reads < WORKER_HEARTBEAT_STALE_READS:
+                        if heartbeat_check is None and now >= next_heartbeat_at:
+                            heartbeat_check = start_worker_heartbeat_check(worker_engine, worker_id)
+                            heartbeat_deadline = next_heartbeat_at = now + WORKER_HEARTBEAT_POLL_SECONDS
+                        time.sleep(PROCESS_POLL_INTERVAL)
+                        continue
+                    worker_event("worker_heartbeat_stalled", worker_id=worker_id)
+                else:
+                    worker_event("worker_exited", worker_id=worker_id, exit_code=exit_code)
                 retire_worker()
             worker_event("worker_restart_scheduled", delay_seconds=delay)
             if not wait_for_retry(api, delay):
