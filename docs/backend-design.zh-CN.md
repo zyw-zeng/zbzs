@@ -362,6 +362,8 @@ MiniMax 和 DeepSeek 分别按商户工作区、北京时间自然日累计外�
 
 worker 仍先锁工作区以核对额度，再尝试锁定本次调用的场次和任务。PostgreSQL 中场次、评论或播报任务正被其他事务锁定时，本次释放工作区锁，在原领取期限以内重试。等待期间不扣额度也不访问供应商。再次拿到锁时复核场次代次、授权和任务有效期。
 
+模型任务的过期回收按截止时间和记录 ID 排序，每次最多处理 64 条。PostgreSQL 跳过仍被其他事务锁定的评论行，后续扫描再处理，另一间房可继续领取有效任务。已经过期的记录仍转人工并记录 `model_timeout`。
+
 [PostgreSQL 相似度检索](https://www.postgresql.org/docs/current/pgtrgm.html) · [DeepSeek JSON 输出](https://api-docs.deepseek.com/guides/json_mode/) · [扣子工作流 API](https://docs.coze.cn/developer_guides_workflow_run) · [MiniMax 同步语音合成](https://platform.minimax.io/docs/api-reference/speech-t2a-http) · [Android TextToSpeech](https://developer.android.com/reference/android/speech/tts/TextToSpeech)
 
 ## 8. Android 交付与 USB 入流

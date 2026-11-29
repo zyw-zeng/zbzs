@@ -44,6 +44,7 @@ STOP_RECONCILIATION_BATCH_SIZE = 32
 GENERATION_LEASE = timedelta(seconds=9)
 MODEL_BUDGET = timedelta(seconds=2.5)
 MODEL_ADMISSION_INTERVAL = timedelta(seconds=5)
+MODEL_SWEEP_BATCH_SIZE = 64
 PROVIDER_BUSY_RETRY_SECONDS = 0.1
 
 
@@ -380,9 +381,12 @@ def finish_model_decision(sessions, job, *, candidate_id=None, error=None):
 
 def expire_model_decisions(sessions):
     with worker_transaction(sessions) as db:
-        db.execute(update(CommentEvent).where(
+        # One locked historical comment must not stall current decisions in other rooms.
+        expired = select(CommentEvent.id).where(
             CommentEvent.decision.in_(("model_pending", "model_running")), CommentEvent.model_deadline <= utc_now(),
-        ).values(decision="handoff", reply_action="handoff", reason_code="model_timeout"))
+        ).order_by(CommentEvent.model_deadline, CommentEvent.id).limit(MODEL_SWEEP_BATCH_SIZE).with_for_update(skip_locked=True)
+        db.execute(update(CommentEvent).where(CommentEvent.id.in_(expired))
+                   .values(decision="handoff", reply_action="handoff", reason_code="model_timeout"))
 
 
 async def reserve_worker_attempt(sessions, reserve, job, *, deadline):

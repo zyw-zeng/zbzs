@@ -105,6 +105,43 @@ def test_model_worker_http_observes_without_persisting_audio(real_source_client)
     assert data(send(client, "GET", scene.path + "/comments", scene.android))["items"][0]["reason_code"] == "model_observed"
 
 
+def test_expired_model_sweep_is_bounded_and_keeps_fresh_jobs_available(real_source_client, monkeypatch):
+    scene = model_scene(real_source_client, "assist")
+    clock = utc_now()
+    monkeypatch.setattr(worker, "utc_now", lambda: clock)
+    monkeypatch.setattr(worker, "MODEL_SWEEP_BATCH_SIZE", 2, raising=False)
+    subscription = scene.subscription
+    worker.record_comment(scene.sessions, subscription,
+                          candidate("still-fresh", clock, "轻行椅附袋子吗"), model_available=True)
+
+    with scene.sessions.begin() as db:
+        for event_id, decision, deadline in (
+            ("earliest", "model_pending", clock - timedelta(seconds=1)),
+            ("a-at-cutoff", "model_running", clock),
+            ("b-at-cutoff", "model_pending", clock),
+            ("already-closed", "handoff", clock - timedelta(seconds=2)),
+        ):
+            db.add(CommentEvent(id=event_id, session_id=subscription.session_id, source="douyinlive", text="测试旧问题",
+                                received_at=clock - timedelta(seconds=10), model_generation=subscription.generation,
+                                model_deadline=deadline, decision=decision, reason_code=decision))
+
+    def outcomes():
+        with scene.sessions() as db:
+            return dict(db.execute(select(CommentEvent.id, CommentEvent.reason_code)).all())
+
+    worker.expire_model_decisions(scene.sessions)
+    first = outcomes()
+    assert {item: first[item] for item in ("earliest", "a-at-cutoff", "b-at-cutoff", "already-closed")} == {
+        "earliest": "model_timeout", "a-at-cutoff": "model_timeout",
+        "b-at-cutoff": "model_pending", "already-closed": "handoff",
+    }
+    job = worker.claim_model_decision(scene.sessions)
+    assert job and first[job.comment_id] == "model_pending"
+    worker.finish_model_decision(scene.sessions, job, candidate_id=1)
+    worker.expire_model_decisions(scene.sessions)
+    assert outcomes() == {**first, "b-at-cutoff": "model_timeout", job.comment_id: "model_selected"}
+
+
 @pytest.mark.parametrize("change", ["withdraw_only", "withdraw_secondary", "expires", "republished"])
 def test_model_worker_rechecks_all_candidate_evidence_before_outbound(real_source_client, monkeypatch, change):
     client = real_source_client
