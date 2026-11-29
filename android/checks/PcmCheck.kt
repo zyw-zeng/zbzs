@@ -30,5 +30,17 @@ fun main() {
     val mono = ShortArray(96000) { tone.getShort(it * 4) }
     check(Pcm.containsTestTone(mono, mono.size))
     check(!Pcm.containsTestTone(ShortArray(mono.size), mono.size))
-    println("PCM and loopback tone checks passed")
+
+    val progress = UsbPlaybackProgress(silenceFrames = 960, pcmFrames = 120)
+    check(!progress.firstPcmPlayed(960, pcmQueued = false))
+    check(!progress.firstPcmPlayed(959, pcmQueued = true))
+    check(!progress.firstPcmPlayed(960, pcmQueued = true))
+    check(progress.firstPcmPlayed(961, pcmQueued = true))
+    check(!progress.firstPcmPlayed(1080, pcmQueued = true))
+    check(progress.endFrame == 1080)
+
+    val noPrefix = UsbPlaybackProgress(silenceFrames = 0, pcmFrames = 1)
+    check(!noPrefix.firstPcmPlayed(0, pcmQueued = true))
+    check(noPrefix.firstPcmPlayed(noPrefix.endFrame, pcmQueued = true))
+    println("PCM, loopback tone and playback head checks passed")
 }

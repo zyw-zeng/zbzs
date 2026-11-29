@@ -350,7 +350,7 @@ Android「开播检查」针对当前所选房间和模式，显示本机 USB �
 
 Android 将手动开场或恢复的本机许可绑定到服务端接受的场次 ID 和代次。接收任务和写入 USB PCM 时都匹配该许可、连接及租约。同场较新代次或确认的暂停和结束撤销旧许可。在本次连接尚未收到该场次的状态或租约时，空闲帧可能属于开场前的快照，应用保留等待提示，待下一次场次核对。其他场次或代次的任务仍会被拒绝。
 
-Android 在确认音轨开始送音时记录 `playing`，按播放位置确认最后一帧已经送出后记录 `completed`。回执描述本机播放，观众端是否可听通过独立设备核验。
+Android 在有效 USB 路由上检查 `AudioTrack` 播放头。播放头走过路由检测写入的静音并越过语音 PCM 第一帧后，发送一次 `playing`。播放头到达语音结束位置，再记录 `completed`。首次写入语音 PCM 前仍持久保存任务去重状态。回执描述本机播放，观众端是否可听通过独立设备核验。[Android AudioTrack](https://developer.android.com/reference/android/media/AudioTrack#getPlaybackHeadPosition())
 
 终端先释放当前播放槽，再发送终态回执。服务端可在处理回执的同一轮派发下一条。任务回执绑定接收该任务的 WebSocket，连接更换后不会通过新连接发送旧回执。
 

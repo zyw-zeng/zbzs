@@ -135,7 +135,8 @@ internal class UsbAudio(context: Context) {
                 activeTrack = track
                 track.play()
             }
-            val silence = ByteArray(pcm.sampleRate * pcm.channels * 2 / 50)
+            val frameBytes = pcm.channels * 2
+            val silence = ByteArray(pcm.sampleRate / 50 * frameBytes)
             val routeDeadline = SystemClock.elapsedRealtime() + 750
             var silenceWritten = 0
             while (track.routedDevice?.id != output.id) {
@@ -159,29 +160,26 @@ internal class UsbAudio(context: Context) {
                 ) throw IOException("USB 路由已切换，送音已停止")
                 if (SystemClock.elapsedRealtime() > timeout) throw IOException("USB 送音超时")
             }
-            val frameBytes = pcm.channels * 2
             val chunkSize = pcm.sampleRate / 100 * frameBytes
+            val progress = UsbPlaybackProgress(silenceWritten / frameBytes, pcm.bytes.size / frameBytes)
             timeout = SystemClock.elapsedRealtime() + 2000 + pcm.bytes.size.toLong() * 1000 / frameBytes / pcm.sampleRate
             verifyRoute()
             beforeSound()
             var offset = 0
-            while (offset < pcm.bytes.size) {
+            fun playedFrames(): Int {
                 verifyRoute()
+                val frames = track.playbackHeadPosition
+                if (progress.firstPcmPlayed(frames, pcmQueued = offset >= frameBytes)) onPlaying()
+                return frames
+            }
+            while (offset < pcm.bytes.size) {
+                playedFrames()
                 val count = track.write(pcm.bytes, offset,
                     minOf(chunkSize, pcm.bytes.size - offset), AudioTrack.WRITE_NON_BLOCKING)
                 if (count < 0) throw IOException("USB 写入失败（$count）")
-                if (count == 0) {
-                    Thread.sleep(5)
-                } else {
-                    if (offset == 0) onPlaying()
-                    offset += count
-                }
+                if (count == 0) Thread.sleep(5) else offset += count
             }
-            val lastFrame = (silenceWritten + pcm.bytes.size) / frameBytes
-            while (track.playbackHeadPosition < lastFrame) {
-                verifyRoute()
-                Thread.sleep(5)
-            }
+            while (playedFrames() < progress.endFrame) Thread.sleep(5)
             verifyRoute()
         } finally {
             synchronized(routeLock) {
@@ -248,6 +246,17 @@ internal class UsbAudio(context: Context) {
     private fun isUsb(device: AudioDeviceInfo) = device.type in setOf(
         AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_ACCESSORY
     )
+}
+
+internal class UsbPlaybackProgress(private val silenceFrames: Int, pcmFrames: Int) {
+    val endFrame = silenceFrames + pcmFrames
+    private var reportedStart = false
+
+    fun firstPcmPlayed(headFrames: Int, pcmQueued: Boolean): Boolean {
+        if (reportedStart || !pcmQueued || headFrames <= silenceFrames) return false
+        reportedStart = true
+        return true
+    }
 }
 
 internal data class Pcm(val bytes: ByteArray, val sampleRate: Int, val channels: Int) {
