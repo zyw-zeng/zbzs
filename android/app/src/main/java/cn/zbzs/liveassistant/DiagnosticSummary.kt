@@ -4,7 +4,8 @@ import java.time.OffsetDateTime
 import java.util.UUID
 
 internal data class DiagnosticSummaryScene(val id: String, val source: String, val mode: String,
-                                           val status: String, val generation: Long)
+                                           val status: String, val generation: Long,
+                                           val stopEvidence: SceneStopEvidence? = null)
 
 internal val diagnosticSnapshotTimes = listOf(
     "as_of" to "快照时间", "last_device_at" to "最近设备信号", "last_comment_at" to "最近评论", "last_receipt_at" to "最近设备回执",
@@ -136,6 +137,7 @@ internal fun diagnosticSummaryText(scene: DiagnosticSummaryScene, snapshot: (Str
         add("场次诊断摘要（时间为 UTC）")
         add("业务场次编号 $sceneId")
         add("来源 $source · 模式 $mode · 场次状态 $status")
+        scene.stopEvidence?.let { add("停声确认 ${it.label}") }
         add("${diagnosticSourceStateLabel(snapshot("source_state"))} · ${diagnosticDeviceStateLabel(snapshot("device_state"))}")
         when (snapshot("usb_ready")) {
             "true" -> add("USB 已报告就绪")

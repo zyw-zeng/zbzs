@@ -42,6 +42,26 @@ internal fun sceneActivationResultMayArm(requested: LocalSceneIdentity, generati
 
 internal data class SceneRecoveryGuidance(val reason: String, val check: String)
 
+internal enum class SceneStopEvidence(val label: String) {
+    WAITING("等待设备停声确认或保护时间结束"),
+    DEVICE_ACK("设备已确认停声"),
+    SERVER_ENDED("服务端已结束，暂无设备停声确认"),
+    NO_RECORD("暂无设备停声确认记录"),
+}
+
+internal fun sceneStopEvidence(mode: String, status: String, confirmation: String, started: Boolean): SceneStopEvidence? {
+    if (mode != "attended") return null
+    return when (status) {
+        "stopping" -> SceneStopEvidence.WAITING
+        "ended" -> when (confirmation) {
+            "device_ack" -> SceneStopEvidence.DEVICE_ACK
+            "lease_expired" -> SceneStopEvidence.SERVER_ENDED
+            else -> SceneStopEvidence.NO_RECORD.takeIf { started }
+        }
+        else -> null
+    }
+}
+
 private const val CHECK_SOURCE = "在抖音核对所选房间的直播状态，请管理员检查评论源连接。"
 private const val CHECK_DEVICE = "在「设备」核对通道连接和 USB 回送。如需复测，请按设备页提示操作。通道就绪后回到直播页手动恢复。"
 internal const val CHECK_AUDIO_FOCUS = "结束通话或关闭占用音频的应用后，回到直播页核对场次和设备，再手动恢复。"

@@ -2781,6 +2781,9 @@ class MainActivity : Activity() {
     private fun sceneIdentity(value: JSONObject) = LocalSceneIdentity(
         value.text("id"), value.text("device_id"), value.text("source"), value.text("status"))
 
+    private fun stopEvidence(value: JSONObject) = sceneStopEvidence(value.text("mode"), value.text("status"),
+        value.text("stop_confirmation"), value.text("started_at").isNotEmpty())
+
     private fun releaseLocalScene(message: String = "场次已由其他设备或登录会话接管，本机已退出场控。") {
         PlaybackService.disarm()
         if (failure == ACTIVATION_OUTCOME_UNKNOWN) failure = ""
@@ -3267,6 +3270,7 @@ class MainActivity : Activity() {
         val localDeviceId = deviceId
         val panel = linear().apply { setPadding(dp(22), dp(6), dp(22), dp(10)) }
         panel.description("业务场次编号  $displayedId").setTextIsSelectable(true)
+        val stopResult = panel.description("").apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
         val copy = panel.action("复制本次诊断摘要", false) { }.apply { isEnabled = false }
         val copyHint = panel.description("场次状态已变化，请刷新后复制。").apply { visibility = View.GONE }
         val webReport = panel.action("在网页查看此场次", false) { }.apply { isEnabled = false }
@@ -3289,7 +3293,8 @@ class MainActivity : Activity() {
                 liveViewEpoch == epoch && deviceId == localDeviceId && sceneIdentity(it).rememberedId(localDeviceId) == sessionId
         }
         fun localDiagnosticScene(): DiagnosticSummaryScene? = scopedScene()?.let {
-            DiagnosticSummaryScene(sessionId, it.text("source"), it.text("mode"), it.text("status"), it.optLong("generation"))
+            DiagnosticSummaryScene(sessionId, it.text("source"), it.text("mode"), it.text("status"), it.optLong("generation"),
+                stopEvidence(it))
         }
         fun currentSummaryScene(): DiagnosticSummaryScene? = localDiagnosticScene()?.takeIf {
             api.isCurrent(scope) && !api.installationRevoked
@@ -3299,6 +3304,15 @@ class MainActivity : Activity() {
 
         fun updateControls() {
             val current = currentSummaryScene()
+            val evidence = current?.stopEvidence
+            stopResult.visibility = if (evidence == null) View.GONE else View.VISIBLE
+            val stopText = evidence?.let {
+                val label = if (it == SceneStopEvidence.WAITING && !currentSceneStatus.isRecent(SystemClock.elapsedRealtime())) {
+                    "上次确认的停声状态"
+                } else "停声确认"
+                "$label  ${it.label}"
+            }.orEmpty()
+            if (stopResult.text.toString() != stopText) stopResult.text = stopText
             val enabled = diagnosticSummaryCurrent(snapshotScene, current)
             copy.isEnabled = enabled
             copyHint.visibility = if (snapshotScene != null && !enabled) View.VISIBLE else View.GONE
@@ -3945,10 +3959,12 @@ class MainActivity : Activity() {
         } else phaseLabel
         sessionStatus?.let { if (it.text != statusText) it.text = statusText }
         val recovery = active?.takeIf { sceneStatusCurrent }?.let {
-            localPlaybackRecovery(it.text("mode"), it.text("status"), PlaybackStatus.armed)
-                ?: sceneRecoveryGuidance(it.text("status"), it.text("status_reason_code"))?.let { guidance ->
+            val guidanceText = localPlaybackRecovery(it.text("mode"), phase, PlaybackStatus.armed)
+                ?: sceneRecoveryGuidance(phase, it.text("status_reason_code"))?.let { guidance ->
                     "原因  ${guidance.reason}\n核对  ${guidance.check}"
                 }
+            val confirmation = it.takeIf { phase == "ended" }?.let(::stopEvidence)?.let { "停声确认  ${it.label}" }
+            listOfNotNull(confirmation, guidanceText).joinToString("\n")
         }.orEmpty()
         sessionRecovery?.apply {
             visibility = if (recovery.isEmpty()) View.GONE else View.VISIBLE

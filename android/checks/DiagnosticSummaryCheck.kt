@@ -43,6 +43,32 @@ fun main() {
     check(!diagnosticSummaryCurrent(scene, scene.copy(status = "paused")))
     check(!diagnosticSummaryCurrent(scene, null) && !diagnosticSummaryCurrent(null, scene))
 
+    val waiting = checkNotNull(sceneStopEvidence("attended", "stopping", "", started = true))
+    check(waiting.label == "等待设备停声确认或保护时间结束")
+    check(sceneStopEvidence("attended", "stopping", "device_ack", started = true) == waiting)
+    val acknowledged = checkNotNull(sceneStopEvidence("attended", "ended", "device_ack", started = true))
+    check(acknowledged.label == "设备已确认停声")
+    val serverEnded = checkNotNull(sceneStopEvidence("attended", "ended", "lease_expired", started = false))
+    check(serverEnded.label == "服务端已结束，暂无设备停声确认")
+    val unknown = checkNotNull(sceneStopEvidence("attended", "ended", "", started = true))
+    check(unknown.label == "暂无设备停声确认记录")
+    check(sceneStopEvidence("attended", "ended", "unrecognized", started = true) == unknown)
+    check(sceneStopEvidence("attended", "ended", "", started = false) == null)
+    check(sceneStopEvidence("shadow", "ended", "device_ack", started = true) == null)
+    for (phase in listOf("ready", "paused", "active", "failed", "interrupted")) {
+        check(sceneStopEvidence("attended", phase, "device_ack", started = true) == null)
+    }
+    val ending = scene.copy(mode = "attended", status = "stopping", stopEvidence = waiting)
+    val endedWithAck = ending.copy(status = "ended", stopEvidence = acknowledged)
+    val endedByServer = endedWithAck.copy(stopEvidence = serverEnded)
+    check(!diagnosticSummaryCurrent(ending, endedWithAck))
+    check(!diagnosticSummaryCurrent(endedWithAck, endedByServer))
+    check(!diagnosticSummaryCurrent(endedWithAck, endedWithAck.copy(id = event)))
+    check("停声确认 ${waiting.label}" in checkNotNull(diagnosticSummaryText(ending, field(snapshot), null)))
+    check("停声确认 ${acknowledged.label}" in checkNotNull(diagnosticSummaryText(endedWithAck, field(snapshot), null)))
+    check("停声确认 ${serverEnded.label}" in checkNotNull(diagnosticSummaryText(endedByServer, field(snapshot), null)))
+    check("停声确认" !in diagnosticSummaryText(scene, field(snapshot + ("stop_confirmation" to "device_ack")), null).orEmpty())
+
     val seventh = "b15ddb6d-7070-4eac-ac5a-5b813432a203"
     val seventhTime = "2026-11-29T15:45:01.123001+08:00"
     val evidence = checkNotNull(diagnosticCommentEvidenceText(scene.id, seventh.uppercase(), seventhTime, "7611023047430929304"))

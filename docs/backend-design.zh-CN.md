@@ -247,6 +247,8 @@ worker 通过 `FOR UPDATE SKIP LOCKED` 领取到期前的可执行任务，记�
 
 任务阶段 `queued → generating → ready → dispatched` 持久化。终端状态通过 `playback_receipts` 记录 `accepted`、`playing`、`completed`、`stopped`、`failed`、`expired`。同任务、同设备和同 `ack_seq` 唯一，重复 ACK 返回原结果。序号回退、终态覆盖、设备、场次或代次不符的回执不推进状态。晚到的旧代次回执可留作诊断。接口响应「已受理」表示命令已落库。场次收束时用 `stop_confirmation=device_ack` 或 `lease_expired` 区分终端确认停声与租约到期。
 
+Android 值守场次与场次诊断使用同一场次的停声依据。结束中显示等待确认。已结束时，`device_ack` 显示设备已确认停声，`lease_expired` 显示服务端已结束且暂无设备确认。有实际开场记录但旧数据缺少依据时显示暂无确认记录。摘要可复制同一依据，观众是否听到须用独立听音记录核对。
+
 设备终态按实际存入的回执查询。迁移 `0024_playback_receipt_reason` 为回执增加可空 `error_code`，历史记录保留原状态和接收时间。新回执仅保留与状态对应的固定原因码。`stopped` 支持 `stopped`、`locally_disarmed`、`already_started`、`audio_focus_lost`、`audio_focus_unavailable`。`failed` 支持 `device_busy`、`media_or_usb_error`。`expired` 支持 `expired`。其余原因值为空。设备回报的时间由服务端记录为接收时间。
 
 听音列表和脱敏证据在同一场次、任务及原下发设备内查找首条有效终态回执。旧任务缺少下发设备时使用场次设备。时间范围从下发时刻到查询快照，历史任务缺少下发时间时从创建时刻起算。相同接收时间按 `ack_seq` 和回执事件编号排序。列表的 `device_terminal_receipt` 与 v1 证据的 `device.terminal_receipt` 都包含 `{status, received_at, error_code}`，无对应回执时整个字段为空。业务任务状态、独立观众听音与原完成回执统计分别读取。任务被服务端收束时仍可能缺少设备终态回执。
