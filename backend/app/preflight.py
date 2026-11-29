@@ -8,6 +8,7 @@ import re
 import sys
 from contextlib import aclosing
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from uuid import UUID
 
@@ -167,11 +168,22 @@ def read_database_checks(args, checks, now) -> RoomAuthorizationSnapshot | None:
 
 
 async def inspect_source(adapter, args, checks, *, probe_timeout: float | None = None,
-                         diagnosis: TimestampDiagnosis | None = None):
+                         diagnosis: TimestampDiagnosis | None = None, authorized_until: datetime | None = None):
     observation = None
     online = False
+    loop = asyncio.get_running_loop()
+    deadline = None if authorized_until is None else loop.time() + (authorized_until - utc_now()).total_seconds()
+
+    def time_budget(seconds):
+        if deadline is None:
+            return seconds
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            raise TimeoutError
+        return remaining if seconds is None else min(remaining, seconds)
+
     try:
-        async with asyncio.timeout(probe_timeout):
+        async with asyncio.timeout(time_budget(probe_timeout)):
             probe = await adapter.probe(args.room_key)
         checks["source_probe"] = probe.status
         if not probe.online or not probe.platform_session_id or args.observe_seconds is None:
@@ -181,8 +193,10 @@ async def inspect_source(adapter, args, checks, *, probe_timeout: float | None =
         stream = adapter.events(args.room_key, confirmed_platform_session_id=probe.platform_session_id,
                                 freshness_since=utc_now(), **options)
         async with aclosing(stream):
-            async with asyncio.timeout(args.observe_seconds):
+            async with asyncio.timeout(time_budget(args.observe_seconds)):
                 async for event in stream:
+                    if authorized_until is not None and utc_now() >= authorized_until:
+                        raise TimeoutError
                     if isinstance(event, RoomStatus):
                         if event.status != "online":
                             checks["source_observation"] = event.status
@@ -255,7 +269,9 @@ def main(argv=None) -> int:
         if args.observe_seconds is not None:
             requirements["source_observation"] = "received"
         if adapter and scope is not None:
-            observation = asyncio.run(inspect_source(adapter, args, checks, diagnosis=diagnosis))
+            observation = asyncio.run(inspect_source(
+                adapter, args, checks, diagnosis=diagnosis, authorized_until=scope.window.valid_until if scope.window else None,
+            ))
             confirmed = database_checks(args, checks, utc_now())
             as_of = utc_now()
             if confirmed != scope:

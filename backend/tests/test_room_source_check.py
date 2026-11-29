@@ -107,6 +107,38 @@ def test_source_check_remains_bounded_and_rechecks_authorization_before_respondi
     assert response.status_code == 403 and "private-observation" not in response.text
 
 
+def test_source_check_closes_idle_stream_at_room_authorization_deadline(real_source_client, monkeypatch):
+    client = real_source_client
+    admin = login(client, "platform-admin", "local-worker-admin-only", "web")
+    owner, web, _, room_id = open_room(client, admin, "source-check-expiring")
+    path = f"/rooms/{room_id}/source-check"
+    entered, closed = Event(), Event()
+
+    async def probe(_adapter, room_key):
+        return RoomProbe("online", PLATFORM_SESSION_ID, True)
+
+    async def events(_adapter, room_key, **_options):
+        try:
+            yield RoomStatus("ROOM_ONLINE", "online", room_key, utc_now())
+            entered.set()
+            await asyncio.Event().wait()
+        finally:
+            closed.set()
+
+    monkeypatch.setattr(DouyinLiveAdapter, "probe", probe)
+    monkeypatch.setattr(DouyinLiveAdapter, "events", events)
+    monkeypatch.setattr(room_source_check, "OBSERVATION_SECONDS", 4)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with client.app.state.session_factory.begin() as db:
+            grant = db.scalar(select(RoomGrant).where(RoomGrant.workspace_id == owner["workspace_id"]))
+            grant.valid_until = utc_now() + timedelta(seconds=1)
+        pending = pool.submit(send, client, "POST", path, web, {})
+        assert entered.wait(1), "the authorized stream did not start"
+        assert closed.wait(2), "the idle stream remained open past the grant deadline"
+        response = pending.result(timeout=2)
+    assert response.status_code == 403 and response.json()["error"]["code"] == "room_authorization_required"
+
+
 def test_source_check_releases_subscription_and_slot_when_client_disconnects(real_source_client, monkeypatch):
     client = real_source_client
     admin = login(client, "platform-admin", "local-worker-admin-only", "web")

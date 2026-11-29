@@ -70,6 +70,8 @@ $validUntil = '替换为有效期，格式 YYYY-MM-DD'
 
 命令行在探测前后核对房间授权、绑定和 worker 状态，每次数据库检查最多等待 5 秒。初查返回 `database=unavailable` 时跳过探测。探测后复核超时会清除样本并返回 `source_probe=authorization_unconfirmed`。返回 `authorization_changed` 或 `authorization_unconfirmed` 时，先核对当前授权和数据库，再重新观察。
 
+如果商户资格或房间授权先于观察窗口到期，预检会在该截止点停止下游读取，并复核授权。Web 和 Android 的检查也使用当前登录的到期时间。
+
 商户也可在 Web「直播配置 → 授权直播间」或 Android「开播检查」点「检查弹幕接入」。页面展示房间状态、10 秒观察结果和收到评论的时间。网页一次检查最多等待 20 秒，超时后可点「重新检查」。确认开播或开始影子观察仍需单独操作。
 
 首次接入时，可以给上面的预检命令加 `--diagnose-timestamps`。请在观察窗口内发送数条新评论，核对 `timestamp_evidence` 中的候选时间字段、单位和消息标识计数。配置后，再按现场步骤复查 `fresh_comment`。[评论源验收](docs/field-acceptance.zh-CN.md#1-核对评论源)

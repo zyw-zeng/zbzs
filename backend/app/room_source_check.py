@@ -2,6 +2,7 @@ import asyncio
 import json
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from math import ceil
 from threading import Lock
 from time import monotonic
@@ -13,7 +14,7 @@ from starlette.concurrency import run_in_threadpool
 
 from .adapters.douyinlive import DouyinLiveAdapter
 from .contracts import ApiError, success
-from .db import iso, utc_now
+from .db import as_utc, iso, utc_now
 from .models import Room, get_active_room_grant
 from .preflight import inspect_source
 from .security import get_principal, require_merchant
@@ -66,6 +67,7 @@ class AuthorizedSourceRoom:
     room_key: str
     grant_id: str
     grant_revision: int
+    valid_until: datetime
 
 
 def authorized_source_room(request: Request, room_id: str) -> AuthorizedSourceRoom:
@@ -79,7 +81,10 @@ def authorized_source_room(request: Request, room_id: str) -> AuthorizedSourceRo
         grant = get_active_room_grant(db, room.workspace_id, room.room_key, room.platform)
         if grant is None:
             raise ApiError(403, "room_authorization_required", "房间没有有效授权")
-        return AuthorizedSourceRoom(room.workspace_id, room.room_key, grant.id, grant.revision)
+        valid_until = min(actor.authenticated_until, actor.valid_until or actor.authenticated_until)
+        if grant.valid_until is not None:
+            valid_until = min(valid_until, as_utc(grant.valid_until))
+        return AuthorizedSourceRoom(room.workspace_id, room.room_key, grant.id, grant.revision, valid_until)
 
 
 async def validate_empty_request(request: Request) -> None:
@@ -124,7 +129,9 @@ async def check_room_source(room_id: str, request: Request):
                 checks["source_probe"] = "not_checked"
                 # The CLI's strict observation mode waits for a verifiably fresh comment.
                 args = SimpleNamespace(room_key=authorization.room_key, observe_seconds=OBSERVATION_SECONDS, mode="attended")
-                inspection = asyncio.create_task(inspect_source(adapter, args, checks, probe_timeout=SOURCE_IO_SECONDS))
+                inspection = asyncio.create_task(inspect_source(
+                    adapter, args, checks, probe_timeout=SOURCE_IO_SECONDS, authorized_until=authorization.valid_until,
+                ))
                 disconnect = asyncio.create_task(wait_for_disconnect(request))
                 try:
                     completed, _ = await asyncio.wait((inspection, disconnect), return_when=asyncio.FIRST_COMPLETED)
