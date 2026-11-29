@@ -72,7 +72,8 @@ class MainActivity : Activity() {
     private var notice = ""
     private var deviceId = ""
     private var config: ApiReply? = null
-    private var pendingModelMode: String? = null
+    private var pendingModelMode: Pair<LoginScope, String>? = null
+    private var captureModelModeSelection: (() -> Unit)? = null
     private var rooms = listOf<JSONObject>()
     private var firstRoomAvailable: Boolean? = null
     private var roomsReadFailed = false
@@ -334,6 +335,9 @@ class MainActivity : Activity() {
     }
 
     private fun render() {
+        captureModelModeSelection?.invoke()
+        captureModelModeSelection = null
+        if (pendingModelMode?.first?.let(api::isCurrent) == false) pendingModelMode = null
         faqView = null
         factView = null
         narrationView = null
@@ -957,19 +961,31 @@ class MainActivity : Activity() {
     }
 
     private fun modelModeCard(page: LinearLayout) {
+        val scope = api.loginScope?.takeIf(foregroundAuth::ownsLogin) ?: return
         val card = page.card()
         card.heading("模型辅助", 18)
         val saved = config?.data?.text("reply_model_mode")
-        val savedIndex = MODEL_MODES.indexOfFirst { it.first == saved }.coerceAtLeast(0)
-        val selected = pendingModelMode?.let { mode -> MODEL_MODES.indexOfFirst { it.first == mode } } ?: savedIndex
+        val savedIndex = MODEL_MODES.indexOfFirst { it.first == saved }
+        val pending = pendingModelMode?.takeIf { it.first === scope }?.second
+        val selected = pending?.let { mode -> MODEL_MODES.indexOfFirst { it.first == mode } } ?: savedIndex.coerceAtLeast(0)
         val picker = card.selector(MODEL_MODES.map { it.second }, selected)
-        if (pendingModelMode != null && selected != savedIndex) {
+        picker.isEnabled = !busy
+        fun currentView() = picker.isAttachedToWindow && api.isCurrent(scope) && foregroundAuth.ownsLogin(scope)
+        // Read the shown selection before a repaint can replace the spinner.
+        captureModelModeSelection = {
+            val index = picker.selectedItemPosition
+            if (picker.isEnabled && currentView() && index != selected) {
+                MODEL_MODES.getOrNull(index)?.let { pendingModelMode = scope to it.first }
+            }
+        }
+        if (pending != null && savedIndex >= 0 && selected != savedIndex) {
             card.description("当前已保存  ${MODEL_MODES[savedIndex].second}")
         }
         card.description("此设置由工作区共享。模型按获准房间选择已审回复，影子观察只记录。")
         card.action("保存模型模式", false) {
+            if (busy || currentPage != "回复" || !currentView()) return@action
             val mode = MODEL_MODES.getOrNull(picker.selectedItemPosition)?.first ?: return@action
-            pendingModelMode = mode
+            pendingModelMode = scope to mode
             if (mode != "off" && rooms.isEmpty()) {
                 failure = "请先添加获准直播间"
                 render()
@@ -4291,6 +4307,7 @@ class MainActivity : Activity() {
         clearComments()
         config = null
         pendingModelMode = null
+        captureModelModeSelection = null
         rooms = emptyList()
         firstRoomAvailable = null
         roomsReadFailed = false
