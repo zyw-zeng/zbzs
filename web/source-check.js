@@ -1,5 +1,6 @@
 import { el, button, facts, notice, showDialog } from './ui.js';
 
+const checkDeadlineMs = 20_000;
 const probeLabels = {
   online: '房间在线', offline: '房间未开播', account_no_room: '账号暂无直播间', not_found: '评论源找不到直播间',
   unknown: '房间状态待确认', unavailable: '评论源暂不可用', not_configured: '评论源未配置', fixture: '本地联调模式',
@@ -43,6 +44,7 @@ function resultFields(data, roomId) {
 }
 
 function checkError(error) {
+  if (error.name === 'TimeoutError') return '弹幕接入检查超时，未取得本次结果。请重新检查。';
   if (error.status === 429) {
     const seconds = error.details?.retry_after_seconds;
     return Number.isInteger(seconds) && seconds > 0
@@ -83,13 +85,16 @@ export function showSourceCheck(api, room, signal) {
     again.disabled = true;
     content.replaceChildren(notice('正在检查，通常需要约 10 秒。'),
       el('p', { class: 'muted small' }, '检查期间可请观众在当前直播间发一条普通评论。'));
+    const requestSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(checkDeadlineMs)]);
     try {
       const { data } = await api(`/rooms/${encodeURIComponent(room.id)}/source-check`, {
-        method: 'POST', body: {}, signal: controller.signal,
+        method: 'POST', body: {}, signal: requestSignal,
       });
+      requestSignal.throwIfAborted();
       if (current()) content.replaceChildren(...resultFields(data, room.id).filter(Boolean));
     } catch (error) {
-      if (current() && error.name !== 'AbortError') content.replaceChildren(notice(checkError(error), 'inline-error'));
+      const failure = requestSignal.reason ?? error;
+      if (current() && failure.name !== 'AbortError') content.replaceChildren(notice(checkError(failure), 'inline-error'));
     } finally {
       if (request === controller) {
         request = null;
