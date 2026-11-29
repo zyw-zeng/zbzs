@@ -15,7 +15,7 @@ from .ops_alert_state import count_due_renewals, delivery_snapshot
 from .playback_latency import recent_slow_replies
 from .playback_snapshot import current_playback_rows, eligible_playback
 from .runtime import Db, OCCUPIED, SIGNAL_TIMEOUT, stamp
-from .runtime_contracts import WAITING_TASKS, safe_status_reason_code
+from .runtime_contracts import AUDIO_FOCUS_INTERRUPTION_CODES, WAITING_TASKS, safe_status_reason_code
 from .runtime_models import CommentEvent, DeviceSignal, LiveIncident, LiveSession, PlaybackReceipt, PlaybackTask, RuntimeWorker
 from .security import Principal, require_admin
 from .worker_health import WORKER_STALE_AFTER, fresh_worker_capabilities
@@ -42,7 +42,7 @@ FAULT_GROUPS = {
     ),
     "device_faults": (
         "device_disconnected", "device_route_unavailable", "device_heartbeat_timeout", "device_reconnected",
-        "usb_unavailable", "device_playback_failed", "lease_expired",
+        "usb_unavailable", "device_playback_failed", "lease_expired", *AUDIO_FOCUS_INTERRUPTION_CODES,
     ),
 }
 FAULT_CODES = tuple(code for codes in FAULT_GROUPS.values() for code in codes)

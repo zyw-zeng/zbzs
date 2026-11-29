@@ -438,11 +438,17 @@ internal class PlaybackService : Service() {
                 if (!valid(job)) throw IOException("播放授权已过期")
                 audio.play(pcm, { valid(job) }, {
                     if (!rememberStarted(job.taskId)) throw IOException("无法保存播放状态")
+                }, onFocusInterrupted = { interruption ->
+                    finishFocusInterruption(job, interruption)
                 }) {
                     acknowledge(job, "playing")
                 }
                 finishDelivery(job, "completed", "上条播放已送达本机 USB")
             } catch (error: Exception) {
+                if (error is UsbAudioFocusException) {
+                    finishFocusInterruption(job, error.interruption)
+                    return@execute
+                }
                 val expired = SystemClock.elapsedRealtime() >= job.deadline
                 val reason = when {
                     job.stopped -> "stopped"
@@ -456,6 +462,27 @@ internal class PlaybackService : Service() {
                 }
                 finishDelivery(job, reason, description, if (reason == "failed") "media_or_usb_error" else reason)
             }
+        }
+    }
+
+    private fun finishFocusInterruption(job: Delivery, interruption: UsbAudioFocusInterruption) {
+        if (Looper.myLooper() != main.looper) {
+            main.post { finishFocusInterruption(job, interruption) }
+            return
+        }
+        deliveries.finish(job) {
+            val current = lease
+            if (socket !== job.socket || current == null || current.id != job.lease.id || current.scene != job.lease.scene ||
+                !PlaybackStatus.connected || !PlaybackStatus.allowsPlayback(job.lease.scene) ||
+                AppState.api.installationRevoked || !credentialIsCurrent()) return@finish
+            job.stopped = true
+            PlaybackStatus.stopVersion.incrementAndGet()
+            lastFinished = interruption.message
+            stopAudio(interruption.message)
+            val title = if (interruption == UsbAudioFocusInterruption.UNAVAILABLE) "系统音频暂不可用 · 已停声" else "系统音频中断 · 已停声"
+            noticeIssue = PlaybackNotice(title, CHECK_AUDIO_FOCUS)
+            acknowledge(job, "stopped", interruption.code)
+            updateNotification()
         }
     }
 
@@ -520,9 +547,14 @@ internal class PlaybackService : Service() {
     private fun credentialIsCurrent() = credential?.let { AppState.api.isCurrent(it.scope) } == true
 
     private fun acknowledge(job: Delivery, state: String, code: String? = null) {
-        if (socket !== job.socket) return
+        if (Looper.myLooper() != main.looper) {
+            main.post { acknowledge(job, state, code) }
+            return
+        }
+        if (socket !== job.socket || state == "playing" && job.stopped) return
+        job.ack += 1
         job.socket.send(json("v" to 1, "type" to "playback_ack",
-            "event_id" to UUID.randomUUID().toString(), "ack_seq" to job.ack.incrementAndGet(),
+            "event_id" to UUID.randomUUID().toString(), "ack_seq" to job.ack,
             "session_id" to job.lease.session, "task_id" to job.taskId,
             "generation" to job.lease.generation, "lease_id" to job.lease.id,
             "payload" to json("status" to state).apply { code?.let { put("error_code", it) } }).toString())
@@ -635,7 +667,7 @@ internal class PlaybackService : Service() {
         val scene = PlaybackScene(session, generation)
     }
     private class Delivery(val taskId: String, val lease: Lease, val deadline: Long, val socket: WebSocket) {
-        val ack = AtomicInteger()
+        var ack = 0
         @Volatile var stopped = false
     }
 

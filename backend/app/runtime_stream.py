@@ -12,7 +12,7 @@ from .models import Installation
 from .narration_runtime import current_task_content, disable_narration, finish_sentence, prepare_sentence, task_voice_available
 from .runtime import (OCCUPIED, SIGNAL_TIMEOUT, expire_active, fixture_audio, id_value, incident, invalidate,
                       lease_deadline, room_grant, stamp, transfer_protection_active)
-from .runtime_contracts import VOICE_DISABLED, allows_receipt, safe_status_reason_code, utc
+from .runtime_contracts import AUDIO_FOCUS_INTERRUPTION_CODES, VOICE_DISABLED, allows_receipt, safe_status_reason_code, utc
 from .runtime_models import CommentEvent, DeviceSignal, LiveSession, PlaybackReceipt, PlaybackTask
 from .security import authenticate_token
 
@@ -21,32 +21,54 @@ stream_router = APIRouter()
 
 def acknowledge(db, row, device_id, message, now):
     payload = message.get("payload")
-    if not isinstance(payload, dict) or not row or message.get("session_id") != row.id or message.get("generation") != row.generation:
+    generation = message.get("generation")
+    if (not isinstance(payload, dict) or not row or message.get("session_id") != row.id
+            or type(generation) is not int or generation != row.generation):
         return
     task_id = message.get("task_id")
     event_id = message.get("event_id")
     ack_seq = message.get("ack_seq")
-    if not isinstance(task_id, str) or not isinstance(event_id, str) or not 1 <= len(event_id) <= 64 or type(ack_seq) is not int or not 0 <= ack_seq < 2**31:
+    if (not isinstance(task_id, str) or not 1 <= len(task_id) <= 36 or "\0" in task_id
+            or not isinstance(event_id, str) or not 1 <= len(event_id) <= 64 or "\0" in event_id
+            or type(ack_seq) is not int or not 0 <= ack_seq < 2**31):
         return
     if row.status != "active" or row.device_id != device_id or message.get("lease_id") != row.lease_id:
         return
     task = db.get(PlaybackTask, task_id, with_for_update=True)
     status = payload.get("status")
-    if not task or task.session_id != row.id or task.generation != row.generation or not isinstance(status, str) or not allows_receipt(task.status, status):
+    if not task or task.session_id != row.id or task.generation != row.generation or not isinstance(status, str):
         return
     if task.delivery_device_id is not None and task.delivery_device_id != device_id:
+        return
+    reason = payload.get("error_code")
+    focus_stop = status == "stopped" and reason in AUDIO_FOCUS_INTERRUPTION_CODES
+    if focus_stop and (row.mode != "attended" or not row.lease_id
+                       or task.delivery_device_id != device_id or task.dispatched_at is None):
+        return
+    can_record = allows_receipt(task.status, status)
+    # Expiry can win the race with a local stop, even on a task the device was already playing.
+    if not can_record and not (focus_stop and task.status == "expired"):
         return
     highest = db.scalar(select(func.max(PlaybackReceipt.ack_seq)).where(PlaybackReceipt.task_id == task.id, PlaybackReceipt.device_id == device_id))
     if db.get(PlaybackReceipt, event_id) or (highest is not None and ack_seq <= highest):
         return
+    if focus_stop:
+        now = datetime.now(UTC)
+        expire_active(db, row, now)
+        if row.status != "active":
+            return
     if status == "playing" and utc(task.expires_at) <= now:
         return
-    task.status = status
-    db.add(PlaybackReceipt(event_id=event_id, task_id=task.id, device_id=device_id, ack_seq=ack_seq, status=status, received_at=now))
-    if status in {"completed", "expired", "stopped", "failed"}:
-        finish_sentence(db, row, task, now)
-    if status == "failed":
-        incident(db, row, "device_playback_failed", now)
+    if can_record:
+        task.status = status
+        db.add(PlaybackReceipt(event_id=event_id, task_id=task.id, device_id=device_id, ack_seq=ack_seq, status=status, received_at=now))
+        if status in {"completed", "expired", "stopped", "failed"}:
+            finish_sentence(db, row, task, now)
+        if status == "failed":
+            incident(db, row, "device_playback_failed", now)
+    if focus_stop:
+        invalidate(db, row, "paused", reason=reason)
+        incident(db, row, reason, now)
 
 
 def next_play(db, row, signal, now, media):

@@ -352,6 +352,8 @@ Android「开播检查」针对当前所选房间和模式，显示本机 USB �
 
 `sync` 和 `cancel` 的 `payload.status_reason_code` 是同场状态诊断。`idle` 时为空。播放和停声继续按既有场次、代次和租约执行。
 
+Android 遇到系统音频焦点中断时，通过 `playback_ack` 上报 `status=stopped`，并用 `error_code` 区分 `audio_focus_lost` 与 `audio_focus_unavailable`。后端核对当前值守场次、设备连接、派发任务、租约、代次和回执序号，再暂停场次、作废旧队列及记录一次设备异常。若该任务已按期限标记过期，保留原任务和回执，仍可按同场有效租约确认保护暂停。设备在线及 USB 回送状态继续按各自数据展示。恢复使用 Android 原有检查和手动确认，并进入新代次。
+
 Android 将手动开场或恢复的本机许可绑定到服务端接受的场次 ID 和代次。接收任务和写入 USB PCM 时都匹配该许可、连接及租约。同场较新代次或确认的暂停和结束撤销旧许可。在本次连接尚未收到该场次的状态或租约时，空闲帧可能属于开场前的快照，应用保留等待提示，待下一次场次核对。其他场次或代次的任务仍会被拒绝。
 
 Android 在有效 USB 路由上检查 `AudioTrack` 播放头。播放头走过路由检测写入的静音并越过语音 PCM 第一帧后，发送一次 `playing`。播放头到达语音结束位置，再记录 `completed`。首次写入语音 PCM 前仍持久保存任务去重状态。回执描述本机播放，观众端是否可听通过独立设备核验。[Android AudioTrack](https://developer.android.com/reference/android/media/AudioTrack#getPlaybackHeadPosition())
@@ -372,6 +374,8 @@ Android 在有效 USB 路由上检查 `AudioTrack` 播放头。播放头走过�
 4. 同机 Android 播放与抖音收音先在目标机型验证。真人麦需要可用的独立混音路径。目标机型同机共存失败时，改用 PC 或第二台 Android 播放，把语音和真人麦混合后送入直播手机的外置输入。
 
 [Android USB 数字音频](https://source.android.com/docs/core/audio/usb) · [AudioTrack 实际路由](https://developer.android.com/reference/android/media/AudioTrack#getRoutedDevice()) · [Android 后台媒体播放](https://developer.android.com/media/media3/session/background-playback)
+
+终端只在播放短句、试听或回送测试音时申请临时音频焦点，并在本次音轨结束后释放。系统拒绝焦点时有明确提示。收到焦点收回回调时，立即暂停并清空音轨，值守送音同时撤销本机许可。试听和离线回送测试在本机结束。系统恢复焦点后，值守由现场人员核对并手动恢复。短时焦点请求允许另一应用按系统策略降低音量，同机抖音采音及来电效果须在目标机型实测。[Android 音频焦点](https://developer.android.com/media/optimize/audio-focus)
 
 ### 8.3 联调与上线检查
 

@@ -44,6 +44,7 @@ internal data class SceneRecoveryGuidance(val reason: String, val check: String)
 
 private const val CHECK_SOURCE = "在抖音核对所选房间的直播状态，请管理员检查评论源连接。"
 private const val CHECK_DEVICE = "在设备页连接设备通道并验证 USB 回送，再检查开播条件。"
+internal const val CHECK_AUDIO_FOCUS = "结束通话或关闭占用音频的应用后，回到直播页核对场次和设备，再手动恢复。"
 private const val CHECK_AUTHORIZATION = "请管理员核对商户有效期、所选房间的授权及当前模式。"
 internal const val CHECK_DEFAULT_VOICE = "先在「我的」同步配置，再在「回复」选择并保存可用的默认音色。"
 
@@ -67,6 +68,8 @@ private val sceneRecoveryReasons = mapOf(
     "source_unavailable" to SceneRecoveryGuidance("评论源服务暂不可用", CHECK_SOURCE),
     "source_unknown" to SceneRecoveryGuidance("抖音直播状态待核对", CHECK_SOURCE),
     "platform_session_changed" to SceneRecoveryGuidance("抖音直播场次已变化", "确认抖音当前直播场次后，在 Android 准备新的助播场次。"),
+    "audio_focus_lost" to SceneRecoveryGuidance("系统音频已中断，送音已停止", CHECK_AUDIO_FOCUS),
+    "audio_focus_unavailable" to SceneRecoveryGuidance("系统音频暂不可用，送音已停止", CHECK_AUDIO_FOCUS),
     "access_revoked" to SceneRecoveryGuidance("助播访问权限已撤销", CHECK_AUTHORIZATION),
     "authorization_revoked" to SceneRecoveryGuidance("房间授权或当前模式权限已变化", CHECK_AUTHORIZATION),
     "android_logout" to SceneRecoveryGuidance("Android 已退出该登录会话", "重新登录后先核对直播间和设备状态。"),

@@ -1,3 +1,12 @@
+const audioFocusLabels = {
+  audio_focus_lost: 'Android 系统音频焦点已中断',
+  audio_focus_unavailable: 'Android 暂未取得系统音频焦点',
+};
+
+export function audioFocusReason(code) {
+  return typeof code === 'string' && Object.hasOwn(audioFocusLabels, code) ? audioFocusLabels[code] : null;
+}
+
 const labels = {
   user_paused: '用户主动暂停',
   manual_takeover: '用户已接管播报',
@@ -37,5 +46,6 @@ const statusLabels = { paused: '暂停原因', stopping: '结束原因', ended: 
 
 export function sessionStatusReason({ status, status_reason_code: code }) {
   if (!Object.hasOwn(statusLabels, status)) return null;
-  return [statusLabels[status], typeof code === 'string' && Object.hasOwn(labels, code) ? labels[code] : '暂无记录'];
+  const label = typeof code === 'string' && Object.hasOwn(labels, code) ? labels[code] : null;
+  return [statusLabels[status], audioFocusReason(code) || label || '暂无记录'];
 }

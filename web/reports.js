@@ -2,7 +2,7 @@ import { el, button, field, options, heading, panel, table, facts, empty, notice
 import { readCursorPages } from './api.js';
 import { deviceStatusPanel } from './device-status.js';
 import { diagnosticSessionsPanel, sessionModeLabel, sessionSourceLabel } from './diagnostic-sessions.js';
-import { sessionStatusReason } from './session-status-reason.js';
+import { audioFocusReason, sessionStatusReason } from './session-status-reason.js';
 import { listenerChecksPanel } from './listener-checks.js';
 import { exceptionEventsPanel } from './exception-events.js';
 import { commentReviewPanel } from './comment-review.js';
@@ -39,8 +39,8 @@ const maxDashboardPage = 100;
 const latencyColumns = ['来源', '回复任务', '有效样本', '过期且无起播回执', 'P50（毫秒）', 'P95（毫秒）'];
 const latencyDescription = '从服务端收到评论算到收到设备的开始送音回执。观众侧听音需独立核对。';
 function incidentName(code) {
-  const sourceFault = sourceFaultName(code);
-  if (sourceFault) return sourceFault;
+  const knownReason = sourceFaultName(code) || audioFocusReason(code);
+  if (knownReason) return knownReason;
   if (Object.hasOwn(incidentLabels, code)) return incidentLabels[code];
   return typeof code === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(code) ? code : '其他运行异常';
 }
@@ -292,6 +292,7 @@ export async function showSessionDetail(api, id, roomName, { admin = false, task
       const reason = sessionStatusReason(data);
       const stopEvidence = sceneStopEvidence(data);
       const voiceRecovery = data.status === 'paused' && data.status_reason_code === 'voice_disabled';
+      const audioFocusRecovery = data.status === 'paused' && audioFocusReason(data.status_reason_code);
       playbackWarning.hidden = true;
       body.replaceChildren(facts([
         ...(admin ? [['商户', data.workspace_name]] : []), ['直播间', data.room_label], ['业务场次编号', data.id],
@@ -302,6 +303,7 @@ export async function showSessionDetail(api, id, roomName, { admin = false, task
         ...(data.narration_count != null ? [['已播讲解', number(data.narration_count)]] : []),
         ['异常次数', number(data.incident_count)], ['场次绑定终端', data.device_id], ['平台场次', data.platform_session_id],
       ]), ...(voiceRecovery ? [notice(`${admin ? '请让商户在' : '请在'}直播配置选择可用的默认音色并保存，再到 Android 手动恢复。`, 'notice warning')] : []),
+      ...(audioFocusRecovery ? [notice(`${admin ? '请让商户在' : '请在'}现场 Android 确认系统音频可用，检查 USB 音频后手动恢复。`, 'notice warning')] : []),
       ...(!admin ? [playbackStatusSection(data, playbackWarning)] : []), pipelineSection(data.pipeline),
       ...transferSections(data.device_transfers), el('h3', {}, '运行异常'),
       incidents.length ? table(['异常类型', '发生时间'], incidents.map((event) => [incidentName(event.code), datetime(event.occurred_at)])) : empty('本场暂无异常记录。'),

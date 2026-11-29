@@ -1,6 +1,6 @@
 import { el, button, heading, panel, table, empty, pill, datetime } from './ui.js';
 import { showSessionDetail, sourceFaultName } from './reports.js';
-import { sessionStatusReason } from './session-status-reason.js';
+import { audioFocusReason, sessionStatusReason } from './session-status-reason.js';
 
 const units = new Intl.NumberFormat('zh-CN');
 const refreshInterval = 15_000;
@@ -59,8 +59,8 @@ function badge(choices, value) {
 
 function faultName(code) {
   if (Object.hasOwn(drilldownAlerts, code)) return drilldownAlerts[code].label;
-  const sourceFault = sourceFaultName(code);
-  if (sourceFault) return sourceFault;
+  const knownReason = sourceFaultName(code) || audioFocusReason(code);
+  if (knownReason) return knownReason;
   if (Object.hasOwn(faultLabels, code)) return faultLabels[code];
   return typeof code === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(code) ? code : '其他运行异常';
 }

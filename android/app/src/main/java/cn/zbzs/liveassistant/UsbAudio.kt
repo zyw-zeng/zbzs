@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -56,7 +57,12 @@ internal object VerifiedRoute {
 internal class UsbAudio(context: Context) {
     private val manager = context.applicationContext.getSystemService(AudioManager::class.java)
     private val routeLock = Any()
-    private var activeTrack: AudioTrack? = null
+    private var activeClip: ActiveClip? = null
+
+    private class ActiveClip(val track: AudioTrack, val request: AudioFocusRequest,
+                             val onFocusInterrupted: (UsbAudioFocusInterruption) -> Unit) {
+        val focus = UsbAudioFocusLifetime()
+    }
 
     init {
         VerifiedRoute.observeRemovals(manager)
@@ -92,39 +98,84 @@ internal class UsbAudio(context: Context) {
         manager.unregisterAudioDeviceCallback(callback)
     }
 
-    fun stop() = synchronized(routeLock) {
-        activeTrack?.let {
-            runCatching { it.pause() }
-            runCatching { it.flush() }
+    fun stop() = stopClip()
+
+    private fun stopClip(expected: ActiveClip? = null) {
+        val clip = synchronized(routeLock) {
+            val current = activeClip ?: return
+            if (expected != null && current !== expected) return
+            activeClip = null
+            current.focus.close()
+            pauseAndFlush(current.track)
+            current
+        }
+        releaseFocus(clip)
+    }
+
+    private fun pauseAndFlush(track: AudioTrack) {
+        runCatching { track.pause() }
+        runCatching { track.flush() }
+    }
+
+    private fun releaseFocus(clip: ActiveClip) {
+        if (clip.focus.takeRelease()) runCatching { manager.abandonAudioFocusRequest(clip.request) }
+    }
+
+    private fun interruptFocus(clip: ActiveClip, reason: UsbAudioFocusInterruption) {
+        synchronized(routeLock) {
+            if (activeClip !== clip || !clip.focus.interrupt(reason)) return
+            pauseAndFlush(clip.track)
+        }
+        try {
+            clip.onFocusInterrupted(reason)
+        } finally {
+            releaseFocus(clip)
         }
     }
 
     @Synchronized
-    fun play(pcm: Pcm, stillValid: () -> Boolean, beforeSound: () -> Unit = {}, onPlaying: () -> Unit = {}) {
+    fun play(pcm: Pcm, stillValid: () -> Boolean, beforeSound: () -> Unit = {},
+             onFocusInterrupted: (UsbAudioFocusInterruption) -> Unit = {}, onPlaying: () -> Unit = {}) {
         val output = route().output ?: throw IOException("未发现 USB 音频输出")
-        playOn(output, pcm, stillValid, beforeSound, onPlaying)
+        playOn(output, pcm, stillValid, beforeSound, onFocusInterrupted, onPlaying)
     }
 
     @Synchronized
     private fun playOn(output: AudioDeviceInfo, pcm: Pcm, stillValid: () -> Boolean,
-                       beforeSound: () -> Unit = {}, onPlaying: () -> Unit = {}) {
+                       beforeSound: () -> Unit = {}, onFocusInterrupted: (UsbAudioFocusInterruption) -> Unit = {},
+                       onPlaying: () -> Unit = {}) {
         val mask = if (pcm.channels == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
         val minimum = AudioTrack.getMinBufferSize(pcm.sampleRate, mask, AudioFormat.ENCODING_PCM_16BIT)
         if (minimum <= 0) throw IOException("系统不支持此语音格式")
+        val attributes = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
+        val main = Handler(Looper.getMainLooper())
+        lateinit var clip: ActiveClip
+        val focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+            .setAudioAttributes(attributes)
+            .setWillPauseWhenDucked(true)
+            .setAcceptsDelayedFocusGain(false)
+            .setOnAudioFocusChangeListener({ change ->
+                if (isUsbAudioFocusLoss(change)) interruptFocus(clip, UsbAudioFocusInterruption.LOST)
+            }, main).build()
         val track = AudioTrack.Builder()
-            .setAudioAttributes(AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_MEDIA)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+            .setAudioAttributes(attributes)
             .setAudioFormat(AudioFormat.Builder()
                 .setSampleRate(pcm.sampleRate).setChannelMask(mask)
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
             .setBufferSizeInBytes(minimum)
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
+        clip = ActiveClip(track, focusRequest, onFocusInterrupted)
         var routingChanged: AudioRouting.OnRoutingChangedListener? = null
         var timeout = 0L
         fun verifyValid() {
+            clip.focus.requireOpen()
             if (!stillValid()) throw IOException("送音已停止")
+        }
+        fun verifyCall(reason: UsbAudioFocusInterruption) {
+            if (isTelephoneAudioMode(manager.mode)) interruptFocus(clip, reason)
+            verifyValid()
         }
         try {
             synchronized(routeLock) {
@@ -132,7 +183,21 @@ internal class UsbAudio(context: Context) {
                 if (track.state != AudioTrack.STATE_INITIALIZED || !track.setPreferredDevice(output)) {
                     throw IOException("无法选定 USB 音频设备")
                 }
-                activeTrack = track
+                activeClip = clip
+            }
+            verifyCall(UsbAudioFocusInterruption.UNAVAILABLE)
+            val granted = try {
+                manager.requestAudioFocus(focusRequest) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            } catch (_: SecurityException) {
+                false
+            } finally {
+                clip.focus.requestFinished()
+                releaseFocus(clip)
+            }
+            if (!granted) interruptFocus(clip, UsbAudioFocusInterruption.UNAVAILABLE)
+            verifyCall(UsbAudioFocusInterruption.LOST)
+            synchronized(routeLock) {
+                verifyValid()
                 track.play()
             }
             val frameBytes = pcm.channels * 2
@@ -148,17 +213,21 @@ internal class UsbAudio(context: Context) {
                 Thread.sleep(10)
             }
             routingChanged = AudioRouting.OnRoutingChangedListener {
-                if (track.routedDevice?.id != output.id) synchronized(routeLock) {
-                    if (activeTrack === track) stop()
-                }
+                if (track.routedDevice?.id != output.id) stopClip(clip)
             }
-            track.addOnRoutingChangedListener(routingChanged, Handler(Looper.getMainLooper()))
+            track.addOnRoutingChangedListener(routingChanged, main)
+            var nextCallCheck = 0L
             fun verifyRoute() {
                 verifyValid()
                 if (track.routedDevice?.id != output.id ||
                     track.playState != AudioTrack.PLAYSTATE_PLAYING
                 ) throw IOException("USB 路由已切换，送音已停止")
-                if (SystemClock.elapsedRealtime() > timeout) throw IOException("USB 送音超时")
+                val now = SystemClock.elapsedRealtime()
+                if (now >= nextCallCheck) {
+                    verifyCall(UsbAudioFocusInterruption.LOST)
+                    nextCallCheck = now + 100
+                }
+                if (now > timeout) throw IOException("USB 送音超时")
             }
             val chunkSize = pcm.sampleRate / 100 * frameBytes
             val progress = UsbPlaybackProgress(silenceWritten / frameBytes, pcm.bytes.size / frameBytes)
@@ -181,20 +250,29 @@ internal class UsbAudio(context: Context) {
             }
             while (playedFrames() < progress.endFrame) Thread.sleep(5)
             verifyRoute()
+        } catch (error: Exception) {
+            clip.focus.throwInterruption()
+            throw error
         } finally {
-            synchronized(routeLock) {
-                routingChanged?.let { track.removeOnRoutingChangedListener(it) }
-                if (activeTrack === track) {
-                    stop()
-                    activeTrack = null
+            try {
+                synchronized(routeLock) {
+                    clip.focus.close()
+                    if (activeClip === clip) {
+                        activeClip = null
+                        pauseAndFlush(track)
+                    }
+                    routingChanged?.let { track.removeOnRoutingChangedListener(it) }
+                    track.release()
                 }
-                track.release()
+            } finally {
+                releaseFocus(clip)
             }
         }
     }
 
     fun verifyLoopback(selected: UsbRoute, stillValid: () -> Boolean) {
         if (!stillValid()) throw IOException("回送测试已取消")
+        if (isTelephoneAudioMode(manager.mode)) throw UsbAudioFocusException(UsbAudioFocusInterruption.UNAVAILABLE)
         val input = selected.input ?: throw IOException("未检测到 USB 麦克风")
         val output = selected.output ?: throw IOException("未检测到 USB 音频输出")
         if (route().loopbackPorts != selected.loopbackPorts) throw IOException("测试期间 USB 路由已更换")
