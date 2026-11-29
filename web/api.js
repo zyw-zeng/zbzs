@@ -1,5 +1,6 @@
 const base = '/api/v1/live';
 const storageKey = 'live-assistant.web.refresh';
+const refreshDeadlineMs = 5_000;
 let tokens = null;
 let refreshInFlight = null;
 let authGeneration = 0;
@@ -49,6 +50,7 @@ async function request(path, { method = 'GET', body, headers = {}, token, signal
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const envelope = await response.json().catch(() => null);
+  signal?.throwIfAborted();
   const requestId = envelope?.request_id;
   if (!response.ok) throw new ApiError(response.status, envelope?.error, requestId);
   if (!envelope && response.status !== 204) throw new ApiError(502, { message: '服务返回了无效响应。' });
@@ -61,7 +63,7 @@ function refreshSession() {
   if (refreshInFlight) return refreshInFlight;
   const generation = authGeneration;
   const pending = request('/auth/refresh', {
-    method: 'POST', body: { refresh_token: credential },
+    method: 'POST', body: { refresh_token: credential }, signal: AbortSignal.timeout(refreshDeadlineMs),
   }).then(({ data }) => {
     if (generation !== authGeneration) throw new ApiError(401, { message: '会话已结束。' });
     saveTokens(data);
@@ -74,6 +76,21 @@ function refreshSession() {
   });
   refreshInFlight = pending;
   return pending;
+}
+
+async function waitForRefresh(signal) {
+  if (!signal) return refreshSession();
+  signal.throwIfAborted();
+  let onAbort;
+  const aborted = new Promise((_, reject) => {
+    onAbort = () => reject(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([refreshSession(), aborted]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
 }
 
 export async function login(username, password) {
@@ -123,7 +140,7 @@ export async function api(path, options = {}) {
   } catch (error) {
     if (error.status !== 401 || options.signal?.aborted || generation !== authGeneration) throw error;
     try {
-      if (!tokens?.access || tokens.access === access) await refreshSession();
+      if (!tokens?.access || tokens.access === access) await waitForRefresh(options.signal);
     } catch (refreshError) {
       if ([401, 403].includes(refreshError.status) && (generation === authGeneration || !tokens)) {
         clearTokens();
@@ -132,6 +149,7 @@ export async function api(path, options = {}) {
       throw refreshError;
     }
     if (generation !== authGeneration) throw error;
+    options.signal?.throwIfAborted();
     return request(path, { ...options, token: tokens?.access });
   }
 }

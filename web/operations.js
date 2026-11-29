@@ -4,6 +4,7 @@ import { audioFocusReason, sessionStatusReason } from './session-status-reason.j
 
 const units = new Intl.NumberFormat('zh-CN');
 const refreshInterval = 15_000;
+const readDeadlineMs = 10_000;
 const localTime = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
 });
@@ -255,8 +256,10 @@ export async function renderOperations(container, api, signal) {
     refresh.textContent = '读取中…';
     snapshot.setAttribute('aria-busy', 'true');
     if (!lastTime) snapshot.replaceChildren(empty('正在读取运行诊断…'));
+    const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(readDeadlineMs)]);
     try {
-      const { data } = await api('/admin/operations?limit=30');
+      const { data } = await api('/admin/operations?limit=30', { signal: requestSignal });
+      requestSignal.throwIfAborted();
       // The browser restores focus to the opener when the modal closes.
       if (!attached() || document.querySelector('dialog[open]')) return;
       drawSnapshot(data);
@@ -264,12 +267,11 @@ export async function renderOperations(container, api, signal) {
       timestamp.textContent = `快照 ${lastTime} · 北京时间`;
       error.hidden = true;
     } catch (failure) {
-      if (failure.name === 'AbortError') stop();
-      else if (attached()) {
-        if (error.hidden) {
-          errorMessage.textContent = lastTime ? '刷新诊断失败。下方保留上次成功的快照。' : '运行诊断读取失败，请重试。';
-          error.hidden = false;
-        }
+      if (attached()) {
+        const timeout = failure.name === 'TimeoutError';
+        errorMessage.textContent = `${timeout ? '读取运行诊断超时。' : '运行诊断读取失败。'}${lastTime
+          ? '下方保留上次成功的快照。' : '请重试。'}`;
+        error.hidden = false;
         if (lastTime) timestamp.textContent = `上次成功快照 ${lastTime} · 北京时间`;
         else snapshot.replaceChildren();
       }
