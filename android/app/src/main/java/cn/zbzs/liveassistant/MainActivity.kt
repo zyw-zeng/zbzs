@@ -83,10 +83,8 @@ class MainActivity : Activity() {
     private var faqRoom: FaqRoomTarget? = null
     private var faqView: LinearLayout? = null
     private val faqEditors = mutableMapOf<String, FaqEditor>()
-    private var factRoomId = ""
-    private var knowledge: List<JSONObject>? = null
-    private var factEditor: FactEditor? = null
-    private var factRequestKey: ActionKey? = null
+    private var factView: LinearLayout? = null
+    private val factRooms = FactRoomDrafts<LoginScope, FactRoomEditor>()
     private var narrationEditor: NarrationEditor? = null
     private var narrationRequestKey: ActionKey? = null
     private var serverAddress = ""
@@ -289,6 +287,7 @@ class MainActivity : Activity() {
 
     private fun render() {
         faqView = null
+        factView = null
         temporaryLiveRoom?.let { (scope, roomId) ->
             if (!api.isCurrent(scope) || rooms.none { it.text("id") == roomId }) temporaryLiveRoom = null
         }
@@ -351,8 +350,10 @@ class MainActivity : Activity() {
                         currentPage = tab
                         render()
                         if (tab == "直播") refreshComments()
-                        if (tab == "回复" && knowledge == null) {
-                            preferredFactRoom()?.let { loadKnowledge(it.text("id")) }
+                        if (tab == "回复") {
+                            api.loginScope?.let { scope ->
+                                factRooms.selection(scope)?.takeIf { it.items == null }?.let { loadKnowledge(scope, it) }
+                            }
                         }
                     }
                     addView(item, LinearLayout.LayoutParams(0, dp(45), 1f).apply { setMargins(dp(3), 0, dp(3), 0) })
@@ -913,24 +914,40 @@ class MainActivity : Activity() {
     }
 
     private fun knowledgeCard(page: LinearLayout) {
+        val scope = api.loginScope?.takeIf(foregroundAuth::ownsLogin) ?: return
+        factRooms.useScope(scope)
         val card = page.card()
+        factView = card
         card.heading("商品事实", 18)
-        val room = preferredFactRoom()
+        val room = factRooms.selection(scope) ?: preferredRoom("")?.let { selectFactRoom(scope, it) }
         if (room == null) {
             card.description("请先添加获准直播间")
             return
         }
-        val roomSelector = card.selector(rooms.map { it.text("label") }, rooms.indexOf(room))
+        rooms.firstOrNull { it.text("id") == room.roomId }?.let { room.label = factRoomLabel(it) }
+        fun currentView() = factView === card && card.isAttachedToWindow && currentPage == "回复" &&
+            factRoomIsCurrent(scope, room)
+        val roomIds = rooms.map { it.text("id") }.filter(String::isNotEmpty)
+        val choices = if (room.roomId in roomIds) roomIds else roomIds + room.roomId
+        val mayWrite = factRoomCanWrite(room)
+        val roomSelector = card.selector(choices.map { id ->
+            if (id == room.roomId && !mayWrite) "${room.label}（授权不可用）"
+            else rooms.firstOrNull { it.text("id") == id }?.let(::factRoomLabel) ?: room.label
+        }, choices.indexOf(room.roomId)).apply { isEnabled = !busy }
         card.action("加载或刷新所选房间", false) {
-            val selected = rooms.getOrNull(roomSelector.selectedItemPosition) ?: return@action
-            loadKnowledge(selected.text("id"))
+            if (!currentView() || busy) return@action
+            val id = choices.getOrNull(roomSelector.selectedItemPosition) ?: return@action
+            val selected = rooms.firstOrNull { it.text("id") == id }
+            val target = selected?.let { selectFactRoom(scope, it) } ?: return@action
+            if (factRoomCanWrite(target)) loadKnowledge(scope, target) else render()
         }
-        val items = knowledge
-        if (items == null || room.text("id") != factRoomId) {
+        card.description("当前编辑房间  ${room.label}")
+        if (!mayWrite) card.description("该房间授权当前不可用。填写内容会保留，刷新共享配置后可再次核对。")
+        val items = room.items
+        if (items == null) {
             card.description("选择直播间后读取商品事实")
             return
         }
-        card.description("当前编辑房间  " + room.text("label"))
         if (items.isEmpty()) card.description("这个直播间还没有商品事实")
         val labels = items.map {
             val published = it.optInt("published_revision")
@@ -938,24 +955,27 @@ class MainActivity : Activity() {
             val draftLabel = if (published > 0 && published != draftVersion) " · 草稿 v$draftVersion" else ""
             "${it.text("product")} / ${it.text("topic")} · ${factStatus(it)}$draftLabel"
         }
-        val selected = items.indexOfFirst { it.text("id") == factEditor?.saved?.data?.text("id") }
-        val itemSelector = card.selector(listOf("新建商品事实") + labels, selected + 1)
+        val selected = items.indexOfFirst { it.text("id") == room.draft?.saved?.data?.text("id") }
+        val itemSelector = card.selector(listOf("新建商品事实") + labels, selected + 1).apply { isEnabled = !busy }
         card.action("打开所选条目", false) {
+            if (!currentView() || busy || !factRoomCanWrite(room)) return@action
             val id = items.getOrNull(itemSelector.selectedItemPosition - 1)?.text("id").orEmpty()
-            if (id.isEmpty()) {
-                factEditor = FactEditor(FactForm())
-                factRequestKey = null
-                render()
-            } else submit({ api.call("GET", "knowledge/$id") }) { result ->
-                factEditor = FactEditor(FactForm.from(result.data), result)
-                factRequestKey = null
-                render()
+            val active = room.draft
+            fun openSelected() {
+                if (!currentView() || busy || !factRoomCanWrite(room) || room.draft !== active) return
+                if (id.isEmpty()) {
+                    room.draft = FactDraft(FactForm())
+                    room.requestKey = null
+                    render()
+                } else readFact(scope, room, id)
             }
-        }
-        factEditor?.let { editFact(card, it) }
+            val savedForm = active?.saved?.data?.let(FactForm::from) ?: FactForm()
+            if (active != null && active.form != savedForm) {
+                confirm("放弃未保存的填写？", "打开所选商品事实将替换当前表单。") { openSelected() }
+            } else openSelected()
+        }.isEnabled = !busy && mayWrite
+        room.draft?.let { editFact(card, scope, room, it, ::currentView) }
     }
-
-    private fun preferredFactRoom(): JSONObject? = preferredRoom(factRoomId)
 
     private fun preferredRoom(roomId: String): JSONObject? =
         rooms.firstOrNull { it.text("id") == roomId }
@@ -965,17 +985,30 @@ class MainActivity : Activity() {
             ?: rooms.firstOrNull { it.text("id") == selectedRoom }
             ?: rooms.firstOrNull()
 
-    private fun loadKnowledge(roomId: String) {
-        if (roomId != factRoomId) {
-            factRoomId = roomId
-            knowledge = null
-            factEditor = null
-            factRequestKey = null
-        }
-        val encodedRoomId = URLEncoder.encode(roomId, "UTF-8")
-        submit({ collection("knowledge?room_id=$encodedRoomId&limit=100") }) { items ->
-            knowledge = items
-            render()
+    private fun factRoomLabel(room: JSONObject): String =
+        room.text("label").ifEmpty { room.text("room_key").ifEmpty { room.text("id") } }
+
+    private fun selectFactRoom(scope: LoginScope, room: JSONObject): FactRoomEditor? {
+        val id = room.text("id")
+        val label = factRoomLabel(room)
+        return factRooms.select(scope, id) { FactRoomEditor(id, label) }?.also { it.label = label }
+    }
+
+    private fun factRoomIsCurrent(scope: LoginScope, room: FactRoomEditor): Boolean =
+        loggedIn && api.isCurrent(scope) && foregroundAuth.ownsLogin(scope) && factRooms.isCurrent(scope, room.roomId, room)
+
+    private fun factRoomCanWrite(room: FactRoomEditor): Boolean =
+        !room.writeDenied && rooms.any { it.text("id") == room.roomId }
+
+    private fun loadKnowledge(scope: LoginScope, room: FactRoomEditor) {
+        if (!factRoomCanWrite(room)) return
+        val encodedRoomId = URLEncoder.encode(room.roomId, "UTF-8")
+        submitFact(scope, room, {
+            collection("knowledge?room_id=$encodedRoomId&limit=100", scope).onEach {
+                checkFactRoom(room, it)
+            }
+        }) { items ->
+            room.items = items
         }
     }
 
@@ -988,44 +1021,65 @@ class MainActivity : Activity() {
         return if (expiry != null && !expiry.isAfter(Instant.now())) "已到期 v$revision" else "已发布 v$revision"
     }
 
-    private fun editFact(card: LinearLayout, editor: FactEditor) {
-        val saved = editor.saved?.data
+    private fun editFact(card: LinearLayout, scope: LoginScope, room: FactRoomEditor, draft: FactDraft,
+                         currentView: () -> Boolean) {
+        val saved = draft.saved?.data
         if (saved != null) card.description("草稿 v${saved.optInt("draft_revision")} · ${factStatus(saved)}")
-        val product = card.field("商品", editor.form.product, "商品名称")
-        val topic = card.field("主题", editor.form.topic, "如 尺寸、安装")
-        val words = card.field("匹配词", editor.form.keywords, "每行一个匹配词", lines = 2)
-        val answer = card.field("已审核话术（最多 56 字）", editor.form.answer, "可以直接播报的短句", lines = 3)
-        val expiry = card.field("到期时间（选填）", editor.form.expiry, "本地时间 YYYY-MM-DD HH:mm")
-        fun readForm(): FactEditor = editor.copy(form = FactForm(
+        val product = card.field("商品", draft.form.product, "商品名称")
+        val topic = card.field("主题", draft.form.topic, "如 尺寸、安装")
+        val words = card.field("匹配词", draft.form.keywords, "每行一个匹配词", lines = 2)
+        val answer = card.field("已审核话术（最多 56 字）", draft.form.answer, "可以直接播报的短句", lines = 3)
+        val expiry = card.field("到期时间（选填）", draft.form.expiry, "本地时间 YYYY-MM-DD HH:mm")
+        fun canEdit() = currentView() && factRooms.canEdit(scope, room.roomId, room, busy)
+        listOf(product, topic, words, answer, expiry).forEach { it.isEnabled = !busy }
+        fun readDraft(): FactDraft = draft.copy(form = FactForm(
             product.text.toString().trim(), topic.text.toString().trim(), words.text.toString().trim(),
             answer.text.toString().trim(), expiry.text.toString().trim()
-        )).also { factEditor = it }
-        observeText(product, topic, words, answer, expiry) { readForm() }
+        )).also { room.draft = it }
+        observeText(product, topic, words, answer, expiry) { if (canEdit()) readDraft() }
 
-        if (editor.needsRefresh) {
+        if (draft.needsRefresh) {
             card.action("读取最新版本并保留填写", false) {
-                val entered = readForm()
+                if (!canEdit()) return@action
                 val id = saved?.text("id").orEmpty()
-                submit({ api.call("GET", "knowledge/$id") }) { newest ->
-                    factEditor = entered.copy(saved = newest, needsRefresh = false)
-                    factRequestKey = null
-                    notice = "已读取最新版本，保留了当前填写。请核对后再操作。"
-                    render()
-                }
+                if (id.isNotEmpty()) readFact(scope, room, id, readDraft().form)
             }
             return
         }
-        card.action("保存草稿") { saveFact(readForm()) }
+        val mayWrite = factRoomCanWrite(room)
+        card.action("保存草稿") {
+            if (canEdit() && factRoomCanWrite(room)) saveFact(scope, room, readDraft())
+        }.isEnabled = !busy && mayWrite
         if (saved != null) {
-            card.action("发布草稿", false) { updateFactPublication(readForm(), "publish") }
+            card.action("发布草稿", false) {
+                if (canEdit() && factRoomCanWrite(room)) updateFactPublication(scope, room, readDraft(), "publish")
+            }.isEnabled = !busy && mayWrite
             if (saved.optInt("published_revision") > 0) {
                 card.action("撤回已发布版本", false) {
-                    val entered = readForm()
+                    if (!canEdit()) return@action
+                    val entered = readDraft()
                     confirm("撤回商品事实", "撤回后停止用于新的回复，草稿会保留。") {
-                        updateFactPublication(entered, "withdraw")
+                        if (canEdit() && room.draft === entered) updateFactPublication(scope, room, entered, "withdraw")
                     }
                 }
             }
+        }
+    }
+
+    private fun checkFactRoom(room: FactRoomEditor, item: JSONObject, expectedId: String = ""): JSONObject {
+        val id = item.text("id")
+        if (item.text("room_id") != room.roomId || id.isEmpty() || expectedId.isNotEmpty() && id != expectedId) {
+            throw IOException("服务器返回的商品事实与当前房间不一致。")
+        }
+        return item
+    }
+
+    private fun readFact(scope: LoginScope, room: FactRoomEditor, id: String, retainedForm: FactForm? = null) {
+        submitFact(scope, room, {
+            api.call("GET", "knowledge/$id", expectedScope = scope).also { checkFactRoom(room, it.data, id) }
+        }) { result ->
+            applyFact(room, result, retainedForm)
+            if (retainedForm != null) notice = "已读取最新版本，保留了当前填写。请核对后再操作。"
         }
     }
 
@@ -1057,29 +1111,28 @@ class MainActivity : Activity() {
             "answer" to form.answer, "expires_at" to expiry?.toString())
     }
 
-    private fun saveFact(editor: FactEditor) {
-        val payload = factPayload(editor.form) ?: return
-        val id = editor.saved?.data?.text("id").orEmpty()
-        val etag = editor.saved?.etag
-        if (id.isEmpty()) payload.put("room_id", factRoomId)
-        val requestKey = if (id.isEmpty()) factKey("create:$payload") else null
-        submit({
-            factVersion {
-                if (id.isEmpty()) api.call("POST", "knowledge", payload, idempotencyKey = requestKey)
-                else api.call("PATCH", "knowledge/$id", payload, etag = etag
-                    ?: throw IOException("请先读取草稿版本"))
-            }
+    private fun saveFact(scope: LoginScope, room: FactRoomEditor, draft: FactDraft) {
+        val payload = factPayload(draft.form) ?: return
+        val id = draft.saved?.data?.text("id").orEmpty()
+        val etag = draft.saved?.etag
+        if (id.isEmpty()) payload.put("room_id", room.roomId)
+        val requestKey = if (id.isEmpty()) factKey(room, "create:$payload") else null
+        submitFact(scope, room, {
+            val result = if (id.isEmpty()) api.call("POST", "knowledge", payload, idempotencyKey = requestKey,
+                expectedScope = scope)
+            else api.call("PATCH", "knowledge/$id", payload, etag = etag
+                ?: throw IOException("请先读取草稿版本"), expectedScope = scope)
+            result.also { checkFactRoom(room, it.data, id) }
         }) { result ->
-            applyFact(result)
+            applyFact(room, result)
             notice = "商品事实草稿已保存"
-            render()
         }
     }
 
-    private fun updateFactPublication(editor: FactEditor, action: String) {
-        val saved = editor.saved ?: return
+    private fun updateFactPublication(scope: LoginScope, room: FactRoomEditor, draft: FactDraft, action: String) {
+        val saved = draft.saved ?: return
         if (action == "publish") {
-            val current = factPayload(editor.form) ?: return
+            val current = factPayload(draft.form) ?: return
             val stored = factPayload(FactForm.from(saved.data)) ?: return
             if (current.toString() != stored.toString()) {
                 failure = "请先保存当前填写，再发布草稿。"
@@ -1088,35 +1141,40 @@ class MainActivity : Activity() {
             }
         }
         val id = saved.data.text("id")
-        val key = factKey("$action:$id:${saved.etag}")
+        val key = factKey(room, "$action:$id:${saved.etag}")
+        submitFact(scope, room, {
+            api.call("POST", "knowledge/$id/$action", json(), etag = saved.etag
+                ?: throw IOException("请先读取草稿版本"), idempotencyKey = key, expectedScope = scope)
+                .also { checkFactRoom(room, it.data, id) }
+        }) { result ->
+            applyFact(room, result, if (action == "withdraw") draft.form else null)
+            notice = if (action == "publish") "商品事实已发布" else "已撤回商品事实，草稿已保留"
+        }
+    }
+
+    private fun factKey(room: FactRoomEditor, signature: String): String =
+        room.requestKey?.takeIf { it.signature == signature }?.value
+            ?: UUID.randomUUID().toString().also { room.requestKey = ActionKey(signature, it) }
+
+    private fun <T> submitFact(scope: LoginScope, room: FactRoomEditor, operation: () -> T, completed: (T) -> Unit) {
+        if (!factRoomIsCurrent(scope, room)) return
         submit({
-            factVersion {
-                api.call("POST", "knowledge/$id/$action", json(), etag = saved.etag
-                    ?: throw IOException("请先读取草稿版本"), idempotencyKey = key)
+            try {
+                operation()
+            } catch (error: IOException) {
+                throw FactRequestFailure(scope, room, error)
             }
         }) { result ->
-            applyFact(result, if (action == "withdraw") editor.form else null)
-            notice = if (action == "publish") "商品事实已发布" else "已撤回商品事实，草稿已保留"
+            if (factRoomIsCurrent(scope, room)) completed(result)
             render()
         }
     }
 
-    private fun factKey(signature: String): String =
-        factRequestKey?.takeIf { it.signature == signature }?.value
-            ?: UUID.randomUUID().toString().also { factRequestKey = ActionKey(signature, it) }
-
-    private fun factVersion(operation: () -> ApiReply): ApiReply = try {
-        operation()
-    } catch (error: ApiError) {
-        if (error.status == 412) throw FactConflict()
-        throw error
-    }
-
-    private fun applyFact(result: ApiReply, retainedForm: FactForm? = null) {
+    private fun applyFact(room: FactRoomEditor, result: ApiReply, retainedForm: FactForm? = null) {
         val id = result.data.text("id")
-        knowledge = listOf(result.data) + knowledge.orEmpty().filterNot { it.text("id") == id }
-        factEditor = FactEditor(retainedForm ?: FactForm.from(result.data), result)
-        factRequestKey = null
+        room.items = listOf(result.data) + room.items.orEmpty().filterNot { it.text("id") == id }
+        room.draft = FactDraft(retainedForm ?: FactForm.from(result.data), result)
+        room.requestKey = null
     }
 
     private fun narrationCard(page: LinearLayout) {
@@ -1723,6 +1781,7 @@ class MainActivity : Activity() {
             voices = snapshot.voices
             faqs = snapshot.faqs
             if (faqScope === scope) faqEditors.values.forEach { it.publishDenied = false }
+            factRooms.forEach(scope) { it.writeDenied = false }
             if (needsLocalSceneRestore()) restoreLocalScene()
             else render()
         }
@@ -3366,6 +3425,26 @@ class MainActivity : Activity() {
     }
 
     private fun handleError(error: Throwable) {
+        if (error is FactRequestFailure) {
+            val rejection = error.original as? ApiError
+            if (!factRoomIsCurrent(error.scope, error.room)) {
+                if (rejection?.status == 401 && foregroundAuth.ownsLogin(error.scope) &&
+                    api.loginScope == null && !api.hasCredentials) handleError(rejection)
+                return
+            }
+            when {
+                rejection?.status == 412 -> {
+                    error.room.draft = error.room.draft?.copy(needsRefresh = true)
+                    failure = "商品事实已从其他端更新。当前填写已保留，请读取最新版本后再保存。"
+                }
+                rejection?.status == 403 && rejection.code == "room_authorization_required" -> {
+                    error.room.writeDenied = true
+                    failure = "该直播间授权当前不可用。已保留填写内容，请刷新共享配置。"
+                }
+                else -> handleError(error.original)
+            }
+            return
+        }
         if (error is FaqRequestFailure) {
             val rejection = error.original as? ApiError
             if (!faqEditorIsCurrent(error.scope, error.target, error.editor)) {
@@ -3437,11 +3516,6 @@ class MainActivity : Activity() {
             api.clear()
             signOut()
         }
-        if (error is FactConflict) {
-            factEditor = factEditor?.copy(needsRefresh = true)
-            failure = "商品事实已从其他端更新。请读取最新版本后确认。"
-            return
-        }
         if (error is NarrationConflict) {
             narrationEditor = narrationEditor?.copy(needsRefresh = true)
             failure = "讲解稿已从其他端更新。读取最新版本后可继续编辑。"
@@ -3492,10 +3566,8 @@ class MainActivity : Activity() {
         faqRoom = null
         faqView = null
         faqEditors.clear()
-        factRoomId = ""
-        knowledge = null
-        factEditor = null
-        factRequestKey = null
+        factView = null
+        factRooms.useScope(null)
         narrationEditor = null
         narrationRequestKey = null
         currentActionKey = null
@@ -3624,7 +3696,13 @@ class MainActivity : Activity() {
                                      val action: String, val reasonCode: String, val evidence: CommentEvidence?)
     private data class CommentEvidence(val type: String, val id: String, val revision: String, val product: String,
                                        val topic: String, val selector: String)
-    private data class FactEditor(val form: FactForm, val saved: ApiReply? = null, val needsRefresh: Boolean = false)
+    private class FactRoomEditor(val roomId: String, var label: String) {
+        var items: List<JSONObject>? = null
+        var draft: FactDraft? = null
+        var requestKey: ActionKey? = null
+        var writeDenied = false
+    }
+    private data class FactDraft(val form: FactForm, val saved: ApiReply? = null, val needsRefresh: Boolean = false)
     private data class FactForm(val product: String = "", val topic: String = "", val keywords: String = "",
                                 val answer: String = "", val expiry: String = "") {
         companion object {
@@ -3648,7 +3726,8 @@ class MainActivity : Activity() {
     private class SessionConflict(val latest: JSONObject, message: String, val code: String, val scope: LoginScope,
                                   val sceneId: String) : IOException(message)
     private class ActivationOutcomeUnknown(val scope: LoginScope, val sceneId: String) : IOException(ACTIVATION_OUTCOME_UNKNOWN)
-    private class FactConflict : IOException()
+    private class FactRequestFailure(val scope: LoginScope, val room: FactRoomEditor,
+                                     val original: IOException) : IOException(original.message, original)
     private class NarrationConflict : IOException()
     private class ModelModeConflict : IOException()
     private class VoiceSettingsConflict(val scope: LoginScope, val rejectedVoiceId: String?,
