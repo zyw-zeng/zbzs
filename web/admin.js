@@ -93,6 +93,7 @@ export async function renderUser(container, api, id) {
   let auditRows = [];
   let auditSequence = 0;
   const audit = el('div');
+  const activity = el('div', { class: 'surface-body' });
   const accountArea = el('div', { class: 'stack' });
 
   async function loadAudit(cursor) {
@@ -119,6 +120,16 @@ export async function renderUser(container, api, id) {
     account = (await api(path)).data;
     drawAccount();
     await loadAudit();
+  }
+
+  async function loadActivity() {
+    activity.replaceChildren(empty('正在读取助播统计…'));
+    try {
+      const { data } = await api(`/admin/analytics/summary${query({ user_id: id, range_days: 7 })}`);
+      activity.replaceChildren(facts([['助播场次', data.session_count], ['已播答复', data.reply_count]]));
+    } catch (error) {
+      if (error.name !== 'AbortError') activity.replaceChildren(notice(message(error), 'inline-error'), button('重试', loadActivity));
+    }
   }
 
   function changeExpiry() {
@@ -174,6 +185,6 @@ export async function renderUser(container, api, id) {
         el('a', { class: 'btn', href: `#/admin/analytics?${new URLSearchParams({ user_id: id })}` }, '查看数据分析')))));
   }
   drawAccount();
-  container.replaceChildren(accountArea, panel('管理记录', '账号资格及密码操作审计。', audit));
-  await loadAudit();
+  container.replaceChildren(accountArea, panel('近 7 天助播', '', activity), panel('管理记录', '账号资格及密码操作审计。', audit));
+  await Promise.all([loadActivity(), loadAudit()]);
 }

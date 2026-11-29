@@ -6,8 +6,9 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy import func, select
 
+from .accounts import SHANGHAI, expiry_cutoff, merchant as merchant_account
 from .contracts import ApiError, success
-from .models import Membership, Room, Workspace
+from .models import Entitlement, Membership, Room, User, Workspace
 from .pipeline import pipeline_snapshot
 from .runtime import Db, SIGNAL_TIMEOUT, recent_comments, session_view, stamp
 from .runtime_contracts import report_window, utc
@@ -39,10 +40,33 @@ def report_counts(db, ids):
     return replies, incidents
 
 
-def report_result(db, report, days, workspace_id, room_id, cursor, limit):
+def account_status_counts(db, now, user_id):
+    enabled = Entitlement.disabled_at.is_(None)
+    unexpired = Entitlement.valid_until > now
+    renewal_cutoff = expiry_cutoff(now.astimezone(SHANGHAI).date() + timedelta(days=14))
+    workspaces = select(Membership.user_id, func.min(Membership.workspace_id).label("workspace_id")).join(
+        Entitlement, Entitlement.workspace_id == Membership.workspace_id,
+    ).group_by(Membership.user_id)
+    if user_id:
+        workspaces = workspaces.where(Membership.user_id == user_id)
+    # Match the workspace ordering used at login.
+    scope = workspaces.subquery()
+    count_accounts = func.count()
+    query = select(
+        count_accounts.filter(enabled, unexpired).label("active"),
+        count_accounts.filter(enabled, unexpired, Entitlement.valid_until <= renewal_cutoff).label("due_soon"),
+        count_accounts.filter(enabled, Entitlement.valid_until <= now).label("expired"),
+        count_accounts.filter(Entitlement.disabled_at.is_not(None)).label("disabled"),
+    ).select_from(User).join(scope, scope.c.user_id == User.id).join(
+        Entitlement, Entitlement.workspace_id == scope.c.workspace_id,
+    ).where(User.role == "merchant")
+    return dict(db.execute(query).mappings().one())
+
+
+def report_result(db, report, days, workspace_id, room_id, cursor, limit, *, now=None):
     if days not in {7, 30}:
         raise ApiError(422, "invalid_report_days", "统计区间只能选择 7 天或 30 天。")
-    now = datetime.now(UTC)
+    now = now if now is not None else datetime.now(UTC)
     start, end = report_window(now, days)
     sessions = report_rows(db, start, end, workspace_id, room_id)
     replies, incidents = report_counts(db, [row.id for row in sessions])
@@ -104,10 +128,13 @@ def admin_report(report: Report, request: Request, db: Db, actor: Admin, range_d
                  user_id: str | None = None, cursor: str | None = None, limit: int = Query(50, ge=1, le=100)):
     workspace_id = None
     if user_id:
-        workspace_id = db.scalar(select(Membership.workspace_id).where(Membership.user_id == user_id).limit(1))
-        if not workspace_id:
-            raise ApiError(404, "user_not_found", "商户不存在。")
-    return success(request, report_result(db, report, range_days, workspace_id, None, cursor, limit))
+        _, workspace, _ = merchant_account(db, user_id)
+        workspace_id = workspace.id
+    now = datetime.now(UTC)
+    result = report_result(db, report, range_days, workspace_id, None, cursor, limit, now=now)
+    if report == "summary":
+        result["account_status"] = account_status_counts(db, now, user_id)
+    return success(request, result)
 
 
 def report_detail(db, session_id, workspace_id):

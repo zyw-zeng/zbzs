@@ -314,6 +314,7 @@ Android 在确认音轨开始送音时记录 `playing`，按播放位置确认�
 | 指标 | 计算规则 |
 | --- | --- |
 | 助播场次、活跃商户 | 按场次 ID 计数，活跃商户为该集合中去重的 `workspace_id`。趋势按业务日的场次启动时间分桶，补全无场次的日期 |
+| 当前账号资格 | 管理员总览按查询时点和所选商户展示有效、待续期、过期和停用数量。待续期包含从今天到第 14 天内到期的有效账号。所选最后一天仍有效，已停用优先归为停用。时间范围切换只影响助播统计 |
 | 已播答复 | 只计上述场次下 `task_kind=reply` 且持久化为 `completed` 的任务，按 `task_id` 去重。分桶继承场次启动业务日，跨午夜完成仍计入归属场次，终端完成送音与观众可听分别统计 |
 | 异常场次 | 场次集合中至少有一个已登记异常的场次，单场只计一次 |
 | 异常次数与分类 | 按稳定的异常事件 ID 计数，按类别分组。重传复用事件 ID，恢复后再失败形成新事件。持续性故障在一次异常开放期间只计一次 |
@@ -359,7 +360,7 @@ Android 在确认音轨开始送音时记录 `playing`，按播放位置确认�
 | `GET/PATCH /admin/users/{id}` | 管理员查看账号详情或更新服务有效期。有效期所选日期当天有效，后台按业务时区次日零点换算为 UTC 截止 |
 | `POST /admin/users/{id}/disable`、`/reactivate`、`/reset-password` | 管理员提交 `reason` 写审计。停用与重置撤销目标会话、刷新权限和关联播放租约，终止旧任务。重新启用后由商户重新登录及开场。历史数据保留 |
 | `GET /admin/users/{id}/audit` | 管理员查看受限账号审计分页，返回操作者、动作、理由、时间和结果 |
-| `GET /admin/analytics/{summary,trends,sessions,exceptions}`、`GET /admin/analytics/sessions/{id}` | 管理员使用 `range_days=7` 或 `30` 与可选 `user_id`，获取平台统计、趋势、场次列表、异常明细或单场详情 |
+| `GET /admin/analytics/{summary,trends,sessions,exceptions}`、`GET /admin/analytics/sessions/{id}` | 管理员使用 `range_days=7` 或 `30` 与可选 `user_id`，获取平台统计、趋势、场次列表、异常明细或单场详情。`summary` 的 `account_status` 包含 `active`、`due_soon`、`expired`、`disabled`，与 `as_of` 取同一时点。管理员用户详情复用按账号筛选的 7 天汇总 |
 | `GET /admin/operations` | 平台管理员读取 worker 心跳、当前场次的评论源与设备状态、待播时间和回执，以及近 15 分钟的来源、语音和设备故障。默认返回最近 30 个占用中的场次，每次最多 100 个 |
 
 ### 10.3 商户共享配置、报表与 Android 操作

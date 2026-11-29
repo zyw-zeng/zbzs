@@ -154,7 +154,8 @@ export async function renderReports(container, api, mode, { overview = false, us
   const sessions = panel(overview ? '最近助播' : '场次明细', '列出当前筛选范围内的会话。', sessionBody);
   const exceptions = panel('异常分类', '按异常事件次数汇总。', exceptionBody);
   const trends = panel('助播趋势', '按北京时间和场次开场日期统计。', trendBody);
-  const current = panel('实时状态', '显示服务端最近的状态快照。', recentStatus);
+  const current = panel('当前资格与设备', '资格和设备状态按所选商户显示当前快照。', recentStatus,
+    el('a', { href: '#/admin/users', class: 'btn btn-small' }, '管理用户'));
   const title = overview ? '平台总览' : (admin ? '数据分析' : '数据统计');
   container.replaceChildren(heading(title, admin ? '查看账号使用和直播运行情况。' : '查看本工作区的助播记录和运行异常。', filters), filterWarning, metrics,
     overview ? el('div', { class: 'report-grid' }, sessions, current) : el('div', { class: 'report-grid' }, trends, exceptions),
@@ -169,13 +170,19 @@ export async function renderReports(container, api, mode, { overview = false, us
   }
 
   function drawSummary(data) {
-    const indicators = admin
+    const accounts = data.account_status || {};
+    const indicators = admin && overview
+      ? [['当前有效用户', accounts.active], ['活跃商户', data.active_users], ['助播场次', data.session_count], ['异常场次', data.incident_session_count]]
+      : admin
       ? [['活跃商户', data.active_users], ['助播场次', data.session_count], ['已播答复', data.reply_count], ['异常场次', data.incident_session_count]]
       : [['助播场次', data.session_count], ['已播答复', data.reply_count], ['异常场次', data.incident_session_count], ['异常次数', data.incident_count]];
     metrics.replaceChildren(...indicators.map(([label, value]) => metric(label, value)));
-    recentStatus.replaceChildren(el('div', { class: 'surface-body' }, facts([
-      ['正在助播', number(data.active_sessions)], ['在线设备', number(data.online_devices)], ['快照时间', datetime(data.as_of)],
-    ])));
+    if (admin && overview) {
+      recentStatus.replaceChildren(el('div', { class: 'surface-body' }, facts([
+        ['14 天内待续期', number(accounts.due_soon)], ['已过期', number(accounts.expired)], ['已停用', number(accounts.disabled)],
+        ['正在助播', number(data.active_sessions)], ['在线设备', number(data.online_devices)], ['快照时间', datetime(data.as_of)],
+      ])));
+    }
     if (data.window_start && data.window_end) windowNode.textContent = `统计日期 ${businessDay(data.window_start)} 至 ${validityDay(data.window_end)} · 北京时间`;
   }
 
@@ -258,7 +265,10 @@ export async function renderReports(container, api, mode, { overview = false, us
       return api(`${prefix}${path}`).then(({ data }) => {
         if (generation === sequence) draw(data);
       }).catch((error) => {
-        if (generation === sequence && error.name !== 'AbortError') section.replaceChildren(loadError(error, load));
+        if (generation === sequence && error.name !== 'AbortError') {
+          section.replaceChildren(loadError(error, load));
+          if (overview && section === metrics) recentStatus.replaceChildren(empty('暂时无法读取当前状态。'));
+        }
       });
     }
     const requests = [fetchSection(`/summary${params}`, metrics, drawSummary),

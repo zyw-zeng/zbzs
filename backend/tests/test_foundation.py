@@ -3,9 +3,10 @@ from datetime import UTC, date, datetime, time, timedelta
 import pytest
 from fastapi.testclient import TestClient
 
-from app import accounts, security
+from app import accounts, runtime_reports, security
 from app.config import Settings
 from app.main import create_app
+from app.models import Entitlement, Membership, Workspace
 
 
 PREFIX = "/api/v1/live"
@@ -158,3 +159,52 @@ def test_disable_and_reactivate_preserve_account_but_revoke_sessions(client):
     assert login(client, "shop_f", user["initial_password"])["user"]["id"] == user["id"]
     actions = call(client, "GET", path + "/audit", admin).json()["data"]["items"]
     assert [row["action"] for row in actions] == ["reactivate", "disable", "create_user"]
+
+
+def test_admin_summary_counts_current_account_qualifications_in_beijing(client, monkeypatch):
+    admin = login(client, "test_admin", "Test-only-pass-123")["access_token"]
+    users = {state: onboard(client, admin, f"shop_{state}")[2]
+             for state in ("today", "due", "later", "expired", "disabled")}
+    merchant = login(client, "shop_later", users["later"]["initial_password"])["access_token"]
+    today = datetime.now(accounts.SHANGHAI).date()
+    now = datetime.combine(today, time.min, accounts.SHANGHAI).astimezone(UTC)
+
+    class ReportClock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr(runtime_reports, "datetime", ReportClock)
+    offsets = {"today": 0, "due": 14, "later": 15, "expired": -1, "disabled": -1}
+    with client.app.state.session_factory.begin() as db:
+        for state, user in users.items():
+            entitlement = db.get(Entitlement, user["workspace_id"])
+            entitlement.valid_until = accounts.expiry_cutoff(today + timedelta(days=offsets[state]))
+            if state == "disabled":
+                entitlement.disabled_at = now - timedelta(seconds=1)
+        alternate = Workspace(id="z-previous-membership", name="测试历史工作区")
+        db.add(alternate)
+        db.flush()
+        db.add_all([Membership(user_id=users["later"]["id"], workspace_id=alternate.id),
+                    Entitlement(workspace_id=alternate.id, valid_until=now, disabled_at=now)])
+
+    summary_path = "/admin/analytics/summary"
+    for days in (7, 30):
+        response = call(client, "GET", summary_path, admin, params={"range_days": days})
+        assert response.status_code == 200, response.text
+        summary = response.json()["data"]
+        assert summary["as_of"] == now.isoformat()
+        assert summary["active_users"] == summary["session_count"] == 0
+        assert summary["account_status"] == {"active": 3, "due_soon": 2, "expired": 1, "disabled": 1}
+
+    empty_counts = {"active": 0, "due_soon": 0, "expired": 0, "disabled": 0}
+    scoped_counts = {"due": {"active": 1, "due_soon": 1}, "later": {"active": 1}, "disabled": {"disabled": 1}}
+    for state, counts in scoped_counts.items():
+        response = call(client, "GET", summary_path, admin, params={"user_id": users[state]["id"]})
+        assert response.status_code == 200, response.text
+        assert response.json()["data"]["account_status"] == {**empty_counts, **counts}
+
+    assert call(client, "GET", summary_path, merchant).status_code == 403
+    merchant_report = call(client, "GET", "/reports/summary", merchant)
+    assert merchant_report.status_code == 200 and "account_status" not in merchant_report.json()["data"]
+    assert "account_status" not in call(client, "GET", "/admin/analytics/trends", admin).json()["data"]
