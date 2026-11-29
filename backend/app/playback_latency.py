@@ -118,9 +118,12 @@ def recent_slow_replies(db: Session, now: datetime, since: datetime, budget_ms: 
 
 
 def playback_latency_report(db: Session, now: datetime, start: datetime, end: datetime,
-                            workspace_id: str | None, room_id: str | None, *, source: str | None = None) -> dict:
+                            workspace_id: str | None, room_id: str | None, *, source: str | None = None,
+                            scene_owner=None) -> dict:
     scope = [LiveSession.started_at >= start, LiveSession.started_at < end]
-    if workspace_id is not None:
+    if scene_owner is not None:
+        scope.append(scene_owner)
+    elif workspace_id is not None:
         scope.append(LiveSession.workspace_id == workspace_id)
     if room_id is not None:
         scope.append(LiveSession.room_id == room_id)

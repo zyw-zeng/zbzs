@@ -6,10 +6,10 @@ import pytest
 
 from app import runtime_reports, worker
 from app.models import Membership
-from app.runtime_models import CommentEvent
+from app.runtime_models import CommentEvent, DeviceSignal, LiveIncident
 from app.security import authenticate_token
 from test_audio_readiness import open_room
-from test_playback_latency import add_devices, add_scene
+from test_playback_latency import add_devices, add_scene, receipt, reply
 from test_runtime import data, login, send
 from test_worker import PLATFORM_SESSION_ID, provision, real_source_client
 
@@ -73,6 +73,85 @@ def test_admin_scene_reports_link_the_recorded_account_with_the_correct_managed_
     moved = get(f"{prefix}/sessions/{own_scene}")
     assert moved["merchant_username"] == owner["username"] and moved["merchant_user_id"] is None
     assert get(f"/admin/users/{owner['id']}")["workspace_id"] == other["workspace_id"]
+
+
+def test_admin_reports_use_recorded_account_across_workspaces(real_source_client, monkeypatch):
+    client = real_source_client
+    state = client.app.state
+    admin = login(client, "platform-admin", "local-worker-admin-only", "web")
+    owner, _, old_login, old_room = open_room(client, admin, "report-owner")
+    other, _, other_login, current_room = open_room(client, admin, "report-other")
+    checked_at = datetime.now(UTC)
+
+    class ReportClock(datetime):
+        @classmethod
+        def now(cls, zone):
+            return checked_at.astimezone(zone)
+
+    monkeypatch.setattr(runtime_reports, "datetime", ReportClock)
+
+    def record(db, token, room_id, age, latency, *, signal=False):
+        actor = authenticate_token(db, token, state.settings)
+        device, _ = add_devices(db, actor)
+        at = checked_at - timedelta(minutes=age)
+        scene = add_scene(db, actor, room_id, device, at)
+        scene.ended_at = at + timedelta(minutes=1)
+        observation = add_scene(db, actor, room_id, device, at, mode="shadow")
+        observation.ended_at = scene.ended_at
+        task = reply(db, scene, at, device=device)
+        receipt(db, task, device, latency)
+        receipt(db, task, device, latency + 100, seq=2, status="completed")
+        db.add(LiveIncident(id=str(uuid4()), session_id=scene.id, code="usb_unavailable", occurred_at=at))
+        if signal:
+            db.add(DeviceSignal(device_id=device, workspace_id=actor.workspace_id,
+                                connection_id=str(uuid4()), seen_at=checked_at, usb_ready=True))
+        return scene.id, observation.id
+
+    with state.session_factory.begin() as db:
+        before, before_observation = record(db, old_login, old_room, 20, 600, signal=True)
+        db.delete(db.get(Membership, (owner["workspace_id"], owner["id"])))
+        db.add(Membership(workspace_id=other["workspace_id"], user_id=owner["id"], role="member"))
+    current_login = login(client, owner["username"], owner["initial_password"], "android")
+    current_web = login(client, owner["username"], owner["initial_password"], "web")
+    with state.session_factory.begin() as db:
+        after, after_observation = record(db, current_login, current_room, 10, 900, signal=True)
+
+    def get(endpoint, params=None, *, actor=admin, prefix="/admin/analytics"):
+        return data(send(client, "GET", f"{prefix}/{endpoint}?{urlencode(params or {})}", actor))
+
+    assert get("dashboard")["summary"]["active_users"] == get("summary")["active_users"] == 1
+    with state.session_factory.begin() as db:
+        other_scene, _ = record(db, other_login, current_room, 6, 2400)
+
+    assert get("dashboard")["summary"]["active_users"] == get("summary")["active_users"] == 2
+    selected = {"user_id": owner["id"], "source": "douyinlive"}
+    dashboard = get("dashboard", {**selected, "limit": 1})
+    previous_page = get("dashboard", {**selected, "limit": 1, "cursor": dashboard["sessions"]["next_cursor"]})
+    assert previous_page["as_of"] == dashboard["as_of"]
+    rows = dashboard["sessions"]["items"] + previous_page["sessions"]["items"]
+    assert [row["id"] for row in rows] == [after, before]
+    assert [row["merchant_user_id"] for row in rows] == [owner["id"], None]
+    assert {row["merchant_username"] for row in rows} == {owner["username"]}
+    for summary in (dashboard["summary"], get("summary", selected)):
+        assert summary["active_users"] == summary["online_devices"] == 1
+        assert summary["session_count"] == summary["reply_count"] == summary["incident_count"] == 2
+        assert summary["account_status"]["active"] == 1
+    assert {row["id"] for row in get("sessions", selected)["items"]} == {after, before}
+    assert {row["id"] for row in get("diagnostic-sessions", selected)["items"]} == {after_observation, before_observation}
+    assert sum(row["session_count"] for row in get("trends", selected)["items"]) == 2
+    assert get("exceptions", selected)["items"] == [{"code": "usb_unavailable", "count": 2}]
+    events = get("exception-events", {**selected, "code": "usb_unavailable", "snapshot": dashboard["exceptions"]["snapshot"]})
+    assert {row["session_id"] for row in events["items"]} == {before, after}
+    for latency in (dashboard["playback_latency"], get("playback-latency", selected)):
+        group, = latency["items"]
+        assert group["reply_tasks"] == group["sample_count"] == 2
+        assert group["p95_ms"] == 900
+    outcomes, = dashboard["comment_outcomes"]["items"]
+    assert outcomes["received"] == outcomes["played"] == 2
+
+    merchant = get("dashboard", actor=current_web, prefix="/reports")
+    assert {row["id"] for row in merchant["sessions"]["items"]} == {after, other_scene}
+    assert send(client, "GET", f"/reports/sessions/{before}", current_web).status_code == 404
 
 
 def test_diagnostic_session_history_keeps_shadow_and_pre_start_failures_separate(real_source_client, monkeypatch):
