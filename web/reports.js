@@ -14,6 +14,9 @@ const incidentLabels = {
 };
 const counts = new Intl.NumberFormat('zh-CN');
 const number = (value) => value == null ? '—' : counts.format(value);
+const latencySources = { douyinlive: '抖音评论源', fixture: '本地联调（模拟）' };
+const latencyColumns = ['来源', '回复任务', '有效样本', '过期且无起播回执', 'P50（毫秒）', 'P95（毫秒）'];
+const latencyDescription = '从服务端收到评论算到收到设备的开始送音回执。观众侧听音需独立核对。';
 const incidentName = (code) => incidentLabels[code] || code || '未知异常';
 const decisionLabels = { speak: '准备回复', handoff: '转人工', ignore: '仅记录' };
 const decisionReasons = {
@@ -31,7 +34,7 @@ const decisionReasons = {
 const traceStages = [
   ['source_at', '评论源事件时间'], ['received_at', '服务端接收评论'], ['queued_at', '任务入队'],
   ['generation_started_at', '开始合成'], ['audio_ready_at', '服务端音频就绪'], ['dispatched_at', '任务下发'],
-  ['accepted_at', '设备接收任务'], ['playing_at', '设备开始送音'], ['completed_at', '设备送音完成'],
+  ['accepted_at', '设备接单回执'], ['playing_at', '设备起播回执'], ['completed_at', '设备完成回执'],
 ];
 const traceStates = {
   queued: '排队中', generating: '合成中', ready: '音频就绪', dispatched: '已下发', accepted: '设备已接收',
@@ -101,7 +104,7 @@ function traceCard(trace, index) {
   const reason = decisionReasons[trace.reason_code];
   const task = traceStates[trace.task_status] || (trace.task_id ? '任务状态待确认' : '暂无送音任务');
   const latency = Number.isFinite(trace.receive_to_play_ms) && trace.receive_to_play_ms >= 0
-    ? `接收至设备开始送音 ${number(trace.receive_to_play_ms)} 毫秒` : null;
+    ? `评论接收至设备起播回执 ${number(trace.receive_to_play_ms)} 毫秒` : null;
   return el('details', { class: 'pipeline-trace', open: index === 0 },
     el('summary', {}, el('strong', {}, pipelineTime(trace.received_at) || '接收时间暂无记录'), ' · ', decision, ' · ', task),
     el('div', { class: 'pipeline-trace-body' }, reason && reason !== decision && el('p', { class: 'muted small' }, reason),
@@ -115,6 +118,29 @@ function traceCard(trace, index) {
         trace.event_id && el('div', {}, '评论事件 ', trace.event_id), trace.task_id && el('div', {}, '送音任务 ', trace.task_id))));
 }
 
+function latencyCells(item) {
+  return [latencySources[item.source] || '未知来源', number(item.reply_tasks), number(item.sample_count),
+    number(item.expired_without_play_count), number(item.p50_ms), number(item.p95_ms)];
+}
+
+function drawLatency(section, data) {
+  const items = Array.isArray(data.items) ? data.items : [];
+  const days = Array.isArray(data.days) ? data.days : [];
+  const samples = days.flatMap(({ day, items }) => (items || []).map((item) => [day, ...latencyCells(item)]));
+  section.replaceChildren(el('div', { class: 'surface-body stack' },
+    items.some((item) => item.reply_tasks > 0) ? table(latencyColumns, items.map(latencyCells)) : empty('当前范围内暂无符合条件的回复任务。'),
+    samples.length > 0 && el('details', { class: 'pipeline-trace' }, el('summary', {}, '查看开场日期明细（北京时间）'),
+      table(['日期', ...latencyColumns], samples)),
+    data.as_of && el('p', { class: 'muted small' }, `快照 ${datetime(data.as_of)} · 北京时间`)));
+}
+
+function sceneLatency(item) {
+  if (!item) return null;
+  return el('section', { class: 'stack', 'data-scene-reply-latency': true },
+    el('h4', {}, '本场回复送音时延'), el('p', { class: 'muted small' }, latencyDescription),
+    item.reply_tasks > 0 ? table(latencyColumns, [latencyCells(item)]) : empty('本场暂无符合条件的回复任务。'));
+}
+
 function pipelineSection(pipeline) {
   const traces = Array.isArray(pipeline?.traces) ? pipeline.traces.slice(0, 5) : [];
   const timeText = (label, value) => el('p', { class: 'muted small' }, `${label} ${pipelineTime(value) || '暂无记录'}`);
@@ -126,6 +152,7 @@ function pipelineSection(pipeline) {
       el('div', {}, el('h4', {}, 'USB 送音'), el('span', { class: 'small' }, pipeline.device_state === 'online'
         ? (pipeline.usb_ready ? 'USB 已就绪' : 'USB 待就绪') : 'USB 暂无在线确认'), timeText('最近回执', pipeline.last_receipt_at))),
     el('p', { class: 'muted small' }, `快照 ${pipelineTime(pipeline.as_of) || '时间暂无记录'} · 北京时间`),
+    sceneLatency(pipeline.reply_latency),
     traces.length ? el('div', { class: 'stack' }, traces.map(traceCard)) : empty('本场暂无评论送音记录。')]
       : empty('本场暂无送音链路记录。'));
 }
@@ -204,11 +231,13 @@ export async function renderReports(container, api, mode, { overview = false, us
   const sessionBody = el('div');
   const trendBody = el('div');
   const exceptionBody = el('div');
+  const latencyBody = el('div');
   const recentStatus = el('div');
   const windowNode = el('p', { class: 'muted small', role: 'status' });
   const sessions = panel(overview ? '最近助播' : '场次明细', '列出当前筛选范围内的会话。', sessionBody);
   const exceptions = panel('异常分类', '按异常事件次数汇总。', exceptionBody);
   const trends = panel('助播趋势', '按北京时间和场次开场日期统计。', trendBody);
+  const latency = panel('回复送音时延', latencyDescription, latencyBody);
   const current = panel('当前资格与设备', '资格和设备状态按所选商户显示当前快照。', recentStatus,
     el('a', { href: '#/admin/users', class: 'btn btn-small' }, '管理用户'));
   const deviceStatus = admin ? null : deviceStatusPanel(api);
@@ -216,7 +245,7 @@ export async function renderReports(container, api, mode, { overview = false, us
   container.replaceChildren(heading(title, admin ? '查看账号使用和直播运行情况。' : '查看本工作区的助播记录和运行异常。', filters), filterWarning, metrics,
     ...(deviceStatus ? [deviceStatus.element] : []),
     overview ? el('div', { class: 'report-grid' }, sessions, current) : el('div', { class: 'report-grid' }, trends, exceptions),
-    !overview && sessions, windowNode);
+    ...(!overview ? [latency, sessions] : []), windowNode);
 
   let selectedUser = admin ? userId : '';
   let sequence = 0;
@@ -321,14 +350,19 @@ export async function renderReports(container, api, mode, { overview = false, us
     const selection = filtersForRequest();
     const params = query(selection);
     refresh.disabled = true;
-    [metrics, sessionBody, trendBody, exceptionBody, recentStatus].forEach((section) => section.replaceChildren(empty('正在读取…')));
+    [metrics, sessionBody, trendBody, exceptionBody, recentStatus, latencyBody].forEach((section) => section.replaceChildren(empty('正在读取…')));
     windowNode.textContent = '';
     function fetchSection(path, section, draw) {
       return api(`${prefix}${path}`).then(({ data }) => {
         if (generation === sequence) draw(data);
       }).catch((error) => {
         if (generation === sequence && error.name !== 'AbortError') {
-          section.replaceChildren(loadError(error, load));
+          const retry = section === latencyBody ? () => {
+            if (generation !== sequence) return;
+            section.replaceChildren(empty('正在读取…'));
+            return fetchSection(path, section, draw);
+          } : load;
+          section.replaceChildren(loadError(error, retry));
           if (overview && section === metrics) recentStatus.replaceChildren(empty('暂时无法读取当前状态。'));
         }
       });
@@ -338,7 +372,8 @@ export async function renderReports(container, api, mode, { overview = false, us
     if (!overview) requests.push(fetchSection(`/trends${params}`, trendBody, (data) => drawTrends(trendBody, data.items || [])),
       fetchSection(`/exceptions${params}`, exceptionBody, (data) => exceptionBody.replaceChildren(data.items?.length
         ? table(['异常类型', '发生次数'], data.items.map((item) => [incidentName(item.code), number(item.count)]))
-        : empty('当前范围内没有异常记录。'))));
+        : empty('当前范围内没有异常记录。'))),
+      fetchSection(`/playback-latency${params}`, latencyBody, (data) => drawLatency(latencyBody, data)));
     await Promise.all(requests);
     if (generation === sequence) refresh.disabled = false;
   }

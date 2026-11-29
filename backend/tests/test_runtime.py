@@ -114,6 +114,11 @@ def test_admin_to_android_playback_with_idempotent_reply_report(tmp_path, monkey
                 stream.send_json({"v": 1, "type": "heartbeat", "payload": {"usb_ready": True, "route": "USB"}})
                 assert stream.receive_json()["type"] == "lease"
                 assert_playback(status, status)
+            measured = data(send(client, "GET", f"/reports/playback-latency?room_id={room['id']}", web))
+            actual, fixture = measured["items"]
+            assert actual["source"] == "douyinlive" and actual["reply_tasks"] == 0
+            assert fixture["source"] == "fixture" and fixture["reply_tasks"] == 2 and fixture["sample_count"] == 1
+            assert fixture["expired_without_play_count"] == 0 and fixture["p50_ms"] == fixture["p95_ms"] >= 0
             for number in (3, 4):
                 stream.send_json({"v": 1, "type": "playback_ack", "event_id": str(uuid4()), "ack_seq": number,
                                   **headers, "payload": {"status": "completed"}})

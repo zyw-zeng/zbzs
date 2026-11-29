@@ -1703,8 +1703,8 @@ class MainActivity : Activity() {
             "last_receipt_at" to "最近设备回执"
         ))
 
+        renderReplyLatency(content, snapshot.optJSONObject("reply_latency"))
         content.heading("最近送音链路", 17)
-        content.description("设备回执记录本机送音。观众端收听需单独验证。")
         val rows = snapshot.optJSONArray("traces")
         val traces = if (rows == null) emptyList() else (0 until rows.length()).mapNotNull(rows::optJSONObject)
         if (traces.isEmpty()) {
@@ -1734,6 +1734,32 @@ class MainActivity : Activity() {
         }
         content.addView(details)
         showTrace(selected)
+    }
+
+    private fun renderReplyLatency(content: LinearLayout, latency: JSONObject?) {
+        content.heading("本场回复时延", 17)
+        content.description("统计后端收到评论到收到设备起播回执的时间。观众端收听需单独验证。")
+        val tasks = latency?.optInt("reply_tasks", -1) ?: -1
+        val samples = latency?.optInt("sample_count", -1) ?: -1
+        val expired = latency?.optInt("expired_without_play_count", -1) ?: -1
+        if (latency == null || samples !in 0..tasks || expired !in 0..(tasks - samples)) {
+            content.description("暂无本场回复时延统计。")
+            return
+        }
+        val source = when (latency.text("source")) {
+            "douyinlive" -> "抖音评论源"
+            "fixture" -> "本地联调数据"
+            else -> "统计来源未知"
+        }
+        content.description("$source · 回复任务 $tasks 条 · 有效样本 $samples 条")
+        content.description("无有效起播样本 ${tasks - samples} 条 · 过期且无起播回执 $expired 条")
+        if (samples == 0) {
+            content.description("暂无有效起播样本，P50 和 P95 暂无数据。")
+        } else {
+            fun milliseconds(key: String): String = latency.optLong(key, -1L)
+                .takeIf { it >= 0 }?.let { "$it ms" } ?: "暂无数据"
+            content.description("P50  ${milliseconds("p50_ms")} · P95  ${milliseconds("p95_ms")}")
+        }
     }
 
     private fun renderDiagnosticTrace(details: LinearLayout, trace: JSONObject) {

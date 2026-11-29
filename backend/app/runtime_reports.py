@@ -10,6 +10,7 @@ from .accounts import REDACT_HEADERS, SHANGHAI, expiry_cutoff, merchant as merch
 from .contracts import ApiError, success
 from .models import Entitlement, Installation, Membership, Room, User, Workspace
 from .pipeline import pipeline_snapshot
+from .playback_latency import playback_latency_report
 from .runtime import Db, SIGNAL_TIMEOUT, recent_comments, session_view, stamp
 from .runtime_contracts import DEVICE_TRANSFER_EVENT, report_window, utc
 from .runtime_models import DeviceSignal, LiveIncident, LiveSession, PlaybackTask
@@ -18,7 +19,7 @@ from .security import Principal, require_admin, require_merchant
 reports_router = APIRouter()
 Admin = Annotated[Principal, Depends(require_admin)]
 Merchant = Annotated[Principal, Depends(require_merchant)]
-Report = Literal["summary", "trends", "sessions", "exceptions"]
+Report = Literal["summary", "trends", "sessions", "exceptions", "playback-latency"]
 
 
 def report_rows(db, start, end, workspace_id, room_id):
@@ -83,6 +84,9 @@ def report_result(db, report, days, workspace_id, room_id, cursor, limit, *, now
         raise ApiError(422, "invalid_report_days", "统计区间只能选择 7 天或 30 天。")
     now = now if now is not None else datetime.now(UTC)
     start, end = report_window(now, days)
+    if report == "playback-latency":
+        return {"as_of": stamp(now), "window_start": stamp(start), "window_end": stamp(end),
+                **playback_latency_report(db, now, start, end, workspace_id, room_id)}
     sessions = report_rows(db, start, end, workspace_id, room_id)
     replies, incidents = report_counts(db, [row.id for row in sessions])
     fault_counts = Counter(item.session_id for item in incidents)
@@ -139,7 +143,9 @@ def merchant_report(report: Report, request: Request, db: Db, actor: Merchant, r
         room = db.get(Room, room_id)
         if not room or room.workspace_id != actor.workspace_id:
             raise ApiError(404, "room_not_found", "房间不存在。")
-    return success(request, report_result(db, report, range_days, actor.workspace_id, room_id, cursor, limit))
+    result = report_result(db, report, range_days, actor.workspace_id, room_id, cursor, limit)
+    headers = {"Cache-Control": "private, no-store"} if report == "playback-latency" else None
+    return success(request, result, headers=headers)
 
 
 @reports_router.get("/admin/analytics/{report}")
@@ -153,7 +159,8 @@ def admin_report(report: Report, request: Request, db: Db, actor: Admin, range_d
     result = report_result(db, report, range_days, workspace_id, None, cursor, limit, now=now)
     if report == "summary":
         result["account_status"] = account_status_counts(db, now, user_id)
-    return success(request, result)
+    headers = {"Cache-Control": "private, no-store"} if report == "playback-latency" else None
+    return success(request, result, headers=headers)
 
 
 def report_detail(db, session_id, workspace_id):

@@ -343,6 +343,10 @@ Android 在确认音轨开始送音时记录 `playing`，按播放位置确认�
 
 聚合先构建已授权且已筛选的场次集合，分别按 `session_id` 汇总播放任务与异常，再合并成概览、趋势和列表，避免多表连接导致重复计数。回执只允许任务状态合法推进，首次确认完成以幂等更新写入，重传或延迟到达的旧状态不会覆盖。异常在源 ID 或 `(session_id, producer_id, event_id)` 上做唯一约束。场次历史房间取开场时记录，后续改默认房间无需重算。
 
+送音时延统计以场次首次开场的北京时间日期归入区间和每日分组。只统计值守场次中匹配评论的互动回复任务，抖音评论源与本地联调分别计算。每项样本取后端收到评论至收到原下发设备首个有效 `playing` 回执的毫秒差。同任务只取一个样本，回执须不早于派发时间或历史任务的建单时间，并早于任务到期。换机后继续按旧任务各自的送达设备验证回执。无有效样本的任务仍计入回复任务数，其中状态为 `expired` 的回复任务单独计数。
+
+P50、P95 采用最近秩法。把有效时延从小到大排序，分别读取从 1 开始的第 `ceil(0.50 × n)`、`ceil(0.95 × n)` 项。零样本的分位数为空，实际零毫秒可作为样本。单场诊断和 Web 总览使用同一口径，整场统计覆盖所有符合条件的任务。独立观众端听音单独在现场登记。
+
 首次查询由服务端生成 `as_of`，同次看板的后续查询沿用此时点和区间。筛选场次开始时间、播放完成入库时间与异常入库时间均以此为事实截止点。单请求使用一致读快照。刷新后重新取时点，纳入迟到回执，设备在线等当前状态继续标明单独的快照时间。
 
 ### 9.2 查询路径与分页
@@ -351,6 +355,7 @@ Android 在确认音轨开始送音时记录 `playing`，按播放位置确认�
 | --- | --- |
 | 管理员分析 | `GET /admin/analytics/{summary,trends,sessions,exceptions}`。支持全部商户或可选 `user_id`，时间用 `range_days`，单场详情使用 `GET /admin/analytics/sessions/{id}` |
 | 商户报表 | `GET /reports/{summary,trends,sessions,exceptions}`，单场使用 `GET /reports/sessions/{id}`。支持 `range_days` 和可选 `room_id`，工作区由认证上下文限定 |
+| 互动回复送音时延 | `GET /reports/playback-latency` 与 `GET /admin/analytics/playback-latency`，沿用近 7／30 天、商户房间与管理员用户过滤。真实来源及本地联调分别返回总体与每日样本 |
 
 总览、趋势、异常分类和场次列表共享同一组筛选。异常下钻继承时间和账号或房间条件，附加异常类别。商户可查询本工作区留存的历史房间及场次，接口对房间 ID、场次 ID 和游标分别校验归属。管理员仅可查看运营元数据。场次列表使用 `started_at DESC, id DESC` 做游标分页；异常列表按异常发生时间与事件 ID 做稳定排序。响应返回 `next_cursor`，游标绑定查询范围和查询时点，修改筛选后重新从第一页请求。越权资源返回 `404`，无效筛选或游标返回 `422`。
 
@@ -407,6 +412,7 @@ Android 在确认音轨开始送音时记录 `playing`，按播放位置确认�
 | `POST /app/sessions/{id}/device-transfer` | Android 提交备用机 `device_id`、当前 `expected_generation` 和幂等键。成功返回同一场次的新代次、已暂停状态和 `transfer_ready_at`。旧控制会话收到 `409 session_controller_changed`，备用机过早恢复返回 `409 device_transfer_wait` |
 | `GET /app/sessions/{id}/comments` | Android 查询当前工作区的最近评论。响应包含接收时间、处理状态、`action`、`reason_code` 和 `evidence` |
 | `GET /app/sessions/{id}/diagnostics` | Android 查看本工作区场次的来源、设备及最近 5 条评论到播报的时间线。Web 商户和管理员在各自场次明细中读取同一快照 |
+| `GET /reports/playback-latency`、`GET /admin/analytics/playback-latency` | 查询回复送音时延。返回 `as_of`、`window_start`、`window_end`、按 `source` 分组的 `items` 及有任务的 `days`。每组含 `reply_tasks`、`sample_count`、`expired_without_play_count`、`p50_ms` 和 `p95_ms`。单场诊断中的 `reply_latency` 使用同一结构 |
 | `POST /app/sessions/{id}/controls` | Android 发送 `start`、`pause`、`resume`、`takeover`、`stop`、`narration_on` 或 `narration_off`，校验状态与 `expected_generation`。仅值守场次可在创建时设置 `narration_enabled`，或在已启动的场次切换讲解。`start`、`stop` 异步返回 `202`。抖音开停播由授权开播端负责 |
 | `WSS /devices/stream` | 完整路径为 `/api/v1/live/devices/stream`。设备令牌建连，传输播放、取消、租约及 ACK。详细消息见第 8 节 |
 | `GET /devices/media/{id}?task_id=…` | 设备凭令牌下载任务对应的私有音频。下载前核对设备、工作区、有效租约、任务代次和期限 |

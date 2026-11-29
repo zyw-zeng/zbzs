@@ -3,12 +3,13 @@
 from datetime import timedelta
 
 from fastapi import APIRouter, Request
-from sqlalchemy import and_, func, select
+from sqlalchemy import and_, func, or_, select
 
 from .contracts import success
 from .db import as_utc, utc_now
 from .narration_runtime import NARRATION_ORIGIN
 from .operations import source_state
+from .playback_latency import scene_reply_latency, valid_playing_receipt
 from .playback_snapshot import playback_snapshot
 from .runtime import Android, Db, SIGNAL_TIMEOUT, session_for, stamp
 from .runtime_models import CommentEvent, DeviceSignal, PlaybackReceipt, PlaybackTask
@@ -75,11 +76,14 @@ def pipeline_snapshot(db, scene):
     task_ids = [event.task_id for event in events if event.task_id is not None]
     stages = {}
     if task_ids:
-        receipts = db.execute(select(PlaybackReceipt.task_id, PlaybackReceipt.status, func.min(PlaybackReceipt.received_at))
-                              .join(PlaybackTask, PlaybackTask.id == PlaybackReceipt.task_id)
-                              .where(*receipt_filters, PlaybackReceipt.task_id.in_(task_ids),
-                                     PlaybackReceipt.status.in_(ACK_STAGES))
-                              .group_by(PlaybackReceipt.task_id, PlaybackReceipt.status))
+        receipts = db.execute(
+            select(PlaybackReceipt.task_id, PlaybackReceipt.status, func.min(PlaybackReceipt.received_at))
+            .join(PlaybackTask, PlaybackTask.id == PlaybackReceipt.task_id)
+            .join(CommentEvent, and_(CommentEvent.id == PlaybackTask.comment_id, CommentEvent.session_id == PlaybackTask.session_id))
+            .where(*receipt_filters, PlaybackReceipt.task_id.in_(task_ids),
+                   or_(PlaybackReceipt.status.in_(("accepted", "completed")), valid_playing_receipt()))
+            .group_by(PlaybackReceipt.task_id, PlaybackReceipt.status)
+        )
         stages = {(task_id, status): seen_at for task_id, status, seen_at in receipts}
 
     return {
@@ -88,6 +92,7 @@ def pipeline_snapshot(db, scene):
         "last_device_at": stamp(signal.seen_at) if signal else None,
         "last_comment_at": stamp(events[0].received_at) if events else None, "last_receipt_at": stamp(last_receipt_at),
         "playback": playback_snapshot(db, scene, now),
+        "reply_latency": scene_reply_latency(db, scene, now),
         "traces": [trace_view(event, stages, now) for event in events],
     }
 

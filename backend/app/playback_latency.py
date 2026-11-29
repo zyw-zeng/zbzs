@@ -1,0 +1,122 @@
+"""Reply latency statistics based on the first valid device playback receipt."""
+
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import and_, func, select
+from sqlalchemy.orm import Session
+
+from .runtime_contracts import utc
+from .runtime_models import CommentEvent, LiveSession, PlaybackReceipt, PlaybackTask
+
+
+SOURCES = ("douyinlive", "fixture")
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+MILLISECOND = timedelta(milliseconds=1)
+
+
+class ReplyLatency:
+    def __init__(self):
+        self.reply_tasks = 0
+        self.expired_without_play_count = 0
+        self.samples: Counter[int] = Counter()
+
+    def add(self, status: str, latency_ms: int | None) -> None:
+        self.reply_tasks += 1
+        if latency_ms is not None:
+            self.samples[latency_ms] += 1
+        elif status == "expired":
+            self.expired_without_play_count += 1
+
+    def item(self, source: str) -> dict:
+        sample_count = self.samples.total()
+        p50, p95 = self.percentiles(sample_count)
+        return {
+            "source": source, "reply_tasks": self.reply_tasks, "sample_count": sample_count,
+            "expired_without_play_count": self.expired_without_play_count, "p50_ms": p50, "p95_ms": p95,
+        }
+
+    def percentiles(self, count: int) -> tuple[int | None, int | None]:
+        # Nearest rank uses ceil(p * N) and never interpolates between observed values.
+        median_rank = (count + 1) // 2
+        p95_rank = (95 * count + 99) // 100
+        seen = 0
+        median = None
+        for milliseconds, frequency in sorted(self.samples.items()):
+            seen += frequency
+            if median is None and seen >= median_rank:
+                median = milliseconds
+            if seen >= p95_rank:
+                return median, milliseconds
+        return None, None
+
+
+def valid_playing_receipt():
+    return and_(
+        PlaybackReceipt.status == "playing",
+        PlaybackReceipt.received_at >= CommentEvent.received_at,
+        PlaybackReceipt.received_at < PlaybackTask.expires_at,
+    )
+
+
+def reply_attempts(db: Session, now: datetime, *scope):
+    first_play = (
+        select(func.min(PlaybackReceipt.received_at))
+        .where(
+            PlaybackReceipt.task_id == PlaybackTask.id, valid_playing_receipt(),
+            PlaybackReceipt.device_id == func.coalesce(PlaybackTask.delivery_device_id, LiveSession.device_id),
+            PlaybackReceipt.received_at >= func.coalesce(PlaybackTask.dispatched_at, PlaybackTask.created_at),
+            PlaybackReceipt.received_at <= now,
+        )
+        .correlate(LiveSession, PlaybackTask, CommentEvent)
+        .scalar_subquery()
+    )
+    query = (
+        select(LiveSession.source, LiveSession.started_at, PlaybackTask.status, CommentEvent.received_at, first_play)
+        .select_from(LiveSession)
+        .join(PlaybackTask, PlaybackTask.session_id == LiveSession.id)
+        .join(CommentEvent, and_(
+            CommentEvent.id == PlaybackTask.comment_id, CommentEvent.session_id == LiveSession.id,
+            CommentEvent.source == LiveSession.source,
+        ))
+        .where(
+            LiveSession.mode == "attended", LiveSession.source.in_(SOURCES), LiveSession.started_at <= now,
+            PlaybackTask.kind == "reply", PlaybackTask.created_at <= now,
+            CommentEvent.decision != "shadow", CommentEvent.received_at <= now, *scope,
+        )
+    )
+    with db.execute(query.execution_options(yield_per=512)) as rows:
+        for source, started_at, status, received_at, played_at in rows:
+            latency_ms = (utc(played_at) - utc(received_at)) // MILLISECOND if played_at is not None else None
+            yield source, utc(started_at), status, latency_ms
+
+
+def playback_latency_report(db: Session, now: datetime, start: datetime, end: datetime,
+                            workspace_id: str | None, room_id: str | None) -> dict:
+    scope = [LiveSession.started_at >= start, LiveSession.started_at < end]
+    if workspace_id is not None:
+        scope.append(LiveSession.workspace_id == workspace_id)
+    if room_id is not None:
+        scope.append(LiveSession.room_id == room_id)
+    totals = {source: ReplyLatency() for source in SOURCES}
+    days = defaultdict(lambda: defaultdict(ReplyLatency))
+    for source, started_at, status, latency_ms in reply_attempts(db, now, *scope):
+        totals[source].add(status, latency_ms)
+        days[started_at.astimezone(SHANGHAI).date()][source].add(status, latency_ms)
+    return {
+        "items": [totals[source].item(source) for source in SOURCES],
+        "days": [{"day": day.isoformat(), "items": [groups[source].item(source) for source in SOURCES if source in groups]}
+                 for day, groups in sorted(days.items())],
+    }
+
+
+def scene_reply_latency(db: Session, scene: LiveSession, now: datetime) -> dict | None:
+    if scene.mode != "attended" or scene.source not in SOURCES or not scene.started_at or utc(scene.started_at) > now:
+        return None
+    result = ReplyLatency()
+    for _, _, status, latency_ms in reply_attempts(
+        db, now, LiveSession.id == scene.id, LiveSession.workspace_id == scene.workspace_id,
+    ):
+        result.add(status, latency_ms)
+    return result.item(scene.source)
