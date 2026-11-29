@@ -80,13 +80,15 @@ def candidate(message_id, source_at, text=QUESTION):
     return CommentCandidate(text, message_id, source_at, utc_now(), PLATFORM_SESSION_ID, True)
 
 
-@pytest.mark.parametrize("ending", ["stop", "usb_loss", "platform_rollover", "authorization_revoke"])
+@pytest.mark.parametrize("ending", ["stop", "usb_loss", "platform_rollover", "authorization_revoke", "web_revoke", "web_downgrade"])
 def test_real_source_worker_gates_and_cancels_playback(real_source_client, ending):
     client = real_source_client
     android, device, session_id = provision(client)
     state = client.app.state
     sessions = state.session_factory
     path = f"/app/sessions/{session_id}"
+    revokes_room = ending in {"authorization_revoke", "web_revoke"}
+    stops_for_authorization = revokes_room or ending == "web_downgrade"
     audio = sample_audio()
     room_id = data(send(client, "GET", path, android))["room_id"]
     extra = send(client, "POST", "/faq", android, {"room_id": room_id, "question": SECOND_QUESTION, "answer": "请平放。"})
@@ -142,7 +144,7 @@ def test_real_source_worker_gates_and_cancels_playback(real_source_client, endin
             delivered = db.get(PlaybackTask, task_id)
             assert delivered.created_at <= delivered.generation_started_at <= delivered.audio_ready_at <= delivered.dispatched_at
 
-        if ending in {"platform_rollover", "authorization_revoke"}:
+        if ending == "platform_rollover" or stops_for_authorization:
             identity = {key: play[key] for key in ("session_id", "task_id", "generation", "lease_id")}
             for sequence, status in enumerate(("accepted", "playing"), 1):
                 stream.send_json({"v": 1, "type": "playback_ack", **identity, "event_id": str(uuid4()),
@@ -167,11 +169,26 @@ def test_real_source_worker_gates_and_cancels_playback(real_source_client, endin
         elif ending == "platform_rollover":
             assert not worker.maintain_source(sessions, subscription, "987654322")
             expected = "idle"
-        else:
+        elif ending == "authorization_revoke":
             assert provision_command([
                 "room-revoke", "--actor", "platform-admin", "--workspace", "worker-merchant",
                 "--room-key", ROOM_KEY, "--authorization-ref", "REVOKE-TEST",
             ], settings=state.settings) == 0
+            expected = "stopping"
+        else:
+            admin = login(client, "platform-admin", "local-worker-admin-only", "web")
+            owner, = data(send(client, "GET", "/admin/users?q=worker-merchant", admin))["items"]
+            grants_path = f"/admin/users/{owner['id']}/room-grants"
+            grant, = data(send(client, "GET", grants_path, admin))["items"]
+            grant_path = f"{grants_path}/{grant['id']}"
+            if ending == "web_revoke":
+                saved = data(send(client, "POST", grant_path + "/revoke", admin,
+                                  {"authorization_ref": "WEB-REVOKE-TEST"}, etag=grant["etag"]))
+                assert saved["status"] == "revoked"
+            else:
+                saved = data(send(client, "PATCH", grant_path, admin, {"authorization_ref": "WEB-DOWNGRADE-TEST",
+                                  "valid_until": "2099-12-31", "allow_playback": False}, etag=grant["etag"]))
+                assert saved["status"] == "active" and not saved["allow_playback"]
             expected = "stopping"
         cancel = stream.receive_json()
         assert cancel["type"] == "cancel"
@@ -190,7 +207,7 @@ def test_real_source_worker_gates_and_cancels_playback(real_source_client, endin
         with sessions() as db:
             assert db.get(PlaybackTask, task_id).status == "stopped"
             assert db.get(PlaybackTask, late.task_id).status == "stopped"
-            if ending == "authorization_revoke":
+            if stops_for_authorization:
                 live = db.get(LiveSession, session_id)
                 assert live.source_owner is None and live.source_expires_at is None
                 incident = db.scalar(select(LiveIncident).where(LiveIncident.session_id == session_id,
@@ -198,15 +215,16 @@ def test_real_source_worker_gates_and_cancels_playback(real_source_client, endin
                 assert incident is not None
         assert not (state.runtime_media / f"{late.task_id}.wav").exists()
 
-        if ending in {"stop", "authorization_revoke"}:
+        if ending == "stop" or stops_for_authorization:
             stream.send_json({"v": 1, "type": "stop_ack", "session_id": session_id, "generation": cancel["generation"]})
             assert stream.receive_json()["payload"]["status"] == "ended"
             ended = data(send(client, "GET", path, android))
             assert ended["stop_confirmation"] == "device_ack"
-            if ending == "authorization_revoke":
-                assert send(client, "POST", "/app/sessions", android, {
+            if stops_for_authorization:
+                shadow = send(client, "POST", "/app/sessions", android, {
                     "room_id": ended["room_id"], "device_id": ended["device_id"], "mode": "shadow",
-                }).status_code == 403
+                })
+                assert shadow.status_code == (403 if revokes_room else 201), shadow.text
 
 
 def test_source_reader_processes_online_comment_then_offline(real_source_client):

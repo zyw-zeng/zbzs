@@ -1,4 +1,5 @@
 import { idempotencyKey } from './api.js';
+import { roomGrantsPanel } from './room-grants.js';
 import {
   el, button, field, options, heading, panel, table, facts, empty, notice, errorArea, run,
   datetime, businessDay, validityDay, pill, query, showDialog, closeDialog, message,
@@ -199,6 +200,8 @@ export async function renderUser(container, api, id) {
         el('a', { class: 'btn', href: `#/admin/analytics?${new URLSearchParams({ user_id: id })}` }, '查看数据分析')))));
   }
   drawAccount();
-  container.replaceChildren(accountArea, panel('近 7 天助播', '', activity), panel('管理记录', '账号资格及密码操作审计。', audit));
-  await Promise.all([loadActivity(), loadAudit()]);
+  const grants = roomGrantsPanel(api, path, loadAudit);
+  container.replaceChildren(accountArea, panel('近 7 天助播', '', activity), grants.element,
+    panel('管理记录', '账号、设备和房间授权的操作审计。', audit));
+  await Promise.all([loadActivity(), grants.load(), loadAudit()]);
 }

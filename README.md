@@ -30,7 +30,9 @@ if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 
 ## 接入已授权的房间
 
-管理员在 Web 创建商户。在另一个 PowerShell 窗口回到同一 `backend` 目录，设置 `$python = '.\.venv\Scripts\python.exe'`，录入实际审批信息。`run` 将同一份 `.env` 交给操作命令，由该命令校验所需配置。首次录入使用影子模式。商户在 Web 或 Android 从授权列表选择房间，名称可留空，然后运行房间预检。
+管理员在 Web「用户管理」创建商户，打开该商户详情的「房间授权」，录入已获准的网页房间标识、非密审批编号和有效期。首次录入默认只观察评论。商户在 Web 或 Android 从授权列表选择房间，名称可留空，然后运行房间预检。
+
+命令行也可录入同一份授权。回到 `backend` 目录，设置 `$python = '.\.venv\Scripts\python.exe'`，使用同一实例的 `.env`。
 
 ```powershell
 $actor = '替换为平台管理员账号'
@@ -47,7 +49,7 @@ $validUntil = '替换为有效期，格式 YYYY-MM-DD'
 & $python -m app.launch --env-file .env run preflight --workspace $workspace --room-key $roomKey --observe-seconds 20
 ```
 
-拿到目标平台场次、稳定消息标识和实际评论时间后，再按核验所得值设置 `ZBZS_DOUYINLIVE_TIMESTAMP_UNIT` 与 `ZBZS_DOUYINLIVE_TIMESTAMP_FIELD`。获准播报后，将房间录入命令的 `--shadow-only` 替换为 `--allow-playback`，并填写 `ZBZS_MINIMAX_API_KEY`。录入获准音色后，由商户选为工作区默认音色。模型权限按用途单独录入。 [douyinLive HTTP 接口](https://github.com/jwwsjlm/douyinLive/blob/v2.3.2/docs/http-api.md) · [douyinLive WebSocket 接口](https://github.com/jwwsjlm/douyinLive/blob/v2.3.2/docs/websocket-client.md) · [MiniMax 语音接口](https://platform.minimax.cn/docs/api-reference/speech-t2a-http)
+拿到目标平台场次、稳定消息标识和实际评论时间后，再按核验所得值设置 `ZBZS_DOUYINLIVE_TIMESTAMP_UNIT` 与 `ZBZS_DOUYINLIVE_TIMESTAMP_FIELD`。获准播报后，在商户详情更新房间授权并启用播报。使用命令行时，将 `--shadow-only` 替换为 `--allow-playback`。填写 `ZBZS_MINIMAX_API_KEY`，录入获准音色，再由商户选为工作区默认音色。外部模型许可单独录入。 [douyinLive HTTP 接口](https://github.com/jwwsjlm/douyinLive/blob/v2.3.2/docs/http-api.md) · [douyinLive WebSocket 接口](https://github.com/jwwsjlm/douyinLive/blob/v2.3.2/docs/websocket-client.md) · [MiniMax 语音接口](https://platform.minimax.cn/docs/api-reference/speech-t2a-http)
 
 ```powershell
 $voiceId = '替换为获准使用的 MiniMax 音色 ID'
@@ -56,14 +58,14 @@ $voiceId = '替换为获准使用的 MiniMax 音色 ID'
 
 现场按[验收清单](docs/field-acceptance.zh-CN.md)分别检查房间权限、真实评论、Android USB 和独立观众听音。
 
-如需停止授权范围内某个房间，使用同一个实例的 `.env` 撤销该工作区的房间授权。撤权阻止再次开场，并使当前场次的评论采集和播报失效。管理员可在该商户的「管理记录」查看房间和审批编号。
+管理员可在商户详情撤销房间授权，并在「管理记录」查看房间和审批编号。撤权阻止再次开场，并使当前场次的评论采集和播报失效。仍允许观察评论时，可单独关闭播报权限，正在播报的值守场次会停止。命令行使用以下撤权命令。
 
 ```powershell
 $revokeApproval = '替换为撤权审批编号'
 & $python -m app.launch --env-file .env run provision room-revoke --actor $actor --workspace $workspace --room-key $roomKey --authorization-ref $revokeApproval
 ```
 
-重新获准后用 `room-grant` 加 `--restore-revoked` 录入新审批编号和有效期。恢复的房间默认只观察评论，确有相应许可时分别开启播报或外部模型。商户在 Android 重新开场。
+重新获准后，从商户详情恢复授权，填写新审批编号和有效期。使用命令行时，在 `room-grant` 加 `--restore-revoked`。恢复的房间默认只观察评论，确有相应许可时分别开启播报或外部模型。商户在 Android 重新开场。
 
 ## 开播前准备常用问答音频
 

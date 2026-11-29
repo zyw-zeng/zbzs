@@ -576,7 +576,7 @@ def media_directory():
 
 
 def invalidate_live_access(db, workspace_id, user_id=None, auth_session_id=None, reason="access_revoked", valid_until=None,
-                           *, room_key=None, device_id=None):
+                           *, room_key=None, device_id=None, mode=None):
     now = datetime.now(UTC)
     if workspace_id is None:
         return
@@ -589,6 +589,8 @@ def invalidate_live_access(db, workspace_id, user_id=None, auth_session_id=None,
         filters.append(LiveSession.platform_room_key == room_key)
     if device_id is not None:
         filters.append(LiveSession.device_id == device_id)
+    if mode is not None:
+        filters.append(LiveSession.mode == mode)
     rows = db.scalars(select(LiveSession).where(*filters).with_for_update())
     for row in rows:
         if valid_until and utc(valid_until) > now and (not row.lease_expires_at or utc(row.lease_expires_at) <= utc(valid_until)):

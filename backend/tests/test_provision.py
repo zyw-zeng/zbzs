@@ -44,12 +44,14 @@ def test_grant_keeps_identity_and_audits_explicit_authorization(operator_databas
     with Session(engine) as db:
         grant = db.scalar(select(RoomGrant))
         assert grant.workspace_id == ids["workspace"] and grant.allow_playback is False and grant.allow_model is False
+        assert grant.revision == 1
         first_id = grant.id
         first_cutoff = as_utc(grant.valid_until)
         event = db.scalar(select(AuditEvent))
         assert event.actor_id == ids["admin"] and event.target_id == ids["merchant"]
         assert event.changes["authorization_ref"] == "APPROVAL-100"
         assert event.changes["record_id"] == first_id
+        assert event.changes["after"]["revision"] == 1
 
     assert main(grant_args(30, ids["workspace"], "APPROVAL-101") + ["--allow-playback", "--allow-model"], settings=settings) == 0
     assert main(grant_args(35, reference="APPROVAL-102"), settings=settings) == 0
@@ -57,6 +59,7 @@ def test_grant_keeps_identity_and_audits_explicit_authorization(operator_databas
         rows = list(db.scalars(select(RoomGrant)))
         assert len(rows) == 1 and rows[0].id == first_id
         assert rows[0].allow_playback is True and rows[0].allow_model is True and as_utc(rows[0].valid_until) > first_cutoff
+        assert rows[0].revision == 3
         assert {event.changes["authorization_ref"] for event in db.scalars(select(AuditEvent))} == {
             "APPROVAL-100", "APPROVAL-101", "APPROVAL-102",
         }
@@ -64,6 +67,7 @@ def test_grant_keeps_identity_and_audits_explicit_authorization(operator_databas
     with Session(engine) as db:
         grant = db.scalar(select(RoomGrant))
         assert grant.allow_playback is True and grant.allow_model is False
+        assert grant.revision == 4
     emitted = capsys.readouterr()
     assert first_id in emitted.out
     assert not any(value in emitted.out + emitted.err for value in ("APPROVAL-", "ops-admin", "tenant-shop", "123456789"))
@@ -85,13 +89,15 @@ def test_revoked_grant_requires_explicit_restoration_and_actor_must_be_admin(ope
         grant = db.scalar(select(RoomGrant))
         revoked_at = grant.revoked_at
         assert revoked_at is not None
+        assert grant.revision == 2
         event = db.scalar(select(AuditEvent).where(AuditEvent.action == "operator_revoke_room"))
         assert event.actor_id == ids["admin"] and event.target_id == ids["merchant"]
         assert event.changes["record_id"] == grant.id and event.changes["authorization_ref"] == "APPROVAL-STOP"
         assert event.changes["room_key"] == grant.room_key
     assert main(revoke_args(), settings=settings) == 0
     with Session(engine) as db:
-        assert db.scalar(select(RoomGrant)).revoked_at == revoked_at
+        grant = db.scalar(select(RoomGrant))
+        assert grant.revoked_at == revoked_at and grant.revision == 2
         assert len(list(db.scalars(select(AuditEvent).where(AuditEvent.action == "operator_revoke_room")))) == 1
     assert main(grant_args(reference="APPROVAL-NEW"), settings=settings) == 2
     for used_reference in ("APPROVAL-100", "APPROVAL-STOP"):
@@ -102,6 +108,7 @@ def test_revoked_grant_requires_explicit_restoration_and_actor_must_be_admin(ope
     with Session(engine) as db:
         grant = db.scalar(select(RoomGrant))
         assert grant.revoked_at is None and not grant.allow_playback and not grant.allow_model
+        assert grant.revision == 3
 
 
 def test_voice_updates_label_without_rebinding_existing_or_reenabling(operator_database, capsys):

@@ -72,7 +72,7 @@ backend/
 
 - **开发联调。** douyinLive v2.3.2 用于获准的真实房间，后端只调用其公开的下游接口。采集服务使用独立 Bearer 凭据，监听范围为本机或容器私网。
 - **生产入口。** 依据批准的账号、事件、自动语音、外部 AI/TTS 数据用途与留存条款选择来源。官方互动工具和授权服务商均通过同一适配器契约接入。平台数据授权和产品登录分别校验。
-- **撤权。** 运维用 `room-revoke` 按工作区和房间录入撤权审批。同一事务撤销授权及关联场次的来源租约、播放租约和等待任务，保留历史和管理员审计。重复撤权沿用原记录。获准恢复时用 `room-grant --restore-revoked` 提供新审批，默认只开放影子观察，原场次须重新开场。[操作步骤](../README.md#接入已授权的房间)
+- **授权录入与撤权。** 平台管理员在商户详情或受信任的命令行录入审批编号和有效期，播放许可与外部模型许可分别确认。撤权在同一事务撤销关联场次的来源租约、播放租约及等待任务。单独关闭播放许可会停止该房间的值守场次，影子观察仍可继续。重复撤权沿用原记录。获准恢复时提交新审批，默认只开放影子观察，由商户重新开场。审批及历史场次保留供核对。[操作步骤](../README.md#接入已授权的房间)
 
 [抖音互动工具接入指南](https://developer.open-douyin.com/docs/resource/zh-CN/live-interactive-tools/introduction/interactive-tools-guide) · [抖音直播玩法云接入指南](https://developer.open-douyin.com/docs/resource/zh-CN/interaction/develop/douyincloud/guide)
 
@@ -385,9 +385,13 @@ P50、P95 采用最近秩法。把有效时延从小到大排序，分别读取�
 | `GET/POST /admin/users` | 管理员按关键词、状态、有效期分页查询。创建时提交账号、工作区名称及服务有效日期，事务内创建账号、工作区及权限，返回新 ID 与仅展示一次的初始密码 |
 | `GET/PATCH /admin/users/{id}` | 管理员查看账号详情或更新服务有效期。有效期所选日期当天有效，后台按业务时区次日零点换算为 UTC 截止 |
 | `POST /admin/users/{id}/disable`、`/reactivate`、`/reset-password` | 管理员提交 `reason` 写审计。停用与重置撤销目标会话、刷新权限和关联播放租约，终止旧任务。重新启用后由商户重新登录及开场。历史数据保留 |
-| `GET /admin/users/{id}/audit` | 管理员查看受限账号审计分页，返回操作者、动作、理由、时间和结果 |
+| `GET /admin/users/{id}/audit` | 管理员查看账号、房间授权和设备变更审计，返回操作者、动作、理由、时间和结果 |
+| `GET/POST /admin/users/{id}/room-grants` | 只允许平台管理员读取及录入该商户的房间授权。列表按房间标识分页，支持 `room_key` 精确筛选，返回当前资格状态、已经绑定的房间名称、许可范围、UTC 截止时间和 `etag`。创建时提交 `room_key`、`authorization_ref`、`valid_until` 和 `Idempotency-Key` 请求头，许可字段默认关闭，重复房间返回 `409` |
+| `PATCH /admin/users/{id}/room-grants/{grant_id}`、`POST /admin/users/{id}/room-grants/{grant_id}/revoke` | 更新有效期或用途、恢复或撤权。带 `If-Match` 和 `Idempotency-Key`，过期版本返回 `412` 及当前记录。恢复提交 `restore_revoked=true` 和该房间未使用过的审批编号，撤权使用独立审批编号。CLI 与网页共享版本和管理员审计 |
 | `GET /admin/analytics/{summary,trends,sessions,exceptions}`、`GET /admin/analytics/sessions/{id}` | 管理员使用 `range_days=7` 或 `30` 与可选 `user_id`，获取平台统计、趋势、场次列表、异常明细或单场详情。`summary` 的 `account_status` 包含 `active`、`due_soon`、`expired`、`disabled`，与 `as_of` 取同一时点。管理员用户详情复用按账号筛选的 7 天汇总 |
 | `GET /admin/operations` | 平台管理员读取 worker 心跳、当前场次的评论源与设备状态、待播时间和回执，以及近 15 分钟的来源、语音和设备故障。默认返回最近 30 个占用中的场次，每次最多 100 个 |
+
+房间授权有效期包含所选北京时间日期。普通更新省略许可字段时沿用原值，恢复时省略该字段则关闭对应许可。迁移 `0016_room_grant_revision` 为存量授权初始化版本。网页发生版本冲突时保留输入，管理员核对当前记录后再提交。
 
 ### 10.3 商户共享配置、报表与 Android 操作
 

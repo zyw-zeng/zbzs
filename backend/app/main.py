@@ -8,6 +8,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 
 from .accounts import bootstrap_admin, router as account_router
+from .admin_room_grants import router as admin_room_grants_router
 from .audio_readiness import router as audio_readiness_router
 from .config import Settings
 from .contracts import ApiError, register_contracts, success
@@ -65,6 +66,8 @@ def create_app(settings: Settings | None = None, runtime_router=None) -> FastAPI
         headers = {"X-ZBZS-Launch-ID": launch_id} if launch_id else None
         return success(request, {"status": "ready"}, headers=headers)
 
+    # Match the room grant collection before the generic account action route.
+    app.include_router(admin_room_grants_router, prefix=PREFIX)
     app.include_router(account_router, prefix=PREFIX)
     app.include_router(merchant_router, prefix=PREFIX)
     app.include_router(audio_readiness_router, prefix=PREFIX)

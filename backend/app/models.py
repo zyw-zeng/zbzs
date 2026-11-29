@@ -68,6 +68,7 @@ class RoomGrant(Base):
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     allow_playback: Mapped[bool] = mapped_column(default=False)
     allow_model: Mapped[bool] = mapped_column(default=False, server_default="0")
+    revision: Mapped[int] = mapped_column(default=1, server_default="1")
 
 
 class Room(Base):
