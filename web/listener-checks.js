@@ -38,6 +38,7 @@ export function listenerChecksPanel(api, path, sessionId, { admin }) {
   const readError = errorArea();
   const readStatus = el('p', { class: 'muted small', role: 'status', hidden: true });
   const savedStatus = el('p', { class: 'notice', role: 'status', hidden: true });
+  const exportStatus = el('p', { class: 'muted small', role: 'status', hidden: true });
   const search = el('form', { class: 'form', onsubmit(event) {
     event.preventDefault();
     load(taskInput.value.trim());
@@ -62,20 +63,24 @@ export function listenerChecksPanel(api, path, sessionId, { admin }) {
     writeError, el('div', { class: 'actions' }, save, cancel));
   result.addEventListener('change', () => { delay.disabled = result.value === 'not_audible'; });
 
-  const element = el('details', { class: 'pipeline-trace', hidden: true }, el('summary', {}, '独立观众听音'),
+  const summary = el('summary', {}, '独立观众听音');
+  const element = el('details', { class: 'pipeline-trace', hidden: true }, summary,
     el('div', { class: 'pipeline-trace-body stack' },
-      el('p', { class: 'muted small' }, '设备完成回执来自播报终端。观众实测由另一台观看直播的设备核对，时间均为北京时间。'),
-      search, readStatus, readError, savedStatus, list, editor));
+      el('p', { class: 'muted small' }, '设备完成回执来自播报终端，观众实测由另一台设备核对。页面显示北京时间，脱敏文件使用 UTC。'),
+      search, readStatus, readError, savedStatus, exportStatus, list, editor));
   let selectedTask = null;
   let lookUpTask = '';
   let activeRead;
   let activeWrite;
+  let activeExport;
   const writeKeys = new Map();
 
   const attached = () => element.isConnected && Boolean(element.closest('dialog')?.open);
+  taskInput.addEventListener('input', cancelExport);
 
   function select(entry) {
     if (activeWrite || selectedTask === entry.task_id) return;
+    cancelExport();
     closeEditor();
     selectedTask = entry.task_id;
     selectedLabel.textContent = `${entry.kind === 'narration' ? '讲解' : '回复'} · ${entry.task_id}`;
@@ -92,9 +97,61 @@ export function listenerChecksPanel(api, path, sessionId, { admin }) {
     writeError.hidden = true;
   }
 
+  function cancelExport() {
+    activeExport?.controller.abort();
+    if (activeExport) activeExport.control.disabled = false;
+    activeExport = null;
+    exportStatus.hidden = true;
+  }
+
+  function exportButton(taskId) {
+    const control = button('导出脱敏证据', () => exportTask(taskId, control), 'btn-small');
+    control.setAttribute('aria-label', `导出任务 ${taskId} 的脱敏证据`);
+    return control;
+  }
+
+  async function exportTask(taskId, control) {
+    if (!attached() || !element.open || !list.contains(control)) return;
+    cancelExport();
+    const controller = new AbortController();
+    const request = { controller, control };
+    activeExport = request;
+    const current = () => activeExport === request && attached() && element.open && list.contains(control);
+    control.disabled = true;
+    exportStatus.className = 'muted small';
+    exportStatus.textContent = '正在准备脱敏证据…';
+    exportStatus.hidden = false;
+    try {
+      const { data } = await api(`${path}/tasks/${encodeURIComponent(taskId)}/evidence`, { signal: controller.signal });
+      if (!current()) return;
+      if (data?.schema_version !== 1 || data.scene?.id !== sessionId || data.task?.id !== taskId) {
+        exportStatus.className = 'inline-error';
+        exportStatus.textContent = '证据与当前任务不一致，请重试。';
+        return;
+      }
+      const file = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(file);
+      try { el('a', { href: url, download: `送音验收-${taskId}.json` }).click(); }
+      finally { setTimeout(() => URL.revokeObjectURL(url), 0); }
+      exportStatus.textContent = '已发起脱敏证据文件下载。';
+    } catch (error) {
+      if (current() && error.name !== 'AbortError') {
+        exportStatus.className = 'inline-error';
+        exportStatus.textContent = [403, 404, 405].includes(error.status)
+          ? '当前任务的脱敏证据不可用，请核对任务后重试。' : '导出脱敏证据失败，请重试。';
+      }
+    } finally {
+      if (activeExport === request) {
+        activeExport = null;
+        control.disabled = false;
+      }
+    }
+  }
+
   async function load(taskId = lookUpTask, refresh = false) {
     if (!attached() || !element.open || (!refresh && activeRead && taskId === lookUpTask)) return;
     activeRead?.abort();
+    cancelExport();
     const request = new AbortController();
     activeRead = request;
     if (lookUpTask !== taskId) list.replaceChildren();
@@ -111,16 +168,20 @@ export function listenerChecksPanel(api, path, sessionId, { admin }) {
         throw new Error('听音记录与本次查询不一致，请重新查询。');
       }
       readStatus.textContent = `${sessionSourceLabel(data.source)} · 查询时间 ${time(data.as_of)}`;
-      const headings = ['任务', '任务下发', '设备完成回执', '观众听音登记'];
-      if (!admin) headings.push('操作');
+      const headings = ['任务', '任务下发', '设备完成回执', '观众听音登记', '操作'];
       list.replaceChildren(data.items.length ? table(headings, data.items.map((entry) => [
         el('div', { class: 'decision-text' }, entry.kind === 'narration' ? '讲解' : '回复',
           el('div', { class: 'muted small' }, entry.task_id)),
         time(entry.dispatched_at), time(entry.device_completed_at), observation(entry, admin),
-        ...(!admin ? [button('登记听音', () => select(entry), 'btn-small')] : []),
+        el('div', { class: 'actions' }, !admin && button('登记听音', () => select(entry), 'btn-small'), exportButton(entry.task_id)),
       ])) : empty(taskId ? '未找到该任务。' : '本场暂无已下发的回复或讲解。'));
     } catch (error) {
       if (!isCurrent() || error.name === 'AbortError') return;
+      if (taskId && error.status === 404) {
+        readStatus.hidden = true;
+        list.replaceChildren(empty('本场未找到该已下发任务。'));
+        return;
+      }
       readStatus.textContent = list.hasChildNodes() ? '下方为上次读取的记录。' : '';
       showError(readError, error);
     } finally {
@@ -175,10 +236,15 @@ export function listenerChecksPanel(api, path, sessionId, { admin }) {
     else {
       activeRead?.abort();
       activeRead = null;
+      cancelExport();
     }
   });
 
-  return { element, mount() {
+  return { element, openTask(taskId) {
+    taskInput.value = lookUpTask = taskId;
+    element.open = true;
+    summary.focus();
+  }, mount() {
     const dialog = element.closest('dialog');
     const content = dialog.querySelector('#dialog-content');
     const observer = new MutationObserver(disposeIfDetached);
@@ -188,6 +254,7 @@ export function listenerChecksPanel(api, path, sessionId, { admin }) {
       if (attached()) return;
       activeRead?.abort();
       activeWrite?.abort();
+      cancelExport();
       observer.disconnect();
       dialog.removeEventListener('close', disposeIfDetached);
     }

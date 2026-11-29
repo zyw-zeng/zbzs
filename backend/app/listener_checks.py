@@ -3,7 +3,7 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import AwareDatetime, Field, field_validator, model_validator
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, select
 from sqlalchemy.orm import Session
 
 from .accounts import Input
@@ -11,8 +11,9 @@ from .contracts import ApiError, success
 from .db import as_utc, get_db, get_read_snapshot, iso, new_id, utc_now
 from .listener_check_models import ListenerCheck
 from .mutations import idempotent
+from .playback_latency import MILLISECOND, valid_playing_receipt
 from .runtime_contracts import RECEIPT_STATUSES
-from .runtime_models import LiveSession, PlaybackReceipt, PlaybackTask
+from .runtime_models import CommentEvent, LiveSession, PlaybackReceipt, PlaybackTask
 from .security import Principal, get_principal, require_admin, require_merchant
 
 
@@ -59,23 +60,24 @@ def scoped_scene(db, session_id, workspace_id):
     query = select(LiveSession).where(LiveSession.id == session_id)
     if workspace_id is not None:
         query = query.where(LiveSession.workspace_id == workspace_id)
-    scene = db.scalar(query)
+    scene = db.scalar(query) if "\0" not in session_id else None
     if scene is None:
         raise ApiError(404, "session_not_found", "场次不存在。")
     return scene
 
 
-def first_receipt_time(scene, as_of, statuses):
+def first_receipt_time(scene, as_of, statuses, *conditions):
     return select(func.min(PlaybackReceipt.received_at)).where(
         PlaybackReceipt.task_id == PlaybackTask.id, PlaybackReceipt.status.in_(statuses),
         PlaybackReceipt.device_id == func.coalesce(PlaybackTask.delivery_device_id, scene.device_id),
         PlaybackReceipt.received_at >= func.coalesce(PlaybackTask.dispatched_at, PlaybackTask.created_at),
         PlaybackReceipt.received_at <= as_of,
-    ).correlate(PlaybackTask).scalar_subquery()
+        *conditions,
+    ).correlate(PlaybackTask, CommentEvent).scalar_subquery()
 
 
 def dispatched_tasks(db, scene, as_of, task_id, limit):
-    if scene.mode != "attended":
+    if scene.mode != "attended" or (task_id is not None and "\0" in task_id):
         return []
     effective_at = func.coalesce(PlaybackTask.dispatched_at, first_receipt_time(scene, as_of, RECEIPT_STATUSES))
     completed_at = first_receipt_time(scene, as_of, ("completed",)).label("device_completed_at")
@@ -106,9 +108,11 @@ def latest_checks(db, task_ids, as_of, *, include_private):
     return {row.task_id: row for row in db.execute(select(ranked).where(ranked.c.position == 1))}
 
 
-def check_view(check, *, include_private=False):
-    result = {"id": check.id, "result": check.result, "delay_ms": check.delay_ms,
+def check_view(check, *, include_private=False, include_id=True):
+    result = {"result": check.result, "delay_ms": check.delay_ms,
               "observed_at": iso(check.observed_at), "recorded_at": iso(check.recorded_at)}
+    if include_id:
+        result["id"] = check.id
     if include_private:
         result.update(device_label=check.device_label, note=check.note)
     return result
@@ -132,6 +136,69 @@ def listener_report(db, scene, task_id, limit, *, include_private):
     return {"session_id": scene.id, "source": scene.source, "as_of": iso(now), "items": items}
 
 
+def observed_time(value, as_of):
+    return iso(value) if value is not None and as_utc(value) <= as_of else None
+
+
+def task_evidence(db, scene, task_id):
+    now = utc_now()
+    tasks = dispatched_tasks(db, scene, now, task_id, 1)
+    if not tasks:
+        raise ApiError(404, "listener_task_not_found", "场次没有这个已派发任务。")
+    task = tasks[0]
+    accepted = first_receipt_time(scene, now, ("accepted",)).label("accepted_at")
+    playing = first_receipt_time(scene, now, ("playing",), valid_playing_receipt(
+        func.coalesce(CommentEvent.received_at, PlaybackTask.created_at),
+    )).label("playing_at")
+    facts = db.execute(select(
+        PlaybackTask.generation, PlaybackTask.created_at, PlaybackTask.generation_started_at,
+        PlaybackTask.audio_ready_at, PlaybackTask.expires_at, PlaybackTask.duration_ms,
+        CommentEvent.id.label("event_id"), CommentEvent.source_at, CommentEvent.received_at,
+        CommentEvent.decision, CommentEvent.reason_code, accepted, playing,
+    ).select_from(PlaybackTask).outerjoin(CommentEvent, and_(
+        CommentEvent.id == PlaybackTask.comment_id, CommentEvent.session_id == scene.id,
+        PlaybackTask.kind == "reply", CommentEvent.source == scene.source, CommentEvent.received_at <= now,
+    )).where(PlaybackTask.id == task.id, PlaybackTask.session_id == scene.id)).one()
+
+    trigger = None
+    latency = None
+    if facts.event_id is not None:
+        trigger = {"event_id": facts.event_id, "source_at": observed_time(facts.source_at, now),
+                   "received_at": iso(facts.received_at), "decision": facts.decision, "reason_code": facts.reason_code}
+        if facts.playing_at is not None:
+            latency = (as_utc(facts.playing_at) - as_utc(facts.received_at)) // MILLISECOND
+
+    latest = latest_checks(db, [task.id], now, include_private=False).get(task.id)
+    return {
+        "schema_version": 1, "as_of": iso(now),
+        "scene": {"id": scene.id, "source": scene.source, "mode": scene.mode, "status": scene.status,
+                  "started_at": observed_time(scene.started_at, now), "ended_at": observed_time(scene.ended_at, now)},
+        "task": {"id": task.id, "kind": task.kind, "status": task.status, "generation": facts.generation,
+                 "queued_at": iso(facts.created_at), "generation_started_at": observed_time(facts.generation_started_at, now),
+                 "audio_ready_at": observed_time(facts.audio_ready_at, now), "dispatched_at": iso(task.dispatched_at),
+                 "expires_at": iso(facts.expires_at), "duration_ms": facts.duration_ms},
+        "trigger": trigger,
+        "device": {"accepted_at": iso(facts.accepted_at), "playing_at": iso(facts.playing_at),
+                   "completed_at": iso(task.device_completed_at), "receive_to_play_ms": latency},
+        "listener": {"check_count": latest.check_count if latest is not None else 0,
+                     "latest_check": check_view(latest, include_id=False) if latest is not None else None},
+    }
+
+
+@router.get("/reports/sessions/{session_id}/tasks/{task_id}/evidence")
+def merchant_task_evidence(session_id: str, task_id: str, request: Request, db: ReadDb):
+    actor = require_merchant(get_principal(request, db))
+    scene = scoped_scene(db, session_id, actor.workspace_id)
+    return success(request, task_evidence(db, scene, task_id), headers=PRIVATE_HEADERS)
+
+
+@router.get("/admin/analytics/sessions/{session_id}/tasks/{task_id}/evidence")
+def admin_task_evidence(session_id: str, task_id: str, request: Request, db: ReadDb):
+    require_admin(get_principal(request, db))
+    scene = scoped_scene(db, session_id, None)
+    return success(request, task_evidence(db, scene, task_id), headers=PRIVATE_HEADERS)
+
+
 @router.get("/reports/sessions/{session_id}/listener-checks")
 def merchant_listener_checks(session_id: str, request: Request, db: ReadDb,
                              task_id: str | None = Query(None, min_length=1, max_length=36),
@@ -153,6 +220,8 @@ def admin_listener_checks(session_id: str, request: Request, db: ReadDb,
 @router.post("/reports/sessions/{session_id}/listener-checks")
 def record_listener_check(session_id: str, payload: ListenerCheckInput, request: Request, db: WriteDb, actor: Merchant):
     scene = scoped_scene(db, session_id, actor.workspace_id)
+    if "\0" in payload.task_id:
+        raise ApiError(404, "listener_task_not_found", "场次没有这个任务。")
 
     def mutate():
         now = utc_now()

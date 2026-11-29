@@ -262,7 +262,7 @@ function sceneStopEvidence(scene) {
   return scene.started_at ? '暂无设备停声确认记录' : null;
 }
 
-export async function showSessionDetail(api, id, roomName, { admin = false } = {}) {
+export async function showSessionDetail(api, id, roomName, { admin = false, taskId = '' } = {}) {
   const prefix = admin ? '/admin/analytics' : '/reports';
   const endpoint = `${prefix}/sessions/${encodeURIComponent(id)}`;
   const listenerChecks = listenerChecksPanel(api, endpoint, id, { admin });
@@ -308,6 +308,7 @@ export async function showSessionDetail(api, id, roomName, { admin = false } = {
       ...(!admin ? [decisionSection(data.comment_decisions)] : []));
       if (commentReview && data.id === id) commentReview.setRoom(data.room_id, data.room_label || roomName);
       listenerChecks.element.hidden = false;
+      if (!shown && taskId && data.id === id) listenerChecks.openTask(taskId);
       shown = true;
     } catch (failure) {
       if (detailView.closest('dialog')?.open && failure.name !== 'AbortError') {
@@ -325,7 +326,7 @@ export async function showSessionDetail(api, id, roomName, { admin = false } = {
   await readDetail();
 }
 
-export async function renderReports(container, api, mode, { overview = false, userId = '', sessionId = '', signal } = {}) {
+export async function renderReports(container, api, mode, { overview = false, userId = '', sessionId = '', taskId = '', signal } = {}) {
   const admin = mode === 'admin';
   const prefix = admin ? '/admin/analytics' : '/reports';
   const range = el('select', { name: 'range_days' }, options([['7', '近 7 天'], ['30', '近 30 天']], 7));
@@ -601,5 +602,5 @@ export async function renderReports(container, api, mode, { overview = false, us
   document.addEventListener('visibilitychange', schedule, { signal });
   signal.addEventListener('abort', () => window.clearTimeout(timer), { once: true });
   await Promise.all([loadFilter(), load(), deviceStatus?.load(),
-    !admin && sessionId && isAttached() ? showSessionDetail(api, sessionId) : undefined]);
+    !admin && sessionId && isAttached() ? showSessionDetail(api, sessionId, undefined, { taskId }) : undefined]);
 }

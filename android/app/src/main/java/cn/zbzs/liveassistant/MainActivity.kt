@@ -1534,9 +1534,9 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun openMerchantReports(scope: LoginScope, sessionId: String? = null) {
+    private fun openMerchantReports(scope: LoginScope, sessionId: String? = null, taskId: String? = null) {
         if (!loggedIn || isDestroyed || !foregroundAuth.ownsLogin(scope)) return
-        val url = api.merchantReportUrl(scope, sessionId) ?: return
+        val url = api.merchantReportUrl(scope, sessionId, taskId) ?: return
         try {
             startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE))
         } catch (_: ActivityNotFoundException) {
@@ -2618,6 +2618,8 @@ class MainActivity : Activity() {
         fun currentSummaryScene(): DiagnosticSummaryScene? = localDiagnosticScene()?.takeIf {
             api.isCurrent(scope) && !api.installationRevoked
         }
+        fun reportTaskId(scene: DiagnosticSummaryScene?): String? =
+            diagnosticReportTaskId(snapshotScene, scene, selectedTrace?.let { it::text })
 
         fun updateControls() {
             val current = currentSummaryScene()
@@ -2625,6 +2627,7 @@ class MainActivity : Activity() {
             copy.isEnabled = enabled
             copyHint.visibility = if (snapshotScene != null && !enabled) View.VISIBLE else View.GONE
             webReport.isEnabled = current != null && foregroundAuth.ownsLogin(scope)
+            webReport.text = if (reportTaskId(current) != null) "在网页查看所选任务" else "在网页查看此场次"
             if (listenerDialog?.isShowing == true && listenerScene != current) listenerDialog?.dismiss()
         }
         copy.setOnClickListener {
@@ -2642,7 +2645,7 @@ class MainActivity : Activity() {
         }
         webReport.setOnClickListener {
             val scene = currentSummaryScene() ?: return@setOnClickListener
-            openMerchantReports(scope, scene.id)
+            openMerchantReports(scope, scene.id, reportTaskId(scene))
         }
         listenerChecks.setOnClickListener {
             val scene = currentSummaryScene() ?: return@setOnClickListener
@@ -2710,6 +2713,7 @@ class MainActivity : Activity() {
                                 if (snapshot === displayed && diagnosticDialog === dialog) {
                                     selectedEventId = id
                                     selectedTrace = trace
+                                    updateControls()
                                 }
                             }
                         }

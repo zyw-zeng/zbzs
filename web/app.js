@@ -121,6 +121,7 @@ async function render() {
     history.replaceState(null, '', `#${path}`);
   }
   const sessionId = search.get('session_id') || '';
+  const taskId = search.get('task_id') || '';
   const faqId = search.get('faq_id') || '';
   navigation.hidden = account.hidden = false;
   passwordButton.hidden = user.role !== 'merchant';
@@ -140,6 +141,7 @@ async function render() {
     else await renderReports(content, scoped, user.role === 'platform_admin' ? 'admin' : 'merchant', {
       overview: path === '/admin', userId: search.get('user_id') || '',
       sessionId: path === '/merchant/reports' && uuidPattern.test(sessionId) ? sessionId.toLowerCase() : '',
+      taskId: uuidPattern.test(taskId) ? taskId.toLowerCase() : '',
       signal: controller.signal,
     });
   } catch (error) {

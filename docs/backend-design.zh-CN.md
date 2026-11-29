@@ -454,6 +454,7 @@ P50、P95 采用最近秩法。把有效时延从小到大排序，分别读取�
 | `GET /admin/analytics/dashboard` | 平台管理员读取一致时点的看板，沿用 `user_id`、`range_days`、`limit`。平台总览提交 `overview=true`。用原筛选条件和 `cursor` 读取下一批场次 |
 | `GET /admin/analytics/diagnostic-sessions` | 平台管理员读取观察与未开场记录，可按 `user_id` 和 `range_days` 筛选。返回创建时间、模式、状态原因与评论数量等运营信息 |
 | `GET /admin/analytics/sessions/{id}/listener-checks` | 管理员查看该场已下发任务的设备完成回执及观众听音结论。结果提供观察时间、登记时间和实测延迟等运营字段 |
+| `GET /admin/analytics/sessions/{id}/tasks/{task_id}/evidence` | 管理员按场次和已下发任务读取脱敏验收快照，格式与商户导出一致 |
 | `GET /admin/operations` | 平台管理员读取 worker 心跳、当前场次的评论源与设备状态、待发记录和历史回执，以及近 15 分钟的来源、语音和设备故障。每场的 `playback_available` 表示当前送音状态可核验。默认返回最近 30 个占用中的场次，每次最多 100 个 |
 
 房间授权有效期包含所选北京时间日期。普通更新省略许可字段时沿用原值，恢复时省略该字段则关闭对应许可。迁移 `0016_room_grant_revision` 为存量授权初始化版本。网页发生版本冲突时保留输入，管理员核对当前记录后再提交。
@@ -485,6 +486,7 @@ P50、P95 采用最近秩法。把有效时延从小到大排序，分别读取�
 | `GET /reports/dashboard` | 商户读取本工作区一致时点的看板，支持 `room_id`、`range_days` 和 `limit`。用原筛选条件和 `cursor` 读取下一批场次 |
 | `GET /reports/diagnostic-sessions` | 商户读取本工作区的观察与未开场记录，按 `room_id` 和 `range_days` 筛选。响应包含 `as_of`、业务日期范围、`items` 和 `next_cursor`，不可缓存。单场列表项提供 `comment_count`、`last_comment_at` 及当前场次状态，评论正文通过商户单场详情读取 |
 | `GET/POST /reports/sessions/{id}/listener-checks` | 商户读取或登记本场独立观众听音。GET 默认返回最近 20 个已下发任务，可用 `task_id` 定位旧任务，包含 `device_completed_at`、`latest_check` 和 `check_count`。POST 携带 `Idempotency-Key`，提交任务和实际听音结论，重复发送同一请求返回原记录 |
+| `GET /reports/sessions/{id}/tasks/{task_id}/evidence` | 商户按编号读取本工作区单个已下发回复或讲解任务的验收快照。未知、跨场次、跨工作区及尚未下发的任务返回 `404` |
 | `GET /reports/device-status` | 商户读取当前工作区 `online_devices`、`usb_ready_devices`、`latest_online_at` 和 `as_of`。快照独立于日期和房间筛选。没有在线设备时 `latest_online_at` 为空 |
 | `POST /app/installations` | Android 登录后按工作区和安装标识幂等登记并获取独立设备身份。登记设备后仍须取得场次短期播放租约 |
 | `GET /app/installations` | 商户 Web 和 Android 按 `limit`、`cursor` 查看本人及当前工作区的设备。每项返回服务端设备 ID、名称、登记时间、停用时间、`online`／`offline`／`revoked` 状态及 USB 就绪。分页返回 `next_cursor` 和 `as_of` |
@@ -504,6 +506,18 @@ P50、P95 采用最近秩法。把有效时延从小到大排序，分别读取�
 Android 场次读取和控制响应、商户与管理员的单场详情、管理员运行诊断提供可空的 `status_reason_code`。存量场次或没有已知原因时为 `null`，界面使用通用提示。响应只发送已定义的原因码。
 
 观众听音的 `result` 为 `audible`、`partial` 或 `not_audible`。可选 `observed_at` 接受带时区且不晚于登记时间的 RFC 3339，缺省时使用服务端 `recorded_at`。`delay_ms` 为实际测得的非负整数毫秒，填写「未听到」时留空。`device_label` 和 `note` 是商户可读字段。历史任务缺派发时间时，可用同一送达设备的有效回执证明曾派发。服务端读取排序以观察时间、登记时间和记录 ID 确定最近一条。
+
+单任务证据使用 `Cache-Control: private, no-store`。两类账号从同一套只读查询获得版本 `schema_version=1` 及 UTC `as_of`。任务按精确编号查找，包括已经离开最近列表和设备交接前的历史任务。Web 在用户主动点击时将响应保存为 JSON，服务端按请求生成快照。
+
+| 字段 | 内容 |
+| --- | --- |
+| `scene` | 内部场次 `id`、来源 `source`、模式 `mode`、当前 `status`、开始和结束时间 |
+| `task` | 任务 `id`、类型、状态、代次、入队、开始生成、音频就绪、实际派发、有效期和音频时长 |
+| `trigger` | 回复关联的内部评论事件编号 `event_id`、来源和接收时间、决策及原因。讲解或缺少可信关联时为空 |
+| `device` | 原派发设备的有效接单、开始送音和完成回执时间。`receive_to_play_ms` 采用评论接收至有效起播回执的时差 |
+| `listener` | 观众登记次数 `check_count` 和最近一次 `latest_check`。最近一条含结论、观察和登记时间，及可选的实测延迟 |
+
+缺失的阶段时间和时延以 `null` 表示，`0` 毫秒可作为有效测量值。历史任务通过有效回执证明曾派发时，实际派发时间仍为空。导出按白名单取值，排除评论、回复或讲解正文、外部账号和消息标识、设备标识和路由、收听设备说明和备注、媒体地址及供应商凭据。
 
 看板快照响应包含 `as_of`、`window_start`、`window_end` 和 `sessions`，不可缓存。首次请求还返回 `summary`、`trends`、`exceptions` 及 `playback_latency`，平台总览省略后三项。分页请求只返回同一截止时间下的 `sessions`。无效游标或筛选不一致返回 `422`。
 

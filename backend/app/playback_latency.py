@@ -52,10 +52,10 @@ class ReplyLatency:
         return None, None
 
 
-def valid_playing_receipt():
+def valid_playing_receipt(received_floor=CommentEvent.received_at):
     return and_(
         PlaybackReceipt.status == "playing",
-        PlaybackReceipt.received_at >= CommentEvent.received_at,
+        PlaybackReceipt.received_at >= received_floor,
         PlaybackReceipt.received_at < PlaybackTask.expires_at,
     )
 

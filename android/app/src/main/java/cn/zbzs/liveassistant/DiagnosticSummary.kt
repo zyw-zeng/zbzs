@@ -56,6 +56,14 @@ internal fun diagnosticId(value: String): String? = runCatching { UUID.fromStrin
 internal fun diagnosticSummaryCurrent(accepted: DiagnosticSummaryScene?, current: DiagnosticSummaryScene?): Boolean =
     accepted != null && accepted == current
 
+internal fun diagnosticReportTaskId(accepted: DiagnosticSummaryScene?, current: DiagnosticSummaryScene?,
+                                    trace: ((String) -> String?)?): String? {
+    if (current?.mode != "attended" || !diagnosticSummaryCurrent(accepted, current) || trace == null) return null
+    val deliveryTimes = listOf("dispatched_at", "accepted_at", "playing_at", "completed_at")
+    if (deliveryTimes.none { trace(it)?.let(::diagnosticUtcTime) != null }) return null
+    return trace("task_id")?.let(::diagnosticId)
+}
+
 internal fun diagnosticSummaryText(scene: DiagnosticSummaryScene, snapshot: (String) -> String,
                                    trace: ((String) -> String)?): String? {
     val sceneId = diagnosticId(scene.id) ?: return null
