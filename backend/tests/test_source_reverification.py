@@ -178,6 +178,46 @@ def test_terminal_websocket_status_immediately_cancels_inflight_http(reader_scen
     assert snapshot(scene) == ("paused", "source_offline", PLATFORM_SESSION_ID, None)
 
 
+@pytest.mark.parametrize("send_offline", [False, True])
+def test_confirmed_rollover_wins_when_old_socket_finishes_at_the_same_time(reader_scene, send_offline):
+    scene = reader_scene()
+
+    async def drive():
+        old_stream_waiting = asyncio.Event()
+        new_probe_waiting = asyncio.Event()
+        switch_platform = asyncio.Event()
+        probes = 0
+
+        async def probe(_live_id):
+            nonlocal probes
+            probes += 1
+            if probes == 1:
+                return RoomProbe("online", PLATFORM_SESSION_ID, True)
+            new_probe_waiting.set()
+            await switch_platform.wait()
+            return RoomProbe("online", REPLACEMENT, True)
+
+        async def events(_live_id, **_timing):
+            yield online(scene)
+            old_stream_waiting.set()
+            await switch_platform.wait()
+            if send_offline:
+                yield RoomStatus("ROOM_OFFLINE", "offline", ROOM_KEY, scene.now)
+
+        reader = asyncio.create_task(run_reader(scene, probe, events))
+        try:
+            await old_stream_waiting.wait()
+            await new_probe_waiting.wait()
+            switch_platform.set()
+            await reader
+        finally:
+            reader.cancel()
+            await asyncio.gather(reader, return_exceptions=True)
+
+    asyncio.run(asyncio.wait_for(drive(), timeout=2))
+    assert snapshot(scene) == ("ended", "platform_session_changed", PLATFORM_SESSION_ID, None)
+
+
 def test_fresh_explicit_platform_mismatch_cancels_playback_before_periodic_http(real_source_client, monkeypatch):
     client = real_source_client
     android, device, scene_id = provision(client)

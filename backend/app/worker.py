@@ -466,6 +466,15 @@ async def read_source(sessions, adapter, subscription, *, model_available=False)
                         wake_at = min(wake_at, next_probe_at)
                     done, _ = await asyncio.wait(tasks, timeout=max(0, wake_at - loop.time()))
 
+                    # A completed HTTP check can prove a new session even when the old socket closes.
+                    if pending_probe in done and not pending_probe.cancelled() and pending_probe.exception() is None:
+                        confirmed, confirmed_until, _ = pending_probe.result()
+                        if (confirmed.online and confirmed.platform_session_id
+                                and confirmed.platform_session_id != probe.platform_session_id):
+                            await worker_db(sessions, maintain_source, subscription, confirmed.platform_session_id,
+                                            evidence_expires_at=confirmed_until)
+                            return
+
                     item = pending_frame.result() if pending_frame in done else None
                     if isinstance(item, RoomStatus) and item.status != "online":
                         await worker_db(sessions, source_failure, subscription, f"source_{item.status}")
