@@ -42,5 +42,19 @@ fun main() {
     check(!diagnosticSummaryCurrent(scene, scene.copy(generation = 4)))
     check(!diagnosticSummaryCurrent(scene, scene.copy(status = "paused")))
     check(!diagnosticSummaryCurrent(scene, null) && !diagnosticSummaryCurrent(null, scene))
+
+    val seventh = "b15ddb6d-7070-4eac-ac5a-5b813432a203"
+    val seventhTime = "2026-11-29T15:45:01.123001+08:00"
+    val evidence = checkNotNull(diagnosticCommentEvidenceText(scene.id, seventh.uppercase(), seventhTime, "7611023047430929304"))
+    check(evidence.lines() == listOf(
+        "弹幕证据（时间为 UTC）", "业务场次编号 ${scene.id}", "抖音平台场次编号 7611023047430929304",
+        "事件 ID $seventh", "后端收到评论 2026-11-29T07:45:01.123001Z",
+    ))
+    check(!evidence.contains(event) && !evidence.contains("+08:00"))
+    val withoutPlatform = checkNotNull(diagnosticCommentEvidenceText(scene.id, seventh, seventhTime, "fixture-${scene.id}"))
+    check(!withoutPlatform.contains("平台场次编号"))
+    check(diagnosticCommentEvidenceText(scene.id, "1-2-3-4-5", seventhTime) == null)
+    check(diagnosticCommentEvidenceText("1-2-3-4-5", seventh, seventhTime) == null)
+    check(diagnosticCommentEvidenceText(scene.id, seventh, "2026-11-29T15:45:01") == null)
     println("Diagnostic summary checks passed.")
 }

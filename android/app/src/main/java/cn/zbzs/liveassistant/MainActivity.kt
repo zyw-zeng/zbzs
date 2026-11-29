@@ -2318,8 +2318,11 @@ class MainActivity : Activity() {
     }
 
     private fun refreshComments(manual: Boolean = false) {
-        val id = session?.text("id").orEmpty()
-        if (!loggedIn || currentPage != "直播" || id.isEmpty() || isDestroyed) return
+        if (!loggedIn || currentPage != "直播" || isDestroyed || api.installationRevoked) return
+        val scope = api.loginScope?.takeIf(foregroundAuth::ownsLogin) ?: return
+        val visit = foregroundAuth.foregroundVisit ?: return
+        val localDevice = deviceId
+        val id = session?.let(::sceneIdentity)?.rememberedId(localDevice) ?: return
         if (commentsLoading) {
             if (manual) {
                 showCommentLoading = true
@@ -2333,7 +2336,8 @@ class MainActivity : Activity() {
         if (showCommentLoading) renderComments()
         commentJobs.execute {
             val result = runCatching {
-                val data = api.call("GET", "app/sessions/$id/comments?limit=10").data
+                val data = api.call("GET", "app/sessions/$id/comments?limit=10", expectedScope = scope,
+                    canSend = { foregroundAuth.foregroundVisit == visit }).data
                 val items = data.optJSONArray("items") ?: throw IOException("弹幕列表响应格式有误")
                 (0 until items.length()).mapNotNull(items::optJSONObject).map { item ->
                     val evidence = item.optJSONObject("evidence")?.let {
@@ -2351,8 +2355,15 @@ class MainActivity : Activity() {
                 commentsLoading = false
                 val wasLoading = showCommentLoading
                 showCommentLoading = false
+                if (!api.isCurrent(scope) || !foregroundAuth.ownsLogin(scope) || api.installationRevoked ||
+                    deviceId != localDevice || session?.let(::sceneIdentity)?.rememberedId(localDevice) != id) return@post
+                if (foregroundAuth.foregroundVisit != visit) {
+                    if (wasLoading) renderComments()
+                    return@post
+                }
                 result.onSuccess { items ->
-                    recentComments = items
+                    // Keep attached row actions current when polling returns the same snapshot.
+                    if (previous != items) recentComments = items
                     commentsFailed = false
                 }.onFailure { error ->
                     if (error is ApiError && error.status in listOf(401, 403, 404)) recentComments = null
@@ -3033,6 +3044,9 @@ class MainActivity : Activity() {
         val panel = commentPanel ?: return
         panel.removeAllViews()
         val comments = recentComments.orEmpty()
+        val scope = api.loginScope?.takeIf(foregroundAuth::ownsLogin)
+        val localDevice = deviceId
+        val sceneId = session?.let(::sceneIdentity)?.rememberedId(localDevice)
         when {
             session == null -> panel.description("场次创建后显示弹幕")
             showCommentLoading -> panel.description("正在读取弹幕…")
@@ -3046,7 +3060,36 @@ class MainActivity : Activity() {
             }.getOrNull()
             val decision = commentDecisionLabel(comment.decision)
             val details = listOfNotNull(time, decision.ifEmpty { null }).joinToString(" · ")
-            if (details.isNotEmpty()) panel.description(details).textSize = 12f
+            if (scope != null && sceneId != null && !showCommentLoading && !commentsFailed &&
+                diagnosticCommentEvidenceText(sceneId, comment.id, comment.receivedAt) != null) {
+                val metadata = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+                metadata.addView(TextView(this).apply {
+                    text = details
+                    textSize = 12f
+                    setTextColor(MUTED)
+                }, LinearLayout.LayoutParams(0, -2, 1f))
+                val copy = button("复制证据", false) {}.apply {
+                    isEnabled = true
+                    contentDescription = "复制该条弹幕证据 · $details"
+                    setOnClickListener { view ->
+                        val current = session ?: return@setOnClickListener
+                        if (!view.isAttachedToWindow || commentPanel !== panel || recentComments !== comments ||
+                            showCommentLoading || commentsFailed || !loggedIn || currentPage != "直播" ||
+                            foregroundAuth.foregroundVisit == null || !api.isCurrent(scope) ||
+                            !foregroundAuth.ownsLogin(scope) || api.installationRevoked || deviceId != localDevice ||
+                            sceneIdentity(current).rememberedId(localDevice) != sceneId) return@setOnClickListener
+                        val platformId = current.text("platform_session_id").takeIf { current.text("source") == "douyinlive" }
+                            .orEmpty()
+                        val evidence = diagnosticCommentEvidenceText(sceneId, comment.id, comment.receivedAt, platformId)
+                            ?: return@setOnClickListener
+                        val clipboard = getSystemService(ClipboardManager::class.java) ?: return@setOnClickListener
+                        clipboard.setPrimaryClip(ClipData.newPlainText("弹幕证据", evidence))
+                        Toast.makeText(this@MainActivity, "已复制该条弹幕证据", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                metadata.addView(copy, LinearLayout.LayoutParams(-2, dp(48)))
+                panel.addView(metadata)
+            } else if (details.isNotEmpty()) panel.description(details).textSize = 12f
             panel.description(comment.text).apply {
                 setTextColor(INK)
                 maxLines = 3

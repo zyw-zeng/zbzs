@@ -53,6 +53,22 @@ internal fun diagnosticDeviceStateLabel(state: String): String = when (state) {
 internal fun diagnosticId(value: String): String? = runCatching { UUID.fromString(value).toString() }
     .getOrNull()?.takeIf { it.equals(value, ignoreCase = true) }
 
+private val platformSceneNumber = Regex("[0-9]{1,30}")
+
+internal fun diagnosticCommentEvidenceText(sceneId: String, eventId: String, receivedAt: String,
+                                           platformSceneId: String = ""): String? {
+    val scene = diagnosticId(sceneId) ?: return null
+    val event = diagnosticId(eventId) ?: return null
+    val time = diagnosticUtcTime(receivedAt) ?: return null
+    return buildList {
+        add("弹幕证据（时间为 UTC）")
+        add("业务场次编号 $scene")
+        if (platformSceneNumber.matches(platformSceneId)) add("抖音平台场次编号 $platformSceneId")
+        add("事件 ID $event")
+        add("后端收到评论 $time")
+    }.joinToString("\n")
+}
+
 internal fun diagnosticSummaryCurrent(accepted: DiagnosticSummaryScene?, current: DiagnosticSummaryScene?): Boolean =
     accepted != null && accepted == current
 
