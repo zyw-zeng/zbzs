@@ -96,12 +96,35 @@ def test_parser_does_not_treat_received_time_as_a_trusted_source_time():
                                      freshness_since=NOW - timedelta(seconds=8), received_at=NOW)
     assert candidate.source_at == NOW and candidate.fresh_for_playback
     assert verified.parse_frame(comment(room="736383000"), ROOM, confirmed_platform_session_id=PLATFORM_SESSION,
-                                freshness_since=NOW, received_at=NOW) is None
+                                freshness_since=NOW + timedelta(milliseconds=1), received_at=NOW) is None
+
+
+def test_explicit_platform_mismatch_requires_fresh_time_and_message_id():
+    adapter = fixture_adapter(timestamp_unit="milliseconds")
+    other_platform = "736383000"
+    since = NOW - timedelta(seconds=9)
+
+    def parse(raw, since=since):
+        return adapter.parse_frame(raw, ROOM, confirmed_platform_session_id=PLATFORM_SESSION,
+                                   freshness_since=since, received_at=NOW)
+
+    mismatch = comment(NOW - timedelta(seconds=8), room=other_platform)
+    assert parse(mismatch) == RoomStatus("ROOM_STATUS_UNKNOWN", "unknown", ROOM, NOW)
+    assert parse(mismatch, since=NOW - timedelta(seconds=7)) is None
+    assert parse(mismatch, since=None) is None
+    assert parse(comment(NOW - timedelta(seconds=8, milliseconds=1), room=other_platform)) is None
+    assert parse(comment(NOW + timedelta(milliseconds=1), room=other_platform)) is None
+    assert parse(comment(at=None, room=other_platform)) is None
+    missing_id = json.loads(mismatch)
+    del missing_id["common"]["msgId"]
+    assert parse(json.dumps(missing_id)) is None
+    assert fixture_adapter().parse_frame(mismatch, ROOM, confirmed_platform_session_id=PLATFORM_SESSION,
+                                         freshness_since=since, received_at=NOW) is None
 
 
 def test_websocket_comments_are_shadow_until_online_and_after_state_loss(monkeypatch):
-    def status(value):
-        return json.dumps({"type": "system", "event": "live_status", "code": value, "room_id": ROOM})
+    def status(value, room=ROOM):
+        return json.dumps({"type": "system", "event": "live_status", "code": value, "room_id": room})
 
     class Connection:
         async def __aenter__(self):
@@ -113,7 +136,9 @@ def test_websocket_comments_are_shadow_until_online_and_after_state_loss(monkeyp
         async def __aiter__(self):
             corrupt = json.loads(comment())
             corrupt["content"] = "损坏的评论\0正文"
-            for frame in [comment(), status("ROOM_ONLINE"), json.dumps(corrupt), comment(), "not json", status("ROOM_STATUS_UNKNOWN"),
+            mismatch = comment(room="736383000")
+            for frame in [comment(), mismatch, status("ROOM_ONLINE", room="other-web-room"), mismatch,
+                          status("ROOM_ONLINE"), json.dumps(corrupt), comment(), "not json", mismatch,
                           status("ROOM_ONLINE"), comment()]:
                 yield frame
 

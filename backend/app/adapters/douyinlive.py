@@ -281,17 +281,20 @@ class DouyinLiveAdapter:
         common = common if isinstance(common, dict) else {}
         confirmed_id = _numeric_id(confirmed_platform_session_id)
         event_room = _numeric_id(common.get("roomId"))
-        if confirmed_id is not None and event_room is not None and event_room != confirmed_id:
-            return None
         source_at = self._source_at(frame, common)
-        fresh = (confirmed_id is not None and event_room == confirmed_id and source_at is not None and freshness_since is not None
+        explicit_room = confirmed_id is not None and event_room is not None
+        fresh = (explicit_room and source_at is not None and freshness_since is not None
                  and as_utc(freshness_since) <= source_at <= received)
         timestamp_evidence = None
         if timestamp_diagnostics and event_room is not None and event_room == confirmed_id:
             timestamp_evidence = (_timestamp_evidence(common.get("createTime"), received),
                                   _timestamp_evidence(frame.get("eventTime"), received))
-        return CommentCandidate(content.strip(), _numeric_id(common.get("msgId")), source_at, received,
-                                event_room or confirmed_id, fresh, timestamp_evidence)
+        candidate = CommentCandidate(content.strip(), _numeric_id(common.get("msgId")), source_at, received,
+                                     event_room or confirmed_id, fresh, timestamp_evidence)
+        if explicit_room and event_room != confirmed_id:
+            # Halt the old session without treating a chat frame as HTTP confirmation of a new session.
+            return RoomStatus("ROOM_STATUS_UNKNOWN", "unknown", live_id, received) if candidate.is_fresh_at(received) else None
+        return candidate
 
     async def events(self, live_id: str, *, confirmed_platform_session_id: str | None = None,
                      freshness_since: datetime | None = None,
