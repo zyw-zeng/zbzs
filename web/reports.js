@@ -3,11 +3,14 @@ import { deviceStatusPanel } from './device-status.js';
 import { diagnosticSessionsPanel, sessionModeLabel, sessionSourceLabel } from './diagnostic-sessions.js';
 import { sessionStatusReason } from './session-status-reason.js';
 import { listenerChecksPanel } from './listener-checks.js';
+import { exceptionEventsPanel } from './exception-events.js';
 
 const incidentLabels = {
-  source_disconnect: '评论源断连', comment_disconnect: '评论源断连', tts_failed: '语音合成失败', tts_timeout: '语音合成超时',
+  source_disconnect: '评论源断连', source_disconnected: '评论源断连', comment_disconnect: '评论源断连',
+  tts_failed: '语音合成失败', tts_timeout: '语音合成超时',
   tts_audio_too_long: '合成音频超过 12 秒',
   device_offline: '终端失联', device_disconnect: '终端断连', usb_disconnect: 'USB 音频断开', usb_route_lost: 'USB 路由中断',
+  device_disconnected: '设备已断开', usb_unavailable: 'USB 路由不可用',
   authorization_revoked: '授权撤销', authorization_expired: '授权到期', playback_failed: '播放失败', session_interrupted: '场次中断',
   installation_revoked: 'Android 设备已停用',
   faq_withdrawn: '播报中的常用回复已撤回',
@@ -21,7 +24,7 @@ const reportRefreshInterval = 60_000;
 const maxDashboardPage = 100;
 const latencyColumns = ['来源', '回复任务', '有效样本', '过期且无起播回执', 'P50（毫秒）', 'P95（毫秒）'];
 const latencyDescription = '从服务端收到评论算到收到设备的开始送音回执。观众侧听音需独立核对。';
-const incidentName = (code) => incidentLabels[code] || code || '未知异常';
+const incidentName = (code) => Object.hasOwn(incidentLabels, code) ? incidentLabels[code] : (typeof code === 'string' && code) || '未知异常';
 const decisionLabels = { speak: '准备回复', handoff: '转人工', ignore: '仅记录' };
 const decisionReasons = {
   faq_match: '命中已发布常用回复', product_fact_match: '命中已发布商品资料',
@@ -307,13 +310,15 @@ export async function renderReports(container, api, mode, { overview = false, us
   const current = panel('当前资格与设备', '资格和设备状态按所选商户显示当前快照。', recentStatus,
     el('a', { href: '#/admin/users', class: 'btn btn-small' }, '管理用户'));
   const deviceStatus = admin ? null : deviceStatusPanel(api);
+  const exceptionEvents = overview ? null : exceptionEventsPanel(api, { admin, prefix, signal, formatTime: pipelineTime,
+    showDetail: (event) => showSessionDetail(api, event.session_id, event.room_label, { admin }) });
   const diagnostics = overview ? null : diagnosticSessionsPanel(api, { admin, getFilters: filtersForRequest, signal,
     showDetail: (scene) => showSessionDetail(api, scene.id, scene.room_label, { admin }) });
   const title = overview ? '平台总览' : (admin ? '数据分析' : '数据统计');
   container.replaceChildren(heading(title, admin ? '查看账号使用和直播运行情况。' : '查看本工作区的助播记录和运行异常。', filters), filterWarning, refreshWarning, metrics,
     ...(deviceStatus ? [deviceStatus.element] : []),
     overview ? el('div', { class: 'report-grid' }, sessions, current) : el('div', { class: 'report-grid' }, trends, exceptions),
-    ...(!overview ? [latency, sessions] : []), windowNode, ...(diagnostics ? [diagnostics.element] : []));
+    ...(!overview ? [exceptionEvents.element, latency, sessions] : []), windowNode, ...(diagnostics ? [diagnostics.element] : []));
 
   let selectedUser = admin ? userId : '';
   let sequence = 0;
@@ -360,6 +365,26 @@ export async function renderReports(container, api, mode, { overview = false, us
     refresh.textContent = deep ? '刷新最新 100 条' : '刷新';
   }
 
+  function drawExceptions(data, filters) {
+    const focusCode = exceptionBody.contains(document.activeElement) ? document.activeElement.dataset.exceptionCategory : null;
+    exceptionEvents.close();
+    const { items, snapshot } = data.exceptions;
+    const canOpen = typeof snapshot === 'string' && snapshot.length > 0;
+    if (!items.length) { exceptionBody.replaceChildren(empty('当前范围内没有异常记录。')); return; }
+    exceptionBody.replaceChildren(table(['异常类型', '发生次数'], items.map(({ code, count }) => {
+      const label = incidentName(code);
+      const total = number(count);
+      if (!canOpen) return [label, total];
+      const trigger = el('button', { class: 'button-link', type: 'button', 'data-exception-category': code,
+        'aria-label': `查看${label}的异常明细`, 'aria-expanded': 'false', 'aria-controls': exceptionEvents.id,
+        onclick: () => exceptionEvents.open({ trigger, code, label, total, snapshot, filters, asOf: data.as_of,
+          windowStart: data.window_start, windowEnd: data.window_end }) }, label);
+      return [trigger, total];
+    })));
+    if (focusCode) Array.from(exceptionBody.querySelectorAll('[data-exception-category]'))
+      .find((button) => button.dataset.exceptionCategory === focusCode)?.focus({ preventScroll: true });
+  }
+
   function drawSessions(data, selection, append = false) {
     const focused = document.activeElement;
     const focusKey = sessionBody.contains(focused) ? focused.dataset.sessionAction : null;
@@ -397,7 +422,7 @@ export async function renderReports(container, api, mode, { overview = false, us
     window.clearTimeout(timer);
     if (isVisible() && !reading && rows.length <= maxDashboardPage) {
       timer = window.setTimeout(() => {
-        if (dialogOpen()) schedule();
+        if (dialogOpen() || exceptionEvents?.isOpen()) schedule();
         else if (isVisible()) load(true);
       }, reportRefreshInterval);
     }
@@ -411,6 +436,7 @@ export async function renderReports(container, api, mode, { overview = false, us
     const limit = retain ? Math.min(maxDashboardPage, Math.max(initialLimit, rows.length)) : initialLimit;
     pending = { selection, key, limit, generation: ++sequence, automatic };
     if (!retain) {
+      exceptionEvents?.close();
       shownScope = snapshotTime = nextButton = null;
       rows = [];
       updatePagination();
@@ -433,7 +459,7 @@ export async function renderReports(container, api, mode, { overview = false, us
         pending = null;
         try {
           const { data } = await dashboard(selection, limit);
-          if (!isAttached() || generation !== sequence || (automatic && (!isVisible() || dialogOpen()))) continue;
+          if (!isAttached() || generation !== sequence || (automatic && (!isVisible() || dialogOpen() || exceptionEvents?.isOpen()))) continue;
           if (!data?.as_of || !data.summary || !Array.isArray(data.sessions?.items) || (!overview
             && (!Array.isArray(data.trends?.items) || !Array.isArray(data.exceptions?.items) || !data.playback_latency))) {
             throw new Error('报表返回的数据不完整。');
@@ -442,9 +468,7 @@ export async function renderReports(container, api, mode, { overview = false, us
           drawSessions(data.sessions, selection);
           if (!overview) {
             drawTrends(trendBody, data.trends.items);
-            exceptionBody.replaceChildren(data.exceptions.items.length
-              ? table(['异常类型', '发生次数'], data.exceptions.items.map((item) => [incidentName(item.code), number(item.count)]))
-              : empty('当前范围内没有异常记录。'));
+            drawExceptions(data, selection);
             drawLatency(latencyBody, data.playback_latency);
           }
           shownScope = key;

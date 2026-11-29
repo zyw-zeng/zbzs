@@ -26,6 +26,8 @@ Snapshot = Annotated[Session, Depends(get_read_snapshot)]
 Report = Literal["summary", "trends", "sessions", "exceptions", "playback-latency"]
 DASHBOARD_CURSOR_ISSUER = "zbzs-report-dashboard"
 DIAGNOSTIC_CURSOR_ISSUER = "zbzs-report-diagnostic-sessions"
+EXCEPTION_SNAPSHOT_ISSUER = "zbzs-report-exception-snapshot"
+EXCEPTION_CURSOR_ISSUER = "zbzs-report-exception-events"
 PRIVATE_REPORT_HEADERS = {"Cache-Control": "private, no-store"}
 
 
@@ -166,6 +168,21 @@ def encode_report_cursor(scope, signing_key, as_of, order_date, record_id, *, is
     return jwt.encode(claims, signing_key, algorithm="HS256")
 
 
+def report_scope_key(actor, workspace_id, room_id, user_id, days):
+    return [actor.role, actor.user_id, workspace_id, room_id, user_id, days]
+
+
+def decode_exception_snapshot(snapshot, scope, signing_key):
+    try:
+        claims = jwt.decode(snapshot, signing_key, algorithms=["HS256"], issuer=EXCEPTION_SNAPSHOT_ISSUER,
+                            options={"require": ["iss", "scope", "as_of"]})
+        if claims["scope"] == scope:
+            return datetime.fromisoformat(claims["as_of"])
+    except (jwt.InvalidTokenError, ValueError, TypeError):
+        pass
+    raise ApiError(422, "invalid_snapshot", "异常快照不适用于当前筛选。")
+
+
 def dashboard_scene_scope(start, end, as_of, workspace_id, room_id):
     query = select(LiveSession.id, LiveSession.workspace_id, LiveSession.started_at).where(
         LiveSession.mode == "attended", LiveSession.started_at >= start,
@@ -210,9 +227,10 @@ def dashboard_scene_facts(db, scope, as_of):
 
 def dashboard_result(db, request, actor, days, workspace_id, *, room_id=None, user_id=None, overview=False,
                      cursor=None, limit):
-    scope_key = [actor.role, actor.user_id, workspace_id, room_id, user_id, days, overview]
+    scope_key = report_scope_key(actor, workspace_id, room_id, user_id, days)
+    cursor_scope = [*scope_key, overview]
     signing_key = request.app.state.settings.signing_key
-    as_of, cursor_start, cursor_id = (decode_report_cursor(cursor, scope_key, signing_key) if cursor is not None
+    as_of, cursor_start, cursor_id = (decode_report_cursor(cursor, cursor_scope, signing_key) if cursor is not None
                                      else (datetime.now(UTC), None, None))
     start, end = validated_report_window(as_of, days)
     times = {"as_of": stamp(as_of), "window_start": stamp(start), "window_end": stamp(end)}
@@ -228,7 +246,7 @@ def dashboard_result(db, request, actor, days, workspace_id, *, room_id=None, us
     next_cursor = None
     if len(page_rows) > limit:
         last_scene = page_rows[limit - 1][0]
-        next_cursor = encode_report_cursor(scope_key, signing_key, as_of, last_scene.started_at, last_scene.id)
+        next_cursor = encode_report_cursor(cursor_scope, signing_key, as_of, last_scene.started_at, last_scene.id)
     page_items = {row.id: {**session_view(row), "workspace_name": name, "reply_count": 0, "incident_count": 0}
                   for row, name in page_rows[:limit]}
     if cursor is not None:
@@ -262,9 +280,13 @@ def dashboard_result(db, request, actor, days, workspace_id, *, room_id=None, us
                **{key: counts[key] for key in ("session_count", "reply_count", "incident_count", "incident_session_count")}}
     result["summary"] = summary
     if not overview:
+        exceptions = {"items": [{"code": code, "count": count} for code, count in sorted(exception_counts.items())]}
+        if exception_counts:
+            claims = {"iss": EXCEPTION_SNAPSHOT_ISSUER, "scope": scope_key, "as_of": times["as_of"]}
+            exceptions["snapshot"] = jwt.encode(claims, signing_key, algorithm="HS256")
         result.update(
             trends={"items": list(day_counts.values())},
-            exceptions={"items": [{"code": code, "count": count} for code, count in sorted(exception_counts.items())]},
+            exceptions=exceptions,
             playback_latency={**times, **playback_latency_report(db, as_of, start, end, workspace_id, room_id)},
         )
     return result
@@ -302,7 +324,7 @@ def admin_dashboard(request: Request, db: Snapshot, range_days: int = 7, user_id
 
 
 def diagnostic_session_result(db, request, actor, days, workspace_id, *, room_id=None, user_id=None, cursor=None, limit):
-    scope = [actor.role, actor.user_id, workspace_id, room_id, user_id, days]
+    scope = report_scope_key(actor, workspace_id, room_id, user_id, days)
     signing_key = request.app.state.settings.signing_key
     cursor_format = {"issuer": DIAGNOSTIC_CURSOR_ISSUER, "order_field": "created_at"}
     as_of = datetime.now(UTC)
@@ -373,6 +395,66 @@ def admin_diagnostic_sessions(request: Request, db: Snapshot, range_days: int = 
     workspace_id = merchant_account(db, user_id)[1].id if user_id else None
     result = diagnostic_session_result(db, request, actor, range_days, workspace_id, user_id=user_id,
                                        cursor=cursor, limit=limit)
+    return success(request, result, headers=PRIVATE_REPORT_HEADERS)
+
+
+def exception_event_result(db, request, actor, days, workspace_id, code, snapshot, *, room_id=None, user_id=None,
+                           cursor=None, limit):
+    scope = report_scope_key(actor, workspace_id, room_id, user_id, days)
+    signing_key = request.app.state.settings.signing_key
+    as_of = decode_exception_snapshot(snapshot, scope, signing_key)
+    start, end = validated_report_window(as_of, days)
+    scenes = dashboard_scene_scope(start, end, as_of, workspace_id, room_id).add_columns(
+        LiveSession.room_label, LiveSession.source,
+    ).subquery()
+    query = select(LiveIncident.id, LiveIncident.session_id, LiveIncident.code, LiveIncident.occurred_at,
+                   scenes.c.room_label, Workspace.name.label("workspace_name"), scenes.c.source).select_from(
+        LiveIncident,
+    ).join(scenes, scenes.c.id == LiveIncident.session_id).join(Workspace, Workspace.id == scenes.c.workspace_id).where(
+        LiveIncident.code == code, LiveIncident.code != DEVICE_TRANSFER_EVENT, LiveIncident.occurred_at <= as_of,
+    )
+    cursor_scope = [*scope, code]
+    cursor_format = {"issuer": EXCEPTION_CURSOR_ISSUER, "order_field": "occurred_at"}
+    if cursor is not None:
+        cursor_as_of, before, before_id = decode_report_cursor(cursor, cursor_scope, signing_key, **cursor_format)
+        if cursor_as_of != as_of:
+            raise ApiError(422, "invalid_cursor", "游标不适用于当前异常快照。")
+        query = query.where(or_(LiveIncident.occurred_at < before,
+                                and_(LiveIncident.occurred_at == before, LiveIncident.id < before_id)))
+    rows = db.execute(query.order_by(LiveIncident.occurred_at.desc(), LiveIncident.id.desc()).limit(limit + 1)).all()
+    items = [{"id": row.id, "session_id": row.session_id, "code": row.code, "occurred_at": stamp(row.occurred_at),
+              "room_label": row.room_label, "workspace_name": row.workspace_name, "source": row.source}
+             for row in rows[:limit]]
+    next_cursor = None
+    if len(rows) > limit:
+        last_event = rows[limit - 1]
+        next_cursor = encode_report_cursor(cursor_scope, signing_key, as_of, last_event.occurred_at, last_event.id,
+                                           **cursor_format)
+    return {"as_of": stamp(as_of), "window_start": stamp(start), "window_end": stamp(end), "code": code,
+            "items": items, "next_cursor": next_cursor}
+
+
+@reports_router.get("/reports/exception-events")
+def merchant_exception_events(request: Request, db: Snapshot, code: str = Query(min_length=1, max_length=64),
+                              snapshot: str = Query(min_length=1, max_length=1200), range_days: int = 7,
+                              room_id: str | None = None, cursor: str | None = Query(None, min_length=1, max_length=1200),
+                              limit: int = Query(20, ge=1, le=100)):
+    actor = require_merchant(get_principal(request, db))
+    validate_report_room(db, room_id, actor.workspace_id)
+    result = exception_event_result(db, request, actor, range_days, actor.workspace_id, code, snapshot,
+                                    room_id=room_id, cursor=cursor, limit=limit)
+    return success(request, result, headers=PRIVATE_REPORT_HEADERS)
+
+
+@reports_router.get("/admin/analytics/exception-events")
+def admin_exception_events(request: Request, db: Snapshot, code: str = Query(min_length=1, max_length=64),
+                           snapshot: str = Query(min_length=1, max_length=1200), range_days: int = 7,
+                           user_id: str | None = None, cursor: str | None = Query(None, min_length=1, max_length=1200),
+                           limit: int = Query(20, ge=1, le=100)):
+    actor = require_admin(get_principal(request, db))
+    workspace_id = merchant_account(db, user_id)[1].id if user_id else None
+    result = exception_event_result(db, request, actor, range_days, workspace_id, code, snapshot,
+                                    user_id=user_id, cursor=cursor, limit=limit)
     return success(request, result, headers=PRIVATE_REPORT_HEADERS)
 
 

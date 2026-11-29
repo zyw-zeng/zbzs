@@ -376,12 +376,15 @@ P50、P95 采用最近秩法。把有效时延从小到大排序，分别读取�
 | 入口 | 路径及筛选 |
 | --- | --- |
 | 看板快照 | `GET /admin/analytics/dashboard` 或 `GET /reports/dashboard`。管理员可按 `user_id` 筛选，商户可按 `room_id` 筛选。平台总览传 `overview=true` 只读汇总和场次，数据分析和数据统计读取完整聚合 |
+| 异常事件 | `GET /admin/analytics/exception-events` 或 `GET /reports/exception-events`。传入看板的 `range_days`、`user_id` 或 `room_id`、`exceptions.snapshot` 及异常分类 `code`。事件含场次编号、房间、来源及发生时间。请求可传 `limit` 和 `cursor` 分页 |
 | 观察与未开场记录 | `GET /admin/analytics/diagnostic-sessions` 或 `GET /reports/diagnostic-sessions`。沿用看板的日期和商户或房间筛选。按 `created_at DESC, id DESC` 返回已进入运行流程的影子场次及未开场的值守记录。每场汇总当前截止时点以前、与场次来源一致的弹幕条数及最近接收时间 |
 | 管理员分析 | `GET /admin/analytics/{summary,trends,sessions,exceptions}`。支持全部商户或可选 `user_id`，时间用 `range_days`，单场详情使用 `GET /admin/analytics/sessions/{id}` |
 | 商户报表 | `GET /reports/{summary,trends,sessions,exceptions}`，单场使用 `GET /reports/sessions/{id}`。支持 `range_days` 和可选 `room_id`，工作区由认证上下文限定 |
 | 互动回复送音时延 | `GET /reports/playback-latency` 与 `GET /admin/analytics/playback-latency`，沿用近 7／30 天、商户房间与管理员用户过滤。真实来源及本地联调分别返回总体与每日样本 |
 
 总览、趋势、异常分类和场次列表共享同一组筛选。异常下钻继承时间和账号或房间条件，附加异常类别。商户可查询本工作区留存的历史房间及场次，接口对房间 ID、场次 ID 和游标分别校验归属。管理员仅可查看运营元数据。场次列表使用 `started_at DESC, id DESC` 做游标分页；异常列表按异常发生时间与事件 ID 做稳定排序。响应返回 `next_cursor`，游标绑定查询范围和查询时点，修改筛选后重新从第一页请求。越权资源返回 `404`，无效筛选或游标返回 `422`。
+
+异常事件以原看板纳入统计的已开场值守场次为范围，并要求事件发生于看板截止时点及以前。换机记录作为交接历史显示。异常下钻的签名快照绑定请求者及筛选，事件游标同时绑定快照时间和分类。相同发生时刻按事件 ID 倒序，因此同场两次异常可分别回看。事件列表可打开所属场次的当前明细，并标明真实评论源与本地联调来源。
 
 索引覆盖场次的工作区、房间、开始时间及稳定排序键，以及任务的场次、类型和完成状态，异常的场次、类别和时间。看板游标绑定登录权限、筛选范围、截止时间和分页位置。追加页继续使用原截止时间统计场次、回执和异常。场次运行状态由该页请求时可读的数据给出。页面切换筛选时替换上一组响应，晚到的旧响应按请求筛选条件丢弃。
 
