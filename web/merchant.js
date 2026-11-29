@@ -192,7 +192,6 @@ export async function renderSettings(container, api, user, signal, { faqId, audi
   const version = notice('');
   const roomList = el('div');
   const firstRoomStatus = el('div', { class: 'stack' });
-  const settingsError = errorArea();
   const roomFeedback = errorArea();
   const roomRefresh = button('刷新房间授权', reloadRooms, 'btn-small');
   const voiceError = errorArea();
@@ -204,8 +203,10 @@ export async function renderSettings(container, api, user, signal, { faqId, audi
   const settingVoice = el('select', { name: 'voice_profile_id' });
   const audition = voicePreview(api, settingVoice, signal);
   const modelMode = el('select', { name: 'reply_model_mode' }, options(modelModes, settingsValue(settings, 'reply_model_mode')));
-  const settingsFields = [];
+  const settingsFields = new Map();
+  const roomForm = saveSetting('默认直播间', '保存默认房间', settingRoom, 'default_room_id');
   const voiceForm = saveSetting('默认音色', '保存音色', settingVoice, 'voice_profile_id');
+  const modelForm = saveSetting('模型模式', '保存模型模式', modelMode, 'reply_model_mode');
   const chooseRoom = el('select', { 'aria-label': '按直播间筛选常用回复' });
   const replyPreview = button('回复试算', () =>
     showReplyPreview(api, rooms, chooseRoom.value || settings.default_room_id, signal), 'btn-small');
@@ -225,17 +226,32 @@ export async function renderSettings(container, api, user, signal, { faqId, audi
     version.replaceChildren(el('strong', {}, `配置版本 ${settings.revision}`), ' · 最近更新 ', datetime(settings.updated_at));
   }
 
-  function applySettings({ data, etag: nextTag }, { refreshReadiness = true, syncDefaultRoom = true, syncDefaultVoice = true } = {}) {
+  function updateSettingDraft(setting, draft) {
+    setting.draft = draft;
+    setting.acknowledgedDraft = undefined;
+    if (draft === undefined) setting.hasConflict = false;
+    setting.feedback.hidden = true;
+  }
+
+  function applySettings({ data, etag: nextTag }, { refreshReadiness = true, syncDefaultRoom = true, syncDefaultVoice = true, savedKey } = {}) {
     if (data.revision < settings.revision) return;
     const previous = settings;
     const previousVoice = settingVoice.value;
     settings = data;
     etag = nextTag;
-    for (const { key, control } of settingsFields) {
+    for (const [key, setting] of settingsFields) {
+      const { control } = setting;
+      const savedValue = settingsValue(settings, key);
+      const changed = savedValue !== settingsValue(previous, key);
+      if (setting.draft === savedValue) updateSettingDraft(setting, undefined);
+      else if (setting.draft !== undefined && (changed || key === savedKey)) {
+        updateSettingDraft(setting, setting.draft);
+        setting.hasConflict = key !== savedKey;
+      }
       if (key === 'default_room_id' && !syncDefaultRoom) continue;
       if (key === 'voice_profile_id' && !syncDefaultVoice) continue;
-      if (control.value !== settingsValue(previous, key)) continue;
-      const value = settingsValue(settings, key);
+      if (!changed) continue;
+      const value = setting.draft ?? savedValue;
       if (value && !Array.from(control.options).some((option) => option.value === value)) {
         control.append(el('option', { value, disabled: true }, '生效选项已变更，请刷新列表'));
       }
@@ -335,13 +351,12 @@ export async function renderSettings(container, api, user, signal, { faqId, audi
       const [latest, answer] = await Promise.all([api('/settings'), api('/voice-profiles')]);
       if (signal.aborted || !container.isConnected) return;
       const previousDefault = settings.voice_profile_id;
-      const previousValue = voices.some((voice) => voice.id === previousDefault) ? previousDefault : '';
-      const selection = settingVoice.value;
-      const draft = selection === previousValue ? null : selection;
+      const voiceSetting = settingsFields.get('voice_profile_id');
       voices = voiceProfiles(answer);
-      const invalidDraft = Boolean(draft && !voices.some((voice) => voice.id === draft));
+      const invalidDraft = Boolean(voiceSetting.draft && !voices.some((voice) => voice.id === voiceSetting.draft));
+      if (invalidDraft) updateSettingDraft(voiceSetting, undefined);
       applySettings(latest, { refreshReadiness: false, syncDefaultVoice: false });
-      refreshVoiceControl(invalidDraft ? settings.voice_profile_id : draft ?? settings.voice_profile_id);
+      refreshVoiceControl(voiceSetting.draft ?? settings.voice_profile_id);
       const defaultCleared = previousDefault && !settings.voice_profile_id;
       voiceFeedback.textContent = defaultCleared
         ? '原默认音色已清空。保存可用音色后，到 Android 手动恢复需要继续的场次。'
@@ -353,19 +368,34 @@ export async function renderSettings(container, api, user, signal, { faqId, audi
 
   function saveSetting(label, buttonLabel, control, key) {
     const submit = saveButton(buttonLabel);
-    settingsFields.push({ key, control, submit });
-    const form = el('form', { class: 'form' }, field(label, control), submit);
+    const feedback = errorArea();
+    const setting = { control, submit, feedback, draft: undefined, hasConflict: false, acknowledgedDraft: undefined };
+    settingsFields.set(key, setting);
+    const form = el('form', { class: 'form' }, field(label, control), feedback, submit);
+    const conflictMessage = () => {
+      const published = Array.from(control.options).find((option) => option.value === settingsValue(settings, key) && !option.disabled)?.text;
+      const current = published ? `当前${label}为「${published}」。` : `请刷新列表查看当前${label}。`;
+      const next = setting.draft !== undefined ? '本次选择已保留。核对后可再次保存。' : '';
+      return new Error(`配置已在另一端更新。${current}${next}`);
+    };
+    control.addEventListener('change', () => {
+      updateSettingDraft(setting, control.value === settingsValue(settings, key) ? undefined : control.value);
+    }, { signal });
     form.addEventListener('submit', (event) => {
       event.preventDefault();
       if (submit.disabled || form.hidden) return;
-      const others = settingsFields.filter((entry) => entry.submit !== submit);
+      const others = Array.from(settingsFields.values()).filter((entry) => entry !== setting);
       for (const entry of others) entry.submit.disabled = true;
-      run(submit, key === 'voice_profile_id' ? voiceError : settingsError, async () => {
-        const value = control.value;
-        if (settingsValue(settings, key) === value) return;
+      run(submit, feedback, async () => {
+        const value = setting.draft;
+        if (value === undefined) return;
+        if (setting.hasConflict && setting.acknowledgedDraft !== value) {
+          setting.acknowledgedDraft = value;
+          throw conflictMessage();
+        }
         if (!etag) throw new Error('缺少配置版本，请重新加载页面。');
         try {
-          applySettings(await api('/settings', { method: 'PATCH', body: { [key]: value || null }, headers: { 'If-Match': etag } }));
+          applySettings(await api('/settings', { method: 'PATCH', body: { [key]: value || null }, headers: { 'If-Match': etag } }), { savedKey: key });
           if (key === 'voice_profile_id') {
             voiceFeedback.textContent = settings.voice_profile_id ? '默认音色已保存。' : '已清空默认音色。';
             voiceFeedback.hidden = false;
@@ -374,8 +404,11 @@ export async function renderSettings(container, api, user, signal, { faqId, audi
           if (key === 'voice_profile_id' && error.code === 'voice_unavailable') throw new Error('此音色当前不可用，请刷新音色列表后重新选择。');
           if (error.status !== 412) throw error;
           applySettings(await api('/settings'));
-          const published = Array.from(control.options).find((option) => option.value === settingsValue(settings, key))?.text;
-          throw new Error(`配置已在另一端更新。${published ? `当前${label}为「${published}」。` : `请刷新列表查看当前${label}。`}本次选择已保留。核对后可再次保存。`);
+          if (setting.draft !== undefined) {
+            setting.hasConflict = true;
+            setting.acknowledgedDraft = setting.draft === value ? value : undefined;
+          }
+          throw conflictMessage();
         }
       }).finally(() => { for (const entry of others) entry.submit.disabled = false; });
     });
@@ -383,14 +416,13 @@ export async function renderSettings(container, api, user, signal, { faqId, audi
   }
 
   function applyRoomScope(nextRooms, latest) {
-    const authorized = (id) => rooms.some((room) => room.id === id && room.authorized);
-    const previousDefault = authorized(settings.default_room_id) ? settings.default_room_id : '';
-    const draft = settingRoom.value === previousDefault ? null : settingRoom.value;
+    const roomSetting = settingsFields.get('default_room_id');
     const previousFilter = chooseRoom.value;
     rooms = nextRooms;
-    const invalidDraft = Boolean(draft && !authorized(draft));
+    const invalidDraft = Boolean(roomSetting.draft && !rooms.some((room) => room.id === roomSetting.draft && room.authorized));
+    if (invalidDraft) updateSettingDraft(roomSetting, undefined);
     applySettings(latest, { refreshReadiness: false, syncDefaultRoom: false });
-    refreshRoomControls(invalidDraft ? settings.default_room_id : draft ?? settings.default_room_id);
+    refreshRoomControls(roomSetting.draft ?? settings.default_room_id);
     knowledge.updateRooms();
     narration.updateRooms();
     return invalidDraft || Boolean(previousFilter && !chooseRoom.value);
@@ -611,13 +643,13 @@ export async function renderSettings(container, api, user, signal, { faqId, audi
   refreshRoomControls();
   refreshVoiceControl();
   const roomPanel = panel('授权直播间', '默认房间用于下一场。', el('div', { class: 'stack' },
-    el('div', { class: 'surface-body stack' }, saveSetting('默认直播间', '保存默认房间', settingRoom, 'default_room_id'),
+    el('div', { class: 'surface-body stack' }, roomForm,
       roomFeedback, firstRoomStatus), roomList),
     el('div', { class: 'actions' }, roomRefresh, button('添加直播间', openRoomPicker, 'btn-small')));
   const voicePanel = panel('声音', '保存的音色用于随后生成的回复。', el('div', { class: 'surface-body stack' },
     noVoices, voiceForm, voiceError, voiceFeedback, audition.element), voiceRefresh);
   const modelPanel = panel('模型辅助', '模式仅在获准使用模型的直播间生效。',
-    el('div', { class: 'surface-body' }, saveSetting('模型模式', '保存模型模式', modelMode, 'reply_model_mode')));
+    el('div', { class: 'surface-body' }, modelForm));
   const faqPanel = panel('常用回复', '按直播间保存草稿和发布固定问答。', el('div', { class: 'stack' },
     el('div', { class: 'surface-body' }, field('筛选直播间', chooseRoom)), faqArea),
     el('div', { class: 'actions' }, replyPreview, replyEvaluation, button('新增回复', () => faqEditor(), 'btn-small')));
@@ -626,7 +658,7 @@ export async function renderSettings(container, api, user, signal, { faqId, audi
   ])));
   const deviceStatus = deviceStatusPanel(api, { manage: true });
   const usage = providerUsagePanel(api, { workspaceId: user.workspace_id });
-  container.replaceChildren(heading('直播配置', `${user.workspace_name || '商户工作区'} · Web 和 Android 共享已保存的配置`), version, settingsError,
+  container.replaceChildren(heading('直播配置', `${user.workspace_name || '商户工作区'} · Web 和 Android 共享已保存的配置`), version,
     el('div', { class: 'settings-grid' }, el('div', { class: 'stack' }, roomPanel, voicePanel, modelPanel, usage.element, narration.element),
       el('div', { class: 'stack' }, faqPanel, readiness.element, knowledge.element, deviceStatus.element, devicePanel)));
   if (audioRoomId) {
