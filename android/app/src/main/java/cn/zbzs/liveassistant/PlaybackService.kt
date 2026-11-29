@@ -57,9 +57,14 @@ internal object PlaybackStatus {
     @Volatile var description = "设备通道未启动"
     @Volatile var connected = false
     @Volatile var running = false
-    @Volatile var armed = false
+    @Volatile var sceneApproval: ApprovedScenePlayback? = null
     val stopVersion = AtomicInteger()
     val connectionVersion = AtomicLong()
+
+    val armed: Boolean get() = sceneApproval?.let { matchesApproval(it.confirmation) } == true
+
+    fun allowsPlayback(scene: PlaybackScene): Boolean =
+        sceneApproval?.allows(scene, stopVersion.get(), connectionVersion.get()) == true
 
     fun captureApproval(attended: Boolean): SceneActivationApproval =
         SceneActivationApproval(stopVersion.get(), if (attended) connectionVersion.get() else null)
@@ -86,6 +91,7 @@ internal class PlaybackService : Service() {
     @Volatile private var lastServerSignal = 0L
     private var connecting = false
     private var lastSequence: Long? = null
+    private var lastSceneFrame: PlaybackSceneFrame? = null
     private var lastFinished = "尚无送音记录"
     private var noticeIssue: PlaybackNotice? = null
     private var lastNotice: PlaybackNotice? = null
@@ -109,8 +115,9 @@ internal class PlaybackService : Service() {
                 PlaybackStatus.connected -> {
                     val currentLease = lease
                     if (currentLease != null && now >= currentLease.deadline) {
-                        stopAudio("播放租约已到期")
-                        noticeIssue = PLAYBACK_LEASE_EXPIRED
+                        val authorized = PlaybackStatus.allowsPlayback(currentLease.scene)
+                        stopAudio("播放租约已到期", clearApproval = authorized)
+                        if (!PlaybackStatus.armed) noticeIssue = PLAYBACK_LEASE_EXPIRED
                     }
                     current.send(routeMessage("heartbeat").toString())
                     if (now >= renewAt && !renewalFetching) requestRenewal(current)
@@ -229,7 +236,7 @@ internal class PlaybackService : Service() {
                     })
                 }.onFailure {
                     PlaybackStatus.description = "获取设备凭据失败，可返回登录后重试"
-                    PlaybackStatus.armed = false
+                    PlaybackStatus.sceneApproval = null
                     noticeIssue = PLAYBACK_LOGIN_CHECK
                     updateNotification()
                 }
@@ -279,6 +286,31 @@ internal class PlaybackService : Service() {
         ))
     }
 
+    private fun sceneFrame(event: JSONObject, status: String): PlaybackSceneFrame? {
+        if (status == "idle") {
+            return if (event.opt("session_id") === JSONObject.NULL && event.opt("generation") === JSONObject.NULL &&
+                event.opt("lease_id") === JSONObject.NULL) PlaybackSceneFrame(null, status) else null
+        }
+        val id = event.text("session_id")
+        val generation = event.optLong("generation", -1)
+        if (id.isEmpty() || generation < 0 || status.isEmpty()) return null
+        return PlaybackSceneFrame(PlaybackScene(id, generation), status)
+    }
+
+    private fun observeSceneFrame(frame: PlaybackSceneFrame): Boolean {
+        val previous = lastSceneFrame?.scene
+        val candidate = frame.scene
+        if (candidate != null && previous?.id == candidate.id && candidate.generation < previous.generation) return false
+        lastSceneFrame = if (frame.idle) {
+            // Keep the last scene identity so a late REST response can't arm an already departed scene.
+            previous?.let { PlaybackSceneFrame(it, "ended") }
+        } else frame
+        val approved = PlaybackStatus.sceneApproval ?: return false
+        val current = approved.afterFrame(frame)
+        PlaybackStatus.sceneApproval = current
+        return current == null
+    }
+
     private fun receive(text: String) {
         if (!credentialIsCurrent()) {
             disconnected("登录已更新，设备通道已关闭", PLAYBACK_LOGIN_CHECK)
@@ -287,33 +319,36 @@ internal class PlaybackService : Service() {
         if (text.length > 16000) return
         val event = runCatching { JSONObject(text) }.getOrNull() ?: return
         if (event.optInt("v") != 1) return
-        when (event.text("type")) {
+        when (val type = event.text("type")) {
             "renewed" -> renewal?.let(::acceptCredential)
             "sync", "lease", "heartbeat_ack" -> {
                 val payload = event.optJSONObject("payload") ?: return
                 val time = parseTime(payload.text("server_time")) ?: return
                 lastServerSignal = SystemClock.elapsedRealtime()
                 PlaybackStatus.connected = true
-                if (event.text("type") == "sync") {
-                    lastSequence = payload.optLong("last_seq", 0)
-                    noticeIssue = playbackSceneNotice(payload.text("status"), payload.text("status_reason_code"))
-                }
                 val leaseId = event.text("lease_id")
                 val sessionId = event.text("session_id")
                 val generation = event.optLong("generation", -1)
                 val remaining = payload.optLong("remaining_ms", 0L)
-                if (leaseId.isEmpty() || sessionId.isEmpty() || generation < 0 || remaining <= 350) {
-                    if (lease != null || deliveries.current != null) {
-                        stopAudio("播放权限已撤销")
-                        if (noticeIssue == null) noticeIssue = PLAYBACK_STOP_REVIEW
+                val hasLease = leaseId.isNotEmpty() && sessionId.isNotEmpty() && generation >= 0 && remaining > 350
+                val frame = if (type == "sync") sceneFrame(event, payload.text("status"))
+                    else if (hasLease) PlaybackSceneFrame(PlaybackScene(sessionId, generation), "active") else null
+                val previous = lease
+                val revokeApproval = frame?.let(::observeSceneFrame) == true
+                if (type == "sync") {
+                    lastSequence = payload.optLong("last_seq", 0)
+                    val notice = playbackSceneNotice(payload.text("status"), payload.text("status_reason_code"))
+                    if (notice == null || !PlaybackStatus.armed) noticeIssue = notice
+                }
+                if (!hasLease) {
+                    if (revokeApproval || previous != null || deliveries.current != null) {
+                        stopLeaseAudio("播放权限已撤销", revokeApproval)
                     }
                     lease = null
                 } else {
-                    val previous = lease
-                    if (previous != null && (previous.id != leaseId || previous.generation != generation ||
+                    if (revokeApproval || previous != null && (previous.id != leaseId || previous.generation != generation ||
                             previous.session != sessionId)) {
-                        stopAudio("播放代次已切换")
-                        if (noticeIssue == null) noticeIssue = PLAYBACK_STOP_REVIEW
+                        stopLeaseAudio("播放代次已切换", revokeApproval)
                     }
                     lease = Lease(leaseId, sessionId, generation, lastServerSignal + minOf(remaining, 6000) - 350,
                         time, lastServerSignal)
@@ -328,23 +363,32 @@ internal class PlaybackService : Service() {
                 val generation = event.optLong("generation", -1).takeUnless { event.opt("generation") === JSONObject.NULL }
                 val eventLease = event.text("lease_id").takeUnless { event.opt("lease_id") === JSONObject.NULL }
                 val payload = event.optJSONObject("payload")
+                val status = payload?.text("status").orEmpty()
                 val cancellation = playbackCancellation(currentLease?.session, currentLease?.generation,
-                    eventSession, generation, eventLease, payload?.text("status").orEmpty())
-                if (!cancellation.revoke && !cancellation.acknowledgeStop) return
+                    eventSession, generation, eventLease, status)
+                val frame = sceneFrame(event, status)
+                val target = PlaybackStatus.sceneApproval
+                val approvalTargeted = frame != null && (frame.idle || frame.scene?.id == target?.scene?.id)
+                val revokeApproval = if (frame != null && (cancellation.revoke || approvalTargeted)) {
+                    observeSceneFrame(frame)
+                } else false
+                if (!cancellation.revoke && !cancellation.acknowledgeStop && !revokeApproval) return
                 payload?.let {
                     lastServerSignal = SystemClock.elapsedRealtime()
                     lastSequence = it.optLong("last_seq", lastSequence ?: 0)
                 }
-                if (cancellation.revoke) {
-                    stopAudio("服务端已取消送音")
+                if (cancellation.revoke || revokeApproval) {
+                    stopLeaseAudio("服务端已取消送音", revokeApproval)
                     lease = null
                 }
                 if (cancellation.acknowledgeStop) {
                     socket?.send(json("v" to 1, "type" to "stop_ack", "session_id" to eventSession,
                         "generation" to generation).toString())
                 }
-                noticeIssue = payload?.let { playbackSceneNotice(it.text("status"), it.text("status_reason_code")) }
-                    ?: PLAYBACK_STOP_REVIEW
+                if (!PlaybackStatus.armed) {
+                    noticeIssue = payload?.let { playbackSceneNotice(status, it.text("status_reason_code")) }
+                        ?: PLAYBACK_STOP_REVIEW
+                }
                 updateNotification()
             }
             "play" -> startDelivery(event)
@@ -375,7 +419,7 @@ internal class PlaybackService : Service() {
             acknowledge(job, "expired", "expired")
             return
         }
-        if (!PlaybackStatus.armed) {
+        if (!PlaybackStatus.allowsPlayback(currentLease.scene)) {
             acknowledge(job, "stopped", "locally_disarmed")
             return
         }
@@ -468,8 +512,8 @@ internal class PlaybackService : Service() {
         if (socket !== job.socket || AppState.api.installationRevoked) return false
         val current = lease ?: return false
         val now = SystemClock.elapsedRealtime()
-        return PlaybackStatus.armed && PlaybackStatus.connected && !job.stopped && current.id == job.lease.id &&
-            current.session == job.lease.session && current.generation == job.lease.generation &&
+        return PlaybackStatus.allowsPlayback(job.lease.scene) && PlaybackStatus.connected && !job.stopped &&
+            current.id == job.lease.id && current.scene == job.lease.scene &&
             now - lastServerSignal < 4000 && now < current.deadline && now < job.deadline && credentialIsCurrent()
     }
 
@@ -497,8 +541,14 @@ internal class PlaybackService : Service() {
         return editor.putLong(taskId, now).commit()
     }
 
-    private fun stopAudio(reason: String) {
-        PlaybackStatus.armed = false
+    private fun stopLeaseAudio(reason: String, revokeApproval: Boolean) {
+        val oldScene = (lease ?: deliveries.current?.lease)?.scene
+        stopAudio(reason, clearApproval = revokeApproval || oldScene?.let(PlaybackStatus::allowsPlayback) == true)
+        if (!PlaybackStatus.armed && noticeIssue == null) noticeIssue = PLAYBACK_STOP_REVIEW
+    }
+
+    private fun stopAudio(reason: String, clearApproval: Boolean = true) {
+        if (clearApproval) PlaybackStatus.sceneApproval = null
         PlaybackStatus.description = reason
         deliveries.current?.stopped = true
         mediaCall?.cancel()
@@ -517,6 +567,7 @@ internal class PlaybackService : Service() {
         lease = null
         lastServerSignal = 0
         lastSequence = null
+        lastSceneFrame = null
         connecting = false
         PlaybackStatus.connected = false
         noticeUsbReady = false
@@ -524,11 +575,14 @@ internal class PlaybackService : Service() {
         updateNotification()
     }
 
-    private fun armCurrentConnection(requested: String, approval: SceneActivationApproval) {
+    private fun armCurrentConnection(requested: String, scene: PlaybackScene, approval: SceneActivationApproval) {
         if (approval.connectionVersion == null || !PlaybackStatus.connected || device != requested || socket == null ||
             !credentialIsCurrent() || AppState.api.installationRevoked || !PlaybackStatus.matchesApproval(approval) ||
             !VerifiedRoute.matches(audio.route())) return
-        PlaybackStatus.armed = true
+        val pending = ApprovedScenePlayback(scene, approval)
+        val previous = lastSceneFrame
+        val authorized = if (previous == null) pending else pending.afterFrame(previous) ?: return
+        PlaybackStatus.sceneApproval = authorized
         noticeUsbReady = true
         noticeIssue = null
         updateNotification()
@@ -547,8 +601,8 @@ internal class PlaybackService : Service() {
         val issue = if (AppState.api.loginScope == null || issued != null && !AppState.api.isCurrent(issued.scope)) {
             PLAYBACK_LOGIN_CHECK
         } else noticeIssue
-        return playbackNotificationContent(connected, connected && noticeUsbReady,
-            PlaybackStatus.armed, lease?.let { SystemClock.elapsedRealtime() < it.deadline } == true, issue)
+        val leaseReady = lease?.let { PlaybackStatus.allowsPlayback(it.scene) && SystemClock.elapsedRealtime() < it.deadline } == true
+        return playbackNotificationContent(connected, connected && noticeUsbReady, PlaybackStatus.armed, leaseReady, issue)
     }
 
     private fun updateNotification() {
@@ -577,7 +631,9 @@ internal class PlaybackService : Service() {
     }
 
     private data class Lease(val id: String, val session: String, val generation: Long,
-                             val deadline: Long, val serverAt: Long, val elapsedAt: Long)
+                             val deadline: Long, val serverAt: Long, val elapsedAt: Long) {
+        val scene = PlaybackScene(session, generation)
+    }
     private class Delivery(val taskId: String, val lease: Lease, val deadline: Long, val socket: WebSocket) {
         val ack = AtomicInteger()
         @Volatile var stopped = false
@@ -595,13 +651,13 @@ internal class PlaybackService : Service() {
         }
 
         // Called on the main looper so approval can only reach the service already running there.
-        fun arm(deviceId: String, approval: SceneActivationApproval) {
-            runningService?.armCurrentConnection(deviceId, approval)
+        fun arm(deviceId: String, scene: PlaybackScene, approval: SceneActivationApproval) {
+            runningService?.armCurrentConnection(deviceId, scene, approval)
         }
 
         fun stop(context: Context) {
             PlaybackStatus.stopVersion.incrementAndGet()
-            PlaybackStatus.armed = false
+            PlaybackStatus.sceneApproval = null
             if (PlaybackStatus.running) context.startService(
                 Intent(context, PlaybackService::class.java).setAction(ACTION_STOP))
         }
@@ -609,7 +665,7 @@ internal class PlaybackService : Service() {
         fun disarm() {
             val wasArmed = PlaybackStatus.armed
             PlaybackStatus.stopVersion.incrementAndGet()
-            PlaybackStatus.armed = false
+            PlaybackStatus.sceneApproval = null
             runningService?.apply {
                 stopAudio("已停止本机送音")
                 if (wasArmed) noticeIssue = PLAYBACK_STOP_REVIEW

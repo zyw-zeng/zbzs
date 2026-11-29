@@ -2160,12 +2160,13 @@ class MainActivity : Activity() {
                 "narration_on" -> notice = "已开启空闲讲解"
                 "narration_off" -> notice = "已关闭空闲讲解，正在播的这一句会播完。"
             }
+            val resultGeneration = result.optLong("generation", -1L)
             if (accepted && armAttended && requestedGenerationIsCurrent && api.isCurrent(scope) && deviceId == localId &&
                 PlaybackStatus.matchesApproval(approval) &&
-                sceneActivationResultMayArm(requested, generation, sceneIdentity(result), result.optLong("generation", -1L),
+                sceneActivationResultMayArm(requested, generation, sceneIdentity(result), resultGeneration,
                     result.text("mode")) &&
                 PlaybackStatus.connected && verifiedUsb()) {
-                PlaybackService.arm(localId, approval)
+                PlaybackService.arm(localId, PlaybackScene(result.text("id"), resultGeneration), approval)
             }
             render()
         }
