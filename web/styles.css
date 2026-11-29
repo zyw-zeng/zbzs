@@ -67,6 +67,7 @@ h3 { font-size: 15px; }
 .grant-permissions { margin: 0; min-width: 0; padding: 10px; border: 1px solid var(--line); border-radius: 7px; }
 .grant-check { display: flex; align-items: center; gap: 8px; }
 .grant-check input { width: 16px; min-height: 16px; padding: 0; }
+.voice-preview audio { width: min(100%, 340px); }
 .toolbar, .actions { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
 .toolbar .field { flex: 1 1 165px; }
 .toolbar .field:last-of-type { flex: 0 1 175px; }

@@ -261,6 +261,8 @@ worker 分别领取互动与讲解合成任务。运维可在开播前通过 `pr
 
 Web 和 Android 商户可按房间读取音频准备快照。已发布数按当前生效的 FAQ 和讲解句数统计，已准备数按当前发布批次、默认可用音色及合成配置匹配已保存的缓存标识。授权、音色和计数来自同一次读事务快照，刷新进度只读元数据。worker 使用缓存生成任务前继续核对 WAV 格式、时长和校验值。有播报授权且选中默认音色时提供计数。准备进度供现场检查，开场按原授权和设备检查执行。
 
+音色试听使用后端固定短句和已启用的工作区音色，时长最多 6 秒。样音按音色、固定短句和供应商配置指纹存入私有缓存，每个音色保留一条。缺失样音时，同一工作区每 15 秒最多发起一次合成，生成完再核对当前会话和音色权限。Web 使用浏览器本机播放器，Android 在准备阶段使用已确认的 USB 路由。保存默认音色与试听分别操作。存量数据库通过迁移 `0017_voice_preview` 添加试听记录。
+
 [PostgreSQL 相似度检索](https://www.postgresql.org/docs/current/pgtrgm.html) · [DeepSeek JSON 输出](https://api-docs.deepseek.com/guides/json_mode/) · [扣子工作流 API](https://docs.coze.cn/developer_guides_workflow_run) · [MiniMax 同步语音合成](https://platform.minimax.io/docs/api-reference/speech-t2a-http) · [Android TextToSpeech](https://developer.android.com/reference/android/speech/tts/TextToSpeech)
 
 ## 8. Android 交付与 USB 入流
@@ -409,6 +411,7 @@ P50、P95 采用最近秩法。把有效时延从小到大排序，分别读取�
 | `GET/POST /knowledge`、`GET/PATCH /knowledge/{id}`、`POST /knowledge/{id}/publish`、`POST /knowledge/{id}/withdraw` | 两端按房间维护商品资料。草稿和生效快照分别返回版本及到期时间。写入以 `If-Match` 防并发覆盖，创建和发布状态操作按幂等键重试 |
 | `GET/POST /narration`、`GET/PATCH /narration/{id}`、`POST /narration/{id}/publish`、`POST /narration/{id}/withdraw` | 两端按房间维护有序讲解稿、轮间等待和每日时段。`playback_window` 和 `published_playback_window` 为 `null` 或含 `start`、`end` 的对象，时间为 `HH:mm` 且起止不同。`PATCH` 传 `null` 清除草稿时段。编辑及发布状态操作使用 `If-Match`，创建与发布状态操作按幂等键重试 |
 | `GET /voice-profiles` | 商户读取工作区可用音色及显示名 |
+| `POST /voice-profiles/{voice_id}/preview` | Web 与 Android 商户试听本工作区启用的音色，可提交空对象。响应为私有且不可缓存的 JSON，包含 `voice_profile_id`、`source`、`format`、`duration_ms`、`sha256` 和 `wav_base64`。本地联调返回标记为 `fixture` 的测试音。未缓存请求受工作区频控约束 |
 | `GET /reports/{summary,trends,sessions,exceptions}`、`GET /reports/sessions/{id}` | 商户查看自身报表。`range_days=7` 或 `30`，支持可选 `room_id`，汇总、趋势和下钻采用同一过滤与口径。单场返回最近 20 条 `comment_decisions`，`pipeline.playback` 为当前送音快照，`device_transfers` 返回设备交接时间。交接记录独立于运行异常统计 |
 | `GET /reports/device-status` | 商户读取当前工作区 `online_devices`、`usb_ready_devices`、`latest_online_at` 和 `as_of`。快照独立于日期和房间筛选。没有在线设备时 `latest_online_at` 为空 |
 | `POST /app/installations` | Android 登录后按工作区和安装标识幂等登记并获取独立设备身份。登记设备后仍须取得场次短期播放租约 |

@@ -8,6 +8,7 @@ import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioDeviceCallback
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -102,6 +103,13 @@ class MainActivity : Activity() {
     private var roomDialog: AlertDialog? = null
     private var transferDialog: AlertDialog? = null
     @Volatile private var trialAllowed = false
+    @Volatile private var voicePreview: VoicePreviewRequest? = null
+    private var voicePreviewRoute: AudioDeviceCallback? = null
+    private var selectedPreviewVoice = ""
+    private var voicePreviewMessage = ""
+    private var voicePreviewStatus: TextView? = null
+    private var voicePreviewButton: Button? = null
+    private var voicePreviewStop: Button? = null
     private var refreshingSession = false
 
     private val statusPoll = object : Runnable {
@@ -166,6 +174,7 @@ class MainActivity : Activity() {
         audioReadinessDialog?.dismiss()
         startReadinessDialog?.dismiss()
         playbackRequestedAt = null
+        cancelVoicePreview("已停止试听。")
         trialAllowed = false
         usb.stop()
         super.onStop()
@@ -177,6 +186,7 @@ class MainActivity : Activity() {
         startReadinessDialog?.dismiss()
         roomDialog?.dismiss()
         transferDialog?.dismiss()
+        cancelVoicePreview()
         jobs.shutdown()
         commentJobs.shutdownNow()
         super.onDestroy()
@@ -205,6 +215,9 @@ class MainActivity : Activity() {
         playbackReceipt = null
         routeStatus = null
         commentPanel = null
+        voicePreviewStatus = null
+        voicePreviewButton = null
+        voicePreviewStop = null
         val signedIn = loggedIn
         if (signedIn) {
             when (currentPage) {
@@ -222,6 +235,7 @@ class MainActivity : Activity() {
                         failure = ""
                         notice = ""
                         if (tab != currentPage) {
+                            cancelVoicePreview("已停止试听。")
                             liveViewEpoch++
                             audioReadinessDialog?.dismiss()
                             startReadinessDialog?.dismiss()
@@ -424,6 +438,7 @@ class MainActivity : Activity() {
             }
             action("本机急停", false, alwaysEnabled = true) {
                 startReadinessDialog?.dismiss()
+                cancelVoicePreview("已停止试听。")
                 trialAllowed = false
                 PlaybackService.stop(this@MainActivity)
                 usb.stop()
@@ -527,19 +542,151 @@ class MainActivity : Activity() {
         modelModeCard(page)
         page.card().apply {
             heading("当前音色", 18)
-            val selected = config?.data?.text("voice_profile_id")
-            if (voices.isEmpty()) description("没有可用的音色")
-            else {
-                val picker = selector(voices.map { it.text("label").ifEmpty { it.text("name") } },
-                    voices.indexOfFirst { it.text("id") == selected })
+            val choices = voices
+            if (choices.isEmpty()) {
+                cancelVoicePreview()
+                description("没有可用的音色")
+            } else {
+                val saved = config?.data?.text("voice_profile_id")
+                val labels = choices.map { it.text("label").ifEmpty { it.text("name") } }
+                val savedIndex = choices.indexOfFirst { it.text("id") == saved }
+                description("已保存音色  ${labels.getOrNull(savedIndex) ?: "尚未设置"}")
+                val selected = choices.indexOfFirst { it.text("id") == selectedPreviewVoice }.takeIf { it >= 0 }
+                    ?: savedIndex.coerceAtLeast(0)
+                choosePreviewVoice(choices[selected].text("id"))
+                val picker = selector(labels, selected)
+                fun pickedVoice() = choices.getOrNull(picker.selectedItemPosition)?.text("id").orEmpty()
+                picker.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                    override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                        if (picker.isAttachedToWindow) choosePreviewVoice(pickedVoice())
+                    }
+
+                    override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+                }
                 action("保存音色") {
-                    val id = voices.getOrNull(picker.selectedItemPosition)?.text("id") ?: return@action
+                    val id = pickedVoice().ifEmpty { return@action }
+                    cancelVoicePreview("已停止试听。")
                     updateSettings("voice_profile_id", id)
                 }
+                description("开播前可通过 USB 试听所选音色。请先确认抖音或录音程序当前未采集此设备。")
+                voicePreviewButton = action("用 USB 试听音色", false) {
+                    val id = pickedVoice().ifEmpty { return@action }
+                    choosePreviewVoice(id)
+                    startVoicePreview(id)
+                }
+                voicePreviewStop = action("停止试听", false, alwaysEnabled = true) {
+                    cancelVoicePreview("已停止试听。")
+                }
+                voicePreviewStatus = description("").apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+                refreshVoicePreviewControls()
             }
             description("新的回复任务使用已保存的音色。")
         }
         page.action("刷新已发布内容", false) { reload() }
+    }
+
+    private fun choosePreviewVoice(voiceId: String) {
+        if (selectedPreviewVoice == voiceId) return
+        selectedPreviewVoice = voiceId
+        if (!cancelVoicePreview("所选音色已变化，试听已停止。")) showVoicePreviewMessage("")
+    }
+
+    private fun startVoicePreview(voiceId: String) {
+        if (busy || voicePreview != null || !loggedIn || currentPage != "回复" || selectedPreviewVoice != voiceId) return
+        val user = api.user ?: return
+        val route = usb.route()
+        val output = route.output?.id
+        val problem = when {
+            api.installationRevoked -> INSTALLATION_REVOKED_MESSAGE
+            !voicePreviewSceneAllowsPlayback(session?.text("status").orEmpty()) -> "请先结束当前助播场次，再进行试听。"
+            PlaybackStatus.running -> "请在设备页先关闭设备通道，再进行试听。"
+            output == null -> "未检测到 USB 音频输出，请检查设备连接。"
+            else -> null
+        }
+        if (problem != null) {
+            showVoicePreviewMessage(problem)
+            return
+        }
+        val request = VoicePreviewRequest(voiceId, user.text("id"), user.text("workspace_id"), api.origin,
+            checkNotNull(output), route.input?.id, PlaybackStatus.stopVersion.get())
+        trialAllowed = true
+        voicePreview = request
+        voicePreviewRoute = usb.observe {
+            if (voicePreview === request && !request.matchesRoute(usb.route())) {
+                cancelVoicePreview("USB 路由已变化，试听已停止。")
+            }
+        }
+        showVoicePreviewMessage("正在获取试听音频…")
+        commentJobs.execute {
+            val result = runCatching {
+                if (!voicePreviewStillValid(request)) throw IOException("试听条件已变化")
+                val path = "voice-profiles/${URLEncoder.encode(request.voiceId, "UTF-8")}/preview"
+                val audio = api.call("POST", path, json()).data
+                if (!voicePreviewStillValid(request)) throw IOException("试听条件已变化")
+                val preview = decodeVoicePreview(request.voiceId, audio.text("voice_profile_id"), audio.text("format"),
+                    audio.text("source"), audio.optInt("duration_ms", -1), audio.text("sha256"), audio.text("wav_base64"))
+                usb.play(preview.pcm.forUsb(), { voicePreviewStillValid(request) }, onPlaying = {
+                    main.post {
+                        if (voicePreview === request) {
+                            showVoicePreviewMessage(if (preview.fixture) "正在通过 USB 播放联调测试音…" else "正在通过 USB 试听所选音色…")
+                        }
+                    }
+                })
+                preview.fixture
+            }
+            main.post {
+                if (isDestroyed || voicePreview !== request) return@post
+                val error = result.exceptionOrNull()
+                if (error is ApiError && (error.status == 401 || error.status == 403 && !api.hasCredentials)) {
+                    cancelVoicePreview()
+                    handleError(error)
+                    render()
+                    return@post
+                }
+                val message = when {
+                    !voicePreviewStillValid(request) -> "试听条件已变化，已停止。"
+                    error is ApiError && error.code == "http_error" && error.status == 404 -> "当前服务暂未提供音色试听。"
+                    error != null -> error.message ?: "试听失败，请重试。"
+                    result.getOrThrow() -> "USB 试听已完成 · 本地联调测试音"
+                    else -> "USB 音色试听已完成。"
+                }
+                cancelVoicePreview(message)
+            }
+        }
+    }
+
+    private fun voicePreviewStillValid(request: VoicePreviewRequest): Boolean {
+        if (!trialAllowed || voicePreview !== request || PlaybackStatus.running || api.installationRevoked ||
+            request.stopVersion != PlaybackStatus.stopVersion.get() || request.origin != api.origin) return false
+        val user = api.user ?: return false
+        return request.userId == user.text("id") && request.workspaceId == user.text("workspace_id") &&
+            request.matchesRoute(usb.route())
+    }
+
+    private fun cancelVoicePreview(message: String = ""): Boolean {
+        if (voicePreview == null) return false
+        voicePreview = null
+        trialAllowed = false
+        voicePreviewRoute?.let(usb::forget)
+        voicePreviewRoute = null
+        usb.stop()
+        showVoicePreviewMessage(message)
+        return true
+    }
+
+    private fun showVoicePreviewMessage(message: String) {
+        voicePreviewMessage = message
+        refreshVoicePreviewControls()
+    }
+
+    private fun refreshVoicePreviewControls() {
+        val active = voicePreview != null
+        voicePreviewButton?.isEnabled = !busy && !active && selectedPreviewVoice.isNotEmpty()
+        voicePreviewStop?.visibility = if (active) View.VISIBLE else View.GONE
+        voicePreviewStatus?.apply {
+            text = voicePreviewMessage
+            visibility = if (voicePreviewMessage.isNotEmpty()) View.VISIBLE else View.GONE
+        }
     }
 
     private fun modelModeCard(page: LinearLayout) {
@@ -981,6 +1128,7 @@ class MainActivity : Activity() {
             action("同步配置", false) { reload() }
             action("退出当前设备") {
                 confirm("退出登录", "退出前停止本机送音。") {
+                    cancelVoicePreview()
                     PlaybackService.stop(this@MainActivity)
                     usb.stop()
                     submit({ runCatching(api::logout) }) {
@@ -1483,6 +1631,7 @@ class MainActivity : Activity() {
             return false
         }
         val changedSession = session?.text("id") != id
+        if (!voicePreviewSceneAllowsPlayback(value.text("status"))) cancelVoicePreview("场次状态已变化，试听已停止。")
         if (changedSession) clearComments()
         if (changedSession || session?.text("room_id") != value.text("room_id") ||
             value.text("status") in terminalStates && session?.text("status") !in terminalStates) {
@@ -2205,6 +2354,9 @@ class MainActivity : Activity() {
     }
 
     private fun signOut() {
+        cancelVoicePreview()
+        selectedPreviewVoice = ""
+        voicePreviewMessage = ""
         diagnosticDialog?.dismiss()
         audioReadinessDialog?.dismiss()
         startReadinessDialog?.dismiss()
@@ -2361,6 +2513,10 @@ class MainActivity : Activity() {
         }
     }
     private data class ActionKey(val signature: String, val value: String)
+    private data class VoicePreviewRequest(val voiceId: String, val userId: String, val workspaceId: String, val origin: String,
+                                           val output: Int, val input: Int?, val stopVersion: Int) {
+        fun matchesRoute(route: UsbRoute) = route.output?.id == output && route.input?.id == input
+    }
     private data class DeviceTransferRequest(val sceneId: String, val roomLabel: String, val deviceId: String,
                                              val generation: Long, val key: String)
     private class SessionConflict(val latest: JSONObject, message: String, val code: String) : IOException(message)

@@ -8,6 +8,7 @@ from app import knowledge_models  # noqa: F401 - register product facts
 from app import narration_models  # noqa: F401 - register narration scripts
 from app import faq_audio  # noqa: F401 - register the private FAQ audio cache
 from app import narration_audio  # noqa: F401 - register private narration audio
+from app import voice_preview  # noqa: F401 - register private voice auditions
 
 try:
     from app import runtime_models  # noqa: F401 - register runtime tables for comparison

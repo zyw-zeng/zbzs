@@ -3,6 +3,7 @@ import { audioReadinessPanel } from './audio-readiness.js';
 import { deviceStatusPanel } from './device-status.js';
 import { knowledgePanel } from './knowledge.js';
 import { narrationPanel } from './narration.js';
+import { voicePreview } from './voice-preview.js';
 import { el, button, field, options, heading, panel, table, facts, empty, notice, errorArea, run, datetime, validityDay, pill, showDialog, closeDialog, message, query } from './ui.js';
 
 function saveButton(label) { return el('button', { type: 'submit', class: 'btn btn-primary' }, label); }
@@ -96,7 +97,7 @@ function showRoomForm(api, onCreated) {
   loadEligible();
 }
 
-export async function renderSettings(container, api, user) {
+export async function renderSettings(container, api, user, signal) {
   const [settingsAnswer, roomsAnswer, voicesAnswer] = await Promise.all([api('/settings'), api('/rooms'), api('/voice-profiles')]);
   let settings = settingsAnswer.data;
   let etag = settingsAnswer.etag;
@@ -108,6 +109,7 @@ export async function renderSettings(container, api, user) {
   const roomFeedback = errorArea();
   const settingRoom = el('select', { name: 'default_room_id' });
   const settingVoice = el('select', { name: 'voice_profile_id' });
+  const audition = voicePreview(api, settingVoice, signal);
   const modelMode = el('select', { name: 'reply_model_mode' }, options(modelModes, settingsValue(settings, 'reply_model_mode')));
   const settingsFields = [];
   const chooseRoom = el('select', { 'aria-label': '按直播间筛选常用回复' });
@@ -123,6 +125,7 @@ export async function renderSettings(container, api, user) {
 
   function applySettings({ data, etag: nextTag }, { refreshReadiness = true } = {}) {
     const previous = settings;
+    const previousVoice = settingVoice.value;
     settings = data;
     etag = nextTag;
     for (const { key, control } of settingsFields) {
@@ -133,6 +136,7 @@ export async function renderSettings(container, api, user) {
       }
       control.value = value;
     }
+    if (settingVoice.value !== previousVoice) audition.reset();
     updateVersion();
     if (refreshReadiness && (previous.voice_profile_id !== settings.voice_profile_id ||
         (!chooseRoom.value && previous.default_room_id !== settings.default_room_id))) readiness.load();
@@ -171,6 +175,7 @@ export async function renderSettings(container, api, user) {
 
   function refreshVoiceControl(selected = settings.voice_profile_id) {
     settingVoice.replaceChildren(...options([['', '未设置'], ...voices.map((voice) => [voice.id, voice.label])], selected ?? ''));
+    audition.reset();
   }
 
   function saveSetting(label, buttonLabel, control, key) {
@@ -392,7 +397,8 @@ export async function renderSettings(container, api, user) {
   const roomPanel = panel('授权直播间', '默认房间用于下一场。', el('div', { class: 'stack' },
     el('div', { class: 'surface-body stack' }, saveSetting('默认直播间', '保存默认房间', settingRoom, 'default_room_id'), roomFeedback), roomList),
     button('添加直播间', () => showRoomForm(api, reloadRooms), 'btn-small'));
-  const voicePanel = panel('声音', '保存的音色用于随后生成的回复。', el('div', { class: 'surface-body' }, saveSetting('默认音色', '保存音色', settingVoice, 'voice_profile_id')));
+  const voicePanel = panel('声音', '保存的音色用于随后生成的回复。', el('div', { class: 'surface-body stack' },
+    saveSetting('默认音色', '保存音色', settingVoice, 'voice_profile_id'), audition.element));
   const modelPanel = panel('模型辅助', '模式仅在获准使用模型的直播间生效。',
     el('div', { class: 'surface-body' }, saveSetting('模型模式', '保存模型模式', modelMode, 'reply_model_mode')));
   const faqPanel = panel('常用回复', '按直播间保存草稿和发布固定问答。', el('div', { class: 'stack' },
