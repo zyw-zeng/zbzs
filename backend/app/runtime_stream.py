@@ -19,7 +19,7 @@ from .security import authenticate_token
 stream_router = APIRouter()
 
 
-def acknowledge(db, row, device_id, message, now):
+def acknowledge(db, row, device_id, message, received_at):
     payload = message.get("payload")
     generation = message.get("generation")
     if (not isinstance(payload, dict) or not row or message.get("session_id") != row.id
@@ -52,16 +52,16 @@ def acknowledge(db, row, device_id, message, now):
     highest = db.scalar(select(func.max(PlaybackReceipt.ack_seq)).where(PlaybackReceipt.task_id == task.id, PlaybackReceipt.device_id == device_id))
     if db.get(PlaybackReceipt, event_id) or (highest is not None and ack_seq <= highest):
         return
-    if focus_stop:
-        now = datetime.now(UTC)
-        expire_active(db, row, now)
-        if row.status != "active":
-            return
+    now = datetime.now(UTC)
+    expire_active(db, row, now)
+    if row.status != "active":
+        return
     if status == "playing" and utc(task.expires_at) <= now:
         return
     if can_record:
         task.status = status
-        db.add(PlaybackReceipt(event_id=event_id, task_id=task.id, device_id=device_id, ack_seq=ack_seq, status=status, received_at=now))
+        db.add(PlaybackReceipt(event_id=event_id, task_id=task.id, device_id=device_id, ack_seq=ack_seq,
+                               status=status, received_at=received_at))
         if status in {"completed", "expired", "stopped", "failed"}:
             finish_sentence(db, row, task, now)
         if status == "failed":
@@ -109,6 +109,9 @@ def next_play(db, row, signal, now, media):
     if utc(task.expires_at) <= dispatched_at + timedelta(milliseconds=task.duration_ms + 500):
         task.status = "expired"
         return None
+    expire_active(db, row, dispatched_at)
+    if row.status != "active" or utc(row.lease_expires_at) < dispatched_at + timedelta(milliseconds=1):
+        return None
     signal.send_sequence += 1
     task.status = "dispatched"
     task.dispatched_at = dispatched_at
@@ -121,13 +124,13 @@ def next_play(db, row, signal, now, media):
         "config_revision": task.config_revision, "expires_at": stamp(task.expires_at),
         "payload": {"media_id": task.id, "duration_ms": task.duration_ms, "sha256": task.audio_sha256,
                     "size_bytes": task.audio_size, "content_type": "audio/wav", "kind": task.kind},
-    }
+    }, dispatched_at
 
 
 def tick(app, token, connection_id, incoming, marker):
+    received_at = datetime.now(UTC)
     with app.state.session_factory() as db:
         reserve_sqlite_writer(db)
-        now = datetime.now(UTC)
         actor = authenticate_token(db, token, app.state.settings)
         if actor.aud != "live_device" or actor.installation_id is None:
             raise ApiError(401, "device_token_required", "需要设备令牌。")
@@ -140,7 +143,8 @@ def tick(app, token, connection_id, incoming, marker):
                 raise ApiError(401, "installation_revoked", "此安装实例已停用")
             signal = db.get(DeviceSignal, device_id, with_for_update=True)
             if signal is None:
-                signal = DeviceSignal(device_id=device_id, workspace_id=actor.workspace_id, connection_id=connection_id, seen_at=now)
+                signal = DeviceSignal(device_id=device_id, workspace_id=actor.workspace_id,
+                                      connection_id=connection_id, seen_at=received_at)
                 db.add(signal)
             else:
                 replaced = signal.connection_id != connection_id
@@ -152,7 +156,7 @@ def tick(app, token, connection_id, incoming, marker):
         payload = incoming.get("payload") if incoming else None
         fresh = kind in {"hello", "heartbeat", "route_status"} and isinstance(payload, dict) and type(payload.get("usb_ready")) is bool
         if fresh:
-            signal.seen_at = now
+            signal.seen_at = received_at
             signal.usb_ready = payload["usb_ready"]
             route = payload.get("route")
             signal.route = route[:100] if isinstance(route, str) else None
@@ -160,6 +164,8 @@ def tick(app, token, connection_id, incoming, marker):
             LiveSession.device_id == device_id, LiveSession.workspace_id == actor.workspace_id,
             LiveSession.status.in_(OCCUPIED),
         ).with_for_update())
+        # A queued heartbeat keeps its original timestamp and cannot renew a lease that expired while locking.
+        now = datetime.now(UTC)
         if row:
             expire_active(db, row, now)
         if (row and row.status == "stopping" and not transfer_protection_active(row, now)
@@ -174,7 +180,7 @@ def tick(app, token, connection_id, incoming, marker):
                 reason = "device_reconnected"
             elif not signal.usb_ready:
                 reason = "usb_unavailable"
-            elif utc(signal.seen_at) <= now - SIGNAL_TIMEOUT:
+            elif not now - SIGNAL_TIMEOUT < utc(signal.seen_at) <= now:
                 reason = "device_heartbeat_timeout"
             else:
                 running = db.scalar(select(PlaybackTask).where(
@@ -203,7 +209,19 @@ def tick(app, token, connection_id, incoming, marker):
             elif fresh:
                 row.lease_expires_at = lease_deadline(now, actor.valid_until, grant, row.source_expires_at)
         if kind == "playback_ack":
-            acknowledge(db, row, device_id, incoming, now)
+            acknowledge(db, row, device_id, incoming, received_at)
+            now = datetime.now(UTC)
+        # Sync announces the device sequence immediately preceding any play frame in this tick.
+        last_seq = signal.send_sequence or 0
+        delivery = None
+        if row and row.status == "active" and row.lease_id and row.lease_expires_at and utc(row.lease_expires_at) > now:
+            delivery = next_play(db, row, signal, now, app.state.runtime_media)
+        if delivery is None:
+            now = datetime.now(UTC)
+            if row:
+                expire_active(db, row, now)
+        else:
+            play, now = delivery
         current = (row.id, row.generation, row.status, row.lease_id) if row else (None, None, "idle", None)
         messages = []
         lease_ms = max(0, int((utc(row.lease_expires_at) - now).total_seconds() * 1000)) if row and row.lease_id and row.lease_expires_at else 0
@@ -213,17 +231,15 @@ def tick(app, token, connection_id, incoming, marker):
                 "session_id": current[0], "generation": current[1], "lease_id": current[3],
                 "payload": {
                     "status": current[2], "status_reason_code": safe_status_reason_code(row.status_reason_code) if row else None,
-                    "remaining_ms": lease_ms, "server_time": stamp(now), "last_seq": signal.send_sequence or 0,
+                    "remaining_ms": lease_ms, "server_time": stamp(now), "last_seq": last_seq,
                 },
             })
         elif fresh:
             messages.append({"v": 1, "type": "lease" if lease_ms else "heartbeat_ack",
                              "session_id": current[0], "generation": current[1],
                              "lease_id": current[3], "payload": {"remaining_ms": lease_ms, "server_time": stamp(now)}})
-        if lease_ms and row.status == "active":
-            task = next_play(db, row, signal, now, app.state.runtime_media)
-            if task:
-                messages.append(task)
+        if delivery is not None:
+            messages.append(play)
         db.commit()
         return messages, current
 

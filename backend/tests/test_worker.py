@@ -3,7 +3,7 @@ import hashlib
 import io
 import wave
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
+from datetime import datetime, timedelta
 from threading import Event
 from types import SimpleNamespace
 from uuid import uuid4
@@ -12,14 +12,14 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import event, select
 
-from app import worker
+from app import runtime_stream, worker
 from app.adapters.douyinlive import CommentCandidate, RoomProbe, RoomStatus
 from app.adapters.minimax import AudioResult
 from app.config import Settings
 from app.db import as_utc, reserve_sqlite_writer, utc_now
 from app.main import create_app
 from app.provision import main as provision_command
-from app.runtime_models import CommentEvent, DeviceSignal, LiveIncident, LiveSession, PlaybackTask
+from app.runtime_models import CommentEvent, DeviceSignal, LiveIncident, LiveSession, PlaybackReceipt, PlaybackTask
 from test_runtime import PREFIX, data, login, send
 
 
@@ -127,6 +127,73 @@ def test_sqlite_comment_waits_for_competing_writer(real_source_client):
     with sessions() as db:
         comment = db.scalars(select(CommentEvent).where(CommentEvent.session_id == session_id)).one()
         assert (comment.source_message_id, comment.reason_code) == ("concurrent", "shadow_mode")
+
+
+@pytest.mark.parametrize("blocked_at", ["scene_lock", "playback_ack", "queue_update"])
+def test_device_tick_does_not_use_a_source_lease_that_expired_while_waiting(real_source_client, monkeypatch, blocked_at):
+    client = real_source_client
+    _, token, scene_id = provision(client)
+    sessions = client.app.state.session_factory
+    engine = client.app.state.engine
+    heartbeat_at = utc_now()
+    previous_signal_at = heartbeat_at - timedelta(seconds=1)
+    source_deadline = heartbeat_at + timedelta(seconds=1)
+    decision_at = heartbeat_at
+    connection = "scene-lock-device"
+    lease = "scene-lock-lease"
+
+    with sessions.begin() as db:
+        scene = db.get(LiveSession, scene_id)
+        scene.status, scene.generation = "active", 1
+        scene.source_owner, scene.platform_session_id = "scene-lock-source", PLATFORM_SESSION_ID
+        scene.lease_id = lease
+        scene.source_expires_at = scene.lease_expires_at = source_deadline
+        device_id = scene.device_id
+        db.add(DeviceSignal(device_id=device_id, workspace_id=scene.workspace_id, connection_id=connection,
+                            usb_ready=True, seen_at=previous_signal_at))
+    subscription = worker.Subscription(scene_id, 1, "scene-lock-source", ROOM_KEY)
+    monkeypatch.setattr(worker, "utc_now", lambda: heartbeat_at)
+    worker.record_comment(sessions, subscription, candidate("scene-lock-ready-reply", heartbeat_at))
+    with sessions.begin() as db:
+        task = db.scalars(select(PlaybackTask).where(PlaybackTask.session_id == scene_id)).one()
+        task.status = "accepted" if blocked_at == "playback_ack" else "ready"
+        task.duration_ms = 350
+        task_id = task.id
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, _timezone=None):
+            return decision_at
+
+    def advance_clock_after_lock(_conn, _cursor, statement, _params, _context, _executemany):
+        nonlocal decision_at
+        sql = statement.lower()
+        if ((blocked_at == "scene_lock" and "from live_sessions" in sql)
+                or (blocked_at == "playback_ack" and "where playback_tasks.id =" in sql)
+                or (blocked_at == "queue_update" and sql.startswith("update playback_tasks"))):
+            decision_at = source_deadline + timedelta(seconds=1)
+
+    incoming = {"type": "heartbeat", "payload": {"usb_ready": True, "route": "USB"}}
+    if blocked_at == "playback_ack":
+        incoming = {"type": "playback_ack", "session_id": scene_id, "task_id": task_id, "generation": 1,
+                    "lease_id": lease, "event_id": str(uuid4()), "ack_seq": 1, "payload": {"status": "playing"}}
+    monkeypatch.setattr(runtime_stream, "datetime", Clock)
+    event.listen(engine, "after_cursor_execute", advance_clock_after_lock)
+    try:
+        messages, marker = runtime_stream.tick(client.app, token, connection, incoming, (scene_id, 1, "active", lease))
+    finally:
+        event.remove(engine, "after_cursor_execute", advance_clock_after_lock)
+
+    assert [message["type"] for message in messages] == ["cancel"]
+    assert messages[0]["payload"]["remaining_ms"] == 0
+    assert messages[0]["payload"]["status_reason_code"] == "source_lease_expired"
+    assert marker == (scene_id, 2, "paused", None)
+    with sessions() as db:
+        assert db.get(PlaybackTask, task_id).status == "stopped"
+        assert db.scalar(select(PlaybackReceipt.event_id)) is None
+        assert as_utc(db.get(DeviceSignal, device_id).seen_at) == (
+            previous_signal_at if blocked_at == "playback_ack" else heartbeat_at
+        )
 
 
 @pytest.mark.parametrize("operation", ["claim", "maintain", "disconnect", "lease_expires"])
