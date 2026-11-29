@@ -14,7 +14,8 @@ from .reply_decisions import protected_comment_reason
 from .runtime import (OCCUPIED, SIGNAL_TIMEOUT, controller_valid_until, expire_active, fixture_audio, id_value, incident, invalidate,
                       lease_deadline, room_grant, stamp, transfer_protection_active)
 from .runtime_contracts import (AUDIO_FOCUS_INTERRUPTION_CODES, TERMINAL_RECEIPT_STATUSES, VOICE_DISABLED,
-                                allows_receipt, safe_receipt_error_code, safe_status_reason_code, utc)
+                                allows_receipt, playback_dispatch_deadline, safe_receipt_error_code,
+                                safe_status_reason_code, utc)
 from .runtime_models import CommentEvent, DeviceSignal, LiveSession, PlaybackReceipt, PlaybackTask
 from .security import authenticate_token
 
@@ -108,7 +109,7 @@ def next_play(db, row, signal, now, media):
         task.status = "stopped"
         return None
     dispatched_at = datetime.now(UTC)
-    if utc(task.expires_at) <= dispatched_at + timedelta(milliseconds=task.duration_ms + 500):
+    if dispatched_at >= playback_dispatch_deadline(task.expires_at, task.duration_ms):
         task.status = "expired"
         return None
     expire_active(db, row, dispatched_at)

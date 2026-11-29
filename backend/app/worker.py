@@ -30,6 +30,7 @@ from .reply_decisions import (ReplyDecision, all_product_evidence_current, curre
                               model_question, protected_comment_reason)
 from .runtime import (SIGNAL_TIMEOUT, controller_valid_until, expire_active, faq_revision, finish_stop, id_value, incident,
                       invalidate, lease_deadline, media_directory, reply_deadline, reply_queue_blocked, request_scene_stop, room_grant)
+from .runtime_contracts import playback_dispatch_deadline
 from .runtime_models import CommentEvent, DeviceSignal, LiveSession, PlaybackTask, occupied
 from .runtime_source_config import SourceConfig
 from .worker_db import worker_db, worker_transaction
@@ -668,7 +669,13 @@ def reserve_generation_attempt(sessions, generation):
         voice = enabled_voice(db, row.workspace_id, task.voice_profile_id)
         if voice is None or voice.availability_revision != generation.voice_revision:
             return "cancelled"
-        return reserve_provider_call(db, row.workspace_id, "minimax", deadline=generation.expires_at)
+        # Even the shortest nonempty WAV needs time to reach and play on the device.
+        playback_cutoff = playback_dispatch_deadline(task.expires_at, 1)
+        reservation = reserve_provider_call(db, row.workspace_id, "minimax",
+                                            deadline=min(generation.expires_at, playback_cutoff))
+        if reservation == "expired" and playback_cutoff <= utc_now():
+            task.status = "expired"
+        return reservation
 
 
 def finish_generation(sessions, generation, media, *, audio=None, error=None, cancelled=False):

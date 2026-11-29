@@ -7,14 +7,14 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
-from app import worker
+from app import knowledge, provider_usage, runtime, runtime_stream, worker
 from app.db import reserve_sqlite_writer, utc_now
 from app.models import AuditEvent, Workspace
 from app.runtime_models import CommentEvent, LiveSession, PlaybackTask
 from test_foundation import client, login, onboard
 from test_model_worker import model_scene
-from test_runtime import data, send
-from test_worker import candidate, real_source_client, sample_audio
+from test_runtime import PREFIX, data, login as login_api, send
+from test_worker import APPROVED_ANSWER, PLATFORM_SESSION_ID, candidate, provision, real_source_client, sample_audio
 
 
 def test_provider_attempts_serialize_and_reset_on_beijing_day(real_source_client, monkeypatch):
@@ -101,6 +101,87 @@ def test_provider_limits_admin_policy_version_merchant_scope_and_audit(client):
         audit = db.scalars(select(AuditEvent).where(AuditEvent.action == "provider_limits_changed")).one()
         assert audit.changes == {"previous": {"minimax_limit": None, "deepseek_limit": None},
                                  "current": payload, "revision": 2}
+
+
+def test_expiring_reply_that_cannot_play_leaves_last_paid_call_for_next_comment(real_source_client, monkeypatch):
+    client = real_source_client
+    android, device, session_id = provision(client)
+    state = client.app.state
+    sessions = state.session_factory
+    clock = utc_now()
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(clock.timestamp(), tz)
+
+    monkeypatch.setattr(runtime, "datetime", FrozenDateTime)
+    monkeypatch.setattr(runtime_stream, "datetime", FrozenDateTime)
+    for module in (worker, provider_usage, knowledge):
+        monkeypatch.setattr(module, "utc_now", lambda: clock)
+
+    with sessions() as db:
+        scene = db.get(LiveSession, session_id)
+        owner, room_id = scene.user_id, scene.room_id
+    admin = login_api(client, "platform-admin", "local-worker-admin-only", "web")
+    limits = f"/admin/users/{owner}/provider-usage"
+    limits_etag = send(client, "GET", limits, admin).headers["ETag"]
+    data(send(client, "PATCH", limits, admin, {"minimax_limit": 1, "deepseek_limit": None}, etag=limits_etag))
+    nearing_expiry = "轻行椅使用独立包装。"
+    draft = send(client, "POST", "/knowledge", android, {
+        "room_id": room_id, "product": "轻行椅", "topic": "包装", "keywords": ["包装"],
+        "answer": nearing_expiry, "expires_at": (clock + timedelta(milliseconds=500)).isoformat(),
+    })
+    data(send(client, "POST", f"/knowledge/{data(draft, 201)['id']}/publish", android, etag=draft.headers["ETag"]))
+    calls = []
+
+    class LocalSpeech:
+        configured = True
+
+        async def synthesize(self, text, _voice):
+            calls.append(text)
+            return sample_audio()
+
+    def tasks():
+        with sessions() as db:
+            rows = db.execute(select(PlaybackTask.id, PlaybackTask.status, CommentEvent.source_message_id)
+                              .join(CommentEvent, CommentEvent.id == PlaybackTask.comment_id)).all()
+            return {row.source_message_id: (row.id, row.status) for row in rows}
+
+    async def run_worker_until_fresh_reply_decided():
+        synthesis = asyncio.create_task(worker.synthesize(sessions, LocalSpeech(), state.runtime_media, "reply"))
+        try:
+            async with asyncio.timeout(3):
+                while tasks()["still-playable"][1] not in {"ready", "dispatched", "failed"}:
+                    if synthesis.done():
+                        await synthesis
+                    await asyncio.sleep(0.02)
+        finally:
+            synthesis.cancel()
+            await asyncio.gather(synthesis, return_exceptions=True)
+
+    with client.websocket_connect(PREFIX + "/devices/stream", headers={"Authorization": f"Bearer {device}"}) as stream:
+        stream.send_json({"v": 1, "type": "hello", "payload": {"usb_ready": True, "route": "USB"}})
+        assert stream.receive_json()["payload"]["status"] == "idle"
+        data(send(client, "POST", f"/app/sessions/{session_id}/controls", android,
+                  {"action": "start", "expected_generation": 0}), 202)
+        assert stream.receive_json()["payload"]["status"] == "starting"
+        subscription = worker.claim_source(sessions)
+        assert worker.maintain_source(sessions, subscription, PLATFORM_SESSION_ID)
+        assert stream.receive_json()["payload"]["status"] == "active"
+        worker.record_comment(sessions, subscription, candidate("cannot-play", clock, "轻行椅用什么包装"))
+        clock += timedelta(milliseconds=1)
+        worker.record_comment(sessions, subscription, candidate("still-playable", clock))
+        assert {status for _, status in tasks().values()} == {"queued"}
+
+        asyncio.run(run_worker_until_fresh_reply_decided())
+        assert calls == [APPROVED_ANSWER], (calls, tasks())
+        assert tasks()["cannot-play"][1] == "expired"
+        play = stream.receive_json()
+        assert play["type"] == "play" and play["task_id"] == tasks()["still-playable"][0]
+        path = f"/devices/media/{play['task_id']}?task_id={play['task_id']}"
+        assert send(client, "GET", path, device).content == sample_audio().wav
+        assert data(send(client, "GET", "/provider-usage", android))["minimax"] == {"used": 1, "limit": 1}
 
 
 @pytest.mark.parametrize("reservation_unavailable", [False, True])

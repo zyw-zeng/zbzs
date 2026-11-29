@@ -44,6 +44,10 @@ def utc(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
+def playback_dispatch_deadline(expires_at: datetime, duration_ms: int) -> datetime:
+    return utc(expires_at) - timedelta(milliseconds=duration_ms + 500)
+
+
 def report_window(now: datetime, days: int) -> tuple[datetime, datetime]:
     zone = ZoneInfo("Asia/Shanghai")
     today = utc(now).astimezone(zone).date()
