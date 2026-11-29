@@ -20,6 +20,22 @@ val serviceOrigin = if (serviceAddress.isEmpty()) "" else {
     URI("https", null, uri.host, if (uri.port == 443) -1 else uri.port, null, null, null).toASCIIString()
 }
 
+val verifyReleaseServiceOrigin = tasks.register("verifyReleaseServiceOrigin") {
+    val configured = serviceOrigin.isNotEmpty()
+    doLast {
+        check(configured) {
+            "正式版缺少 HTTPS 服务地址。请设置 zbzs.serviceOrigin 或 ZBZS_ANDROID_ORIGIN。" +
+                "Gradle 属性优先。若该属性为空，请填写地址或移除该属性。"
+        }
+    }
+}
+
+androidComponents {
+    onVariants(selector().withBuildType("release")) { variant ->
+        variant.lifecycleTasks.registerPreBuild(verifyReleaseServiceOrigin)
+    }
+}
+
 android {
     namespace = "cn.zbzs.liveassistant"
     compileSdk = 36

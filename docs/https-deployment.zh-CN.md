@@ -45,7 +45,11 @@ curl.exe --fail --silent --show-error "$origin/readyz"
 
 ```powershell
 $env:ZBZS_ANDROID_ORIGIN = 'https://live.example.com'
+cd android
+.\gradlew.bat :app:verifyReleaseServiceOrigin
 ```
+
+在项目根目录以同一 PowerShell 执行上面的步骤。正式版准备时也会自动运行地址校验。若 Gradle 属性已写成空值，先填入实际地址或删除该项，再使用环境变量。
 
 正式版连接已配置的站点，登录页只收集商户账号和密码。应用据此构造同域 HTTPS API、私有音频和 WSS 设备通道地址。旧版安装若保存了其他站点的会话，升级后需要重新登录。调试版仍可在登录页调整服务地址。
 
