@@ -588,17 +588,22 @@ export async function renderSettings(container, api, user, signal, { faqId, audi
         : el('p', { class: 'muted small' }, '当前未发布。保存草稿后可发布。'));
     }
 
-    async function readLatest() {
+    async function readLatest({ mergeDraft = false } = {}) {
+      const previous = item;
       ({ data: item, etag: draftTag } = await api(`/faq/${encodeURIComponent(item.id)}`));
+      if (mergeDraft) {
+        if (question.value.trim() === previous.question.trim()) question.value = item.question;
+        if (answer.value.trim() === previous.answer.trim()) answer.value = item.answer;
+      }
       drawPublished();
     }
 
     async function conflict(error) {
-      if (error.status !== 412) throw error;
-      await readLatest();
+      if (error.status !== 412 || !item) throw error;
+      await readLatest({ mergeDraft: true });
       readiness.load(item.room_id);
       const publication = item.published_revision == null ? '当前未发布' : `已发布版本 ${item.published_revision}`;
-      throw new Error(`另一端更新了这条回复。当前草稿第 ${item.draft_revision} 版，${publication}。本次输入已保留。服务器问题为「${item.question}」，答复为「${item.answer}」。请核对后再操作。`);
+      throw new Error(`另一端更新了这条回复。当前草稿第 ${item.draft_revision} 版，${publication}。本次修改已保留，其余字段已同步。服务器问题为「${item.question}」，答复为「${item.answer}」。请核对后再操作。`);
     }
 
     async function act(control, execute) {
