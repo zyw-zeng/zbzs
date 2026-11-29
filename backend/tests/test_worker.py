@@ -253,7 +253,8 @@ def test_real_source_heartbeat_keeps_controller_deadline_on_wire_and_in_database
 @pytest.mark.parametrize("action", ["start", "stop"])
 def test_replayed_control_settles_scene_before_reporting_current_state(real_source_client, monkeypatch, action):
     client = real_source_client
-    android, device, scene_id = provision(client)
+    # Shadow start is independent of a device disconnect; still exercise replay after its source deadline.
+    android, device, scene_id = provision(client, mode="shadow" if action == "start" else "attended")
     sessions = client.app.state.session_factory
     clock = utc_now()
 
@@ -603,6 +604,87 @@ def test_source_activation_requires_same_current_usb_heartbeat_as_start_check(re
         worker.finish_generation(sessions, current, state.runtime_media, audio=sample_audio())
         play = stream.receive_json()
         assert play["type"] == "play" and play["task_id"] == current.task_id and play["generation"] == recovered.generation
+
+
+@pytest.mark.parametrize("ending", ["disconnect", "replacement"])
+def test_device_reconnect_during_source_confirmation_requires_manual_resume(real_source_client, monkeypatch, ending):
+    client = real_source_client
+    android, device, scene_id = provision(client)
+    state = client.app.state
+    sessions = state.session_factory
+    path = f"/app/sessions/{scene_id}"
+    clock = utc_now()
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(clock.timestamp(), tz)
+
+    monkeypatch.setattr(runtime, "datetime", FrozenDateTime)
+    monkeypatch.setattr(runtime_stream, "datetime", FrozenDateTime)
+    monkeypatch.setattr(worker, "utc_now", lambda: clock)
+    closed = Event()
+    close_connection = runtime_stream.close_connection
+
+    def observe_close(*args):
+        close_connection(*args)
+        closed.set()
+
+    monkeypatch.setattr(runtime_stream, "close_connection", observe_close)
+
+    def connect(stack):
+        stream = stack.enter_context(client.websocket_connect(
+            PREFIX + "/devices/stream", headers={"Authorization": f"Bearer {device}"},
+        ))
+        stream.send_json({"v": 1, "type": "hello", "payload": {"usb_ready": True, "route": "USB"}})
+        return stream, stream.receive_json()
+
+    def control(action, generation, key=None):
+        return send(client, "POST", path + "/controls", android, {"action": action, "expected_generation": generation}, key=key)
+
+    with ExitStack() as stack:
+        original, idle = connect(stack)
+        assert idle["payload"]["status"] == "idle"
+        data(control("start", 0, "start-before-reconnect"), 202)
+        starting = original.receive_json()
+        assert starting["payload"]["status"] == "starting"
+        old_source = worker.claim_source(sessions)
+        assert old_source.generation == starting["generation"]
+        assert worker.maintain_source(sessions, old_source)  # HTTP and socket confirmation are still pending.
+
+        if ending == "disconnect":
+            original.close()
+            assert closed.wait(5)
+        current, reconnected = connect(stack)
+        assert not worker.maintain_source(sessions, old_source, PLATFORM_SESSION_ID)
+        reason = "device_disconnected" if ending == "disconnect" else "device_reconnected"
+        assert reconnected["payload"]["status"] == "paused"
+        assert reconnected["payload"]["status_reason_code"] == reason
+        assert reconnected["generation"] == starting["generation"] + 1 and reconnected["lease_id"] is None
+        assert data(send(client, "GET", path, android))["status"] == "paused"
+        replayed = data(control("start", 0, "start-before-reconnect"), 202)
+        assert (replayed["status"], replayed["generation"]) == ("paused", reconnected["generation"])
+
+        for usb_ready in (False, True):
+            current.send_json({"v": 1, "type": "route_status", "payload": {"usb_ready": usb_ready}})
+            assert current.receive_json()["type"] == "heartbeat_ack"
+            if not usb_ready:
+                blocked = control("resume", reconnected["generation"])
+                assert (blocked.status_code, blocked.json()["error"]["code"]) == (409, "device_route_unavailable")
+        data(control("resume", reconnected["generation"]))
+        assert current.receive_json()["payload"]["status"] == "starting"
+        new_source = worker.claim_source(sessions)
+        assert new_source.generation == reconnected["generation"] + 1
+        assert worker.maintain_source(sessions, new_source, PLATFORM_SESSION_ID)
+        assert current.receive_json()["payload"]["status"] == "active"
+        worker.record_comment(sessions, old_source, candidate("old-generation-comment", clock))
+        assert worker.claim_generation(sessions, "reply") is None
+        worker.record_comment(sessions, new_source, candidate("new-generation-comment", clock))
+        current_task = worker.claim_generation(sessions, "reply")
+        worker.finish_generation(sessions, current_task, state.runtime_media, audio=sample_audio())
+        play = current.receive_json()
+        assert play["type"] == "play" and play["task_id"] == current_task.task_id
+        assert play["generation"] == new_source.generation
 
 
 def candidate(message_id, source_at, text=QUESTION):

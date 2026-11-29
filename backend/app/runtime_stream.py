@@ -190,6 +190,10 @@ def tick(app, token, connection_id, incoming, marker, previous_auth_until=None):
         if (row and row.status == "stopping" and not transfer_protection_active(row, now)
                 and kind == "stop_ack" and incoming.get("generation") == row.generation and incoming.get("session_id") == row.id):
             row.status, row.stop_confirmation, row.ended_at, row.lease_expires_at = "ended", "device_ack", now, None
+        if row and row.status == "starting" and row.mode == "attended" and replaced:
+            # The original connection held the local start approval while the source was being confirmed.
+            invalidate(db, row, "paused", reason="device_reconnected")
+            incident(db, row, "device_reconnected", now)
         if row and row.status == "active" and row.mode == "attended":
             grant = room_grant(db, row, now)
             control_until = controller_valid_until(db, row, now)
@@ -285,20 +289,26 @@ def close_connection(app, connection_id):
         return
     with app.state.session_factory() as db:
         reserve_sqlite_writer(db)
-        signal = db.scalar(select(DeviceSignal).where(DeviceSignal.connection_id == connection_id).with_for_update())
-        if not signal:
+        # Serialize close with start and reconnect before deciding which scene this connection owned.
+        device_id = db.scalar(select(Installation.id).join(DeviceSignal, DeviceSignal.device_id == Installation.id)
+                              .where(DeviceSignal.connection_id == connection_id)
+                              .with_for_update(of=Installation, key_share=True))
+        if device_id is None:
+            return
+        signal = db.get(DeviceSignal, device_id, with_for_update=True)
+        if not signal or signal.connection_id != connection_id:
             return
         # Keep the last observed heartbeat. Only the connection that still owns this row can close it.
         signal.connection_id = ""
         signal.usb_ready = False
         row = db.scalar(select(LiveSession).where(
             LiveSession.device_id == signal.device_id, LiveSession.workspace_id == signal.workspace_id,
-            LiveSession.status == "active", LiveSession.mode == "attended",
+            LiveSession.status.in_(("starting", "active")), LiveSession.mode == "attended",
         ).with_for_update())
         if row:
             now = datetime.now(UTC)
             expire_active(db, row, now)
-            if row.status == "active":
+            if row.status in {"starting", "active"}:
                 invalidate(db, row, "paused", reason="device_disconnected")
                 incident(db, row, "device_disconnected", now)
         db.commit()
