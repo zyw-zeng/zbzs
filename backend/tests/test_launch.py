@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from threading import Event
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from sqlalchemy import event
 from sqlalchemy.orm import Session
@@ -22,6 +23,104 @@ def test_launcher_passes_incomplete_profile_to_read_only_preflight(monkeypatch):
     arguments = ["--workspace", "trial-owner", "--room-key", "123", "--probe-source"]
     assert launch.main(["run", "preflight", *arguments]) == 2
     assert called == [("app.preflight", arguments, {"ZBZS_DOUYINLIVE_API_KEY": ""})]
+
+
+@pytest.mark.parametrize(("condition", "expected", "tag"), [
+    ("ok", "ready", "v2.3.2"),
+    ("unreachable", "unreachable", None),
+    ("credentials", "credentials_rejected", None),
+    ("redirect", "unexpected_response", None),
+    ("malformed", "unexpected_response", None),
+    ("oversized", "unexpected_response", None),
+    ("wrong_build", "unsupported_build", None),
+    ("open_ws", "auth_not_enforced", "v2.3.2"),
+    ("open_http", "auth_not_enforced", "v2.3.2"),
+    ("wrong_path", "unsupported_capabilities", "v2.3.2"),
+    ("missing_chat", "unsupported_capabilities", "v2.3.2"),
+])
+def test_launch_can_check_pinned_source_service_without_looking_up_a_room(monkeypatch, capsys, condition, expected, tag):
+    from app import launch
+    from app.adapters.douyinlive import DouyinLiveAdapter, MAX_FRAME_BYTES
+
+    http_url = "http://source-helper.test:12080/downstream"
+    api_key = "test-only-private-bearer"
+    profile = {
+        "ZBZS_DATABASE_URL": "postgresql://fixture:private-db-value@127.0.0.1/fixture",
+        "ZBZS_SIGNING_KEY": "local-only-signing-key-for-launch-tests",
+        "ZBZS_DOUYINLIVE_HTTP_URL": http_url + "/",
+        "ZBZS_DOUYINLIVE_WS_URL": "ws://source-helper.test:12080/downstream/ws",
+        "ZBZS_DOUYINLIVE_API_KEY": api_key,
+    }
+    calls = []
+
+    def reply(request):
+        assert request.method == "GET" and str(request.url).startswith(http_url + "/api/v1/")
+        endpoint = request.url.path.rsplit("/", 1)[-1]
+        auth = request.headers.get("authorization")
+        calls.append((endpoint, bool(auth)))
+        if auth is None:
+            assert endpoint == "health"
+            return httpx.Response(200 if condition == "open_http" else 401)
+        assert auth == "Bearer " + api_key
+        if endpoint == "health":
+            if condition == "unreachable":
+                raise httpx.ConnectError("private-transport-detail", request=request)
+            if condition == "credentials":
+                return httpx.Response(401, text="private-response-body")
+            if condition == "redirect":
+                return httpx.Response(302, headers={"Location": "http://unauthorized-host.test/redirect"})
+            if condition == "malformed":
+                return httpx.Response(200, text="private-response-body")
+            if condition == "oversized":
+                return httpx.Response(200, content=b" " * (MAX_FRAME_BYTES + 1))
+            value = {"status": "ok", "tag": "private-unsupported-build" if condition == "wrong_build" else "v2.3.2"}
+        else:
+            assert endpoint == "capabilities"
+            value = {
+                "api_version": "v1", "read_only": True, "message_transport": "websocket", "http_send_supported": False,
+                "websocket_path": "/other" if condition == "wrong_path" else "/ws",
+                "message_types": ["WebcastGiftMessage" if condition == "missing_chat" else "WebcastChatMessage"],
+                "websocket_auth": {"required": condition != "open_ws", "scheme": "bearer", "header": "Authorization"},
+            }
+        return httpx.Response(200, json={"ok": True, "data": value, "request_id": "private-request-id"})
+
+    def adapter(*args, **kwargs):
+        return DouyinLiveAdapter(*args, **kwargs, http_transport=httpx.MockTransport(reply))
+
+    monkeypatch.setattr(launch, "load_environment", lambda _: profile)
+    monkeypatch.setattr(launch, "DouyinLiveAdapter", adapter, raising=False)
+    assert launch.main(["check"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"status": "valid", "mode": "source", "database": "postgresql"}
+    assert calls == []
+
+    success = expected == "ready"
+    assert launch.main(["check", "--probe-source"]) == (0 if success else 2)
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {"status": "valid" if success else "invalid", "mode": "source",
+                                       "database": "postgresql", "source_probe": {"status": expected, "tag": tag}}
+    assert "private-" not in captured.out + captured.err and "source-helper.test" not in captured.out + captured.err
+    if condition in {"ok", "open_http"}:
+        assert calls == [("health", True), ("capabilities", True), ("health", False)]
+    elif tag:
+        assert calls == [("health", True), ("capabilities", True)]
+    else:
+        assert calls == [("health", True)]
+
+
+def test_launch_probe_without_a_configured_source_does_not_make_requests(monkeypatch, capsys):
+    from app import launch
+
+    profile = {"ZBZS_DATABASE_URL": "sqlite:///fixture.sqlite", "ZBZS_DEV_MODE": "1",
+               "ZBZS_FIXTURE_SOURCE": "1", "ZBZS_SIGNING_KEY": "local-only-signing-key-for-launch-tests"}
+    monkeypatch.setattr(launch, "load_environment", lambda _: profile)
+
+    def no_adapter(*_args, **_kwargs):
+        raise AssertionError("No configured sidecar")
+
+    monkeypatch.setattr(launch, "DouyinLiveAdapter", no_adapter, raising=False)
+    assert launch.main(["check", "--probe-source"]) == 2
+    assert json.loads(capsys.readouterr().out) == {"status": "invalid", "mode": "demo", "database": "sqlite",
+                                                "source_probe": {"status": "not_configured", "tag": None}}
 
 
 def test_launch_check_uses_only_owned_api_ready_signal(monkeypatch):

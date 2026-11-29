@@ -1,0 +1,10 @@
+name: zbzs-douyinlive
+
+services:
+  douyinlive:
+    image: ghcr.io/jwwsjlm/douyinlive:v2.3.2@sha256:a313d000b23a5f05a3b5b3297ea0ac223e9c78442e8938f39a23d070c91aab13
+    environment:
+      APP_API_KEY: '${ZBZS_DOUYINLIVE_API_KEY:?set ZBZS_DOUYINLIVE_API_KEY in backend/.env}'
+    ports:
+      - '127.0.0.1:1088:1088'
+    restart: unless-stopped

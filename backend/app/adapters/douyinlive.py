@@ -19,6 +19,7 @@ MAX_FRAME_BYTES = 64 * 1024
 MAX_COMMENT_LENGTH = 1000
 COMMENT_MAX_AGE = timedelta(seconds=8)
 TIMESTAMP_PROXIMITY_SECONDS = 60
+SUPPORTED_SERVICE_TAG = "v2.3.2"
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _STATUS_CODES = {
     "ROOM_ONLINE": "online",
@@ -32,6 +33,16 @@ _STATUS_CODES = {
 
 class SourceUnavailable(RuntimeError):
     pass
+
+
+class _ServiceProbeFailure(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class ServiceProbe:
+    status: str
+    tag: str | None = None
 
 
 @dataclass(frozen=True)
@@ -139,27 +150,82 @@ class DouyinLiveAdapter:
         self._timeout = timeout_seconds
         self._close_timeout = timeout_seconds if close_timeout_seconds is None else close_timeout_seconds
 
+    async def _get(self, path: str, *, authenticated: bool = True) -> tuple[int, bytes | None]:
+        raw = bytearray()
+        async with (asyncio.timeout(self._timeout),
+                    httpx.AsyncClient(transport=self._transport, trust_env=False, timeout=self._timeout,
+                                      follow_redirects=False) as client,
+                    client.stream("GET", f"{self.http_base_url}{path}",
+                                  headers=self._headers if authenticated else None) as response):
+            if response.status_code != 200 or not authenticated:
+                return response.status_code, None
+            async for chunk in response.aiter_bytes():
+                if len(raw) + len(chunk) > MAX_FRAME_BYTES:
+                    return response.status_code, None
+                raw.extend(chunk)
+            return response.status_code, bytes(raw)
+
+    async def _service_data(self, path: str) -> dict:
+        status, raw = await self._get(path)
+        if status in (401, 403):
+            raise _ServiceProbeFailure("credentials_rejected")
+        if status != 200 or raw is None:
+            raise _ServiceProbeFailure("unexpected_response")
+        try:
+            body = json.loads(raw)
+        except (ValueError, UnicodeError, RecursionError):
+            raise _ServiceProbeFailure("unexpected_response") from None
+        data = body.get("data") if isinstance(body, dict) and body.get("ok") is True else None
+        if not isinstance(data, dict):
+            raise _ServiceProbeFailure("unexpected_response")
+        return data
+
+    async def probe_service(self) -> ServiceProbe:
+        tag = None
+        try:
+            async with asyncio.timeout(self._timeout):
+                health = await self._service_data("/api/v1/health")
+                if health.get("status") != "ok" or not isinstance(health.get("tag"), str):
+                    raise _ServiceProbeFailure("unexpected_response")
+                if health["tag"] != SUPPORTED_SERVICE_TAG:
+                    raise _ServiceProbeFailure("unsupported_build")
+                tag = SUPPORTED_SERVICE_TAG
+                capabilities = await self._service_data("/api/v1/capabilities")
+                auth = capabilities.get("websocket_auth")
+                if isinstance(auth, dict) and auth.get("required") is False:
+                    raise _ServiceProbeFailure("auth_not_enforced")
+                messages = capabilities.get("message_types")
+                if (capabilities.get("api_version") != "v1" or capabilities.get("message_transport") != "websocket"
+                        or capabilities.get("websocket_path") != "/ws" or not isinstance(messages, list)
+                        or "WebcastChatMessage" not in messages or not isinstance(auth, dict)
+                        or auth.get("required") is not True or auth.get("scheme") != "bearer"
+                        or auth.get("header") != "Authorization"):
+                    raise _ServiceProbeFailure("unsupported_capabilities")
+                anonymous_status, _ = await self._get("/api/v1/health", authenticated=False)
+                if 200 <= anonymous_status < 300:
+                    raise _ServiceProbeFailure("auth_not_enforced")
+                if anonymous_status != 401:
+                    raise _ServiceProbeFailure("unexpected_response")
+        except _ServiceProbeFailure as error:
+            return ServiceProbe(str(error), tag)
+        except (httpx.HTTPError, TimeoutError):
+            return ServiceProbe("unreachable", tag)
+        except httpx.InvalidURL:
+            return ServiceProbe("unexpected_response", tag)
+        return ServiceProbe("ready", tag)
+
     async def probe(self, live_id: str) -> RoomProbe:
         live_id = _room_key(live_id)
-        raw = bytearray()
         try:
-            async with (asyncio.timeout(self._timeout),
-                        httpx.AsyncClient(transport=self._transport, trust_env=False, timeout=self._timeout,
-                                          follow_redirects=False) as client,
-                        client.stream("GET", f"{self.http_base_url}/api/v1/rooms/{live_id}",
-                                      headers=self._headers) as response):
-                if response.status_code == 404:
-                    return RoomProbe("not_found", None, False)
-                if response.status_code == 503:
-                    return RoomProbe("unknown", None, False)
-                if response.status_code != 200:
-                    raise SourceUnavailable("douyinLive room probe was rejected")
-                async for chunk in response.aiter_bytes():
-                    if len(raw) + len(chunk) > MAX_FRAME_BYTES:
-                        raise SourceUnavailable("douyinLive room probe was rejected")
-                    raw.extend(chunk)
+            status, raw = await self._get(f"/api/v1/rooms/{live_id}")
         except (httpx.HTTPError, TimeoutError):
             raise SourceUnavailable("douyinLive room probe failed") from None
+        if status == 404:
+            return RoomProbe("not_found", None, False)
+        if status == 503:
+            return RoomProbe("unknown", None, False)
+        if status != 200 or raw is None:
+            raise SourceUnavailable("douyinLive room probe was rejected")
         try:
             body = json.loads(raw)
         except (ValueError, UnicodeError, RecursionError):

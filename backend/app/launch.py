@@ -1,6 +1,7 @@
 """Start the API and worker from an explicit, shared environment profile."""
 
 import argparse
+import asyncio
 import json
 import subprocess
 import sys
@@ -12,6 +13,7 @@ from sqlalchemy import update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from .adapters.douyinlive import DouyinLiveAdapter, ServiceProbe
 from .config import Settings
 from .db import as_utc, create_engine_for, new_id, utc_now
 from .launch_config import LaunchConfigError, load_environment, validate_environment
@@ -36,7 +38,8 @@ def options(argv):
     parser = argparse.ArgumentParser(prog="python -m app.launch", description="使用同一配置启动直播助手。")
     parser.add_argument("--env-file", type=Path, help="显式指定配置文件")
     commands = parser.add_subparsers(dest="action", required=True)
-    commands.add_parser("check", help="验证配置值，不访问数据库或供应商")
+    check = commands.add_parser("check", help="验证配置值，默认不发起网络请求")
+    check.add_argument("--probe-source", action="store_true", help="检查评论源服务认证、版本和能力，不查询房间")
     commands.add_parser("migrate", help="将指定数据库迁移到当前版本")
     start = commands.add_parser("serve", help="启动 API 和适用的独立 worker")
     start.add_argument("--host", default="127.0.0.1")
@@ -137,6 +140,14 @@ def worker_event(status, **details):
     print(json.dumps({"status": status, **details}), flush=True)
 
 
+def check_source_service(environment) -> ServiceProbe:
+    if not environment["ZBZS_DOUYINLIVE_HTTP_URL"]:
+        return ServiceProbe("not_configured")
+    adapter = DouyinLiveAdapter(environment["ZBZS_DOUYINLIVE_HTTP_URL"], environment["ZBZS_DOUYINLIVE_WS_URL"],
+                               environment["ZBZS_DOUYINLIVE_API_KEY"])
+    return asyncio.run(adapter.probe_service())
+
+
 def serve(config, args):
     if args.migrate and run_module("app.schema", [], config.environment):
         raise LaunchFailure("数据库迁移失败，服务未启动。")
@@ -223,8 +234,14 @@ def main(argv=None) -> int:
             return run_module("app.schema", [], environment)
         config = validate_environment(environment, backend_dir=BACKEND_DIR)
         if args.action == "check":
-            print(json.dumps({"status": "valid", "mode": config.mode, "database": config.database_kind}))
-            return 0
+            result = {"status": "valid", "mode": config.mode, "database": config.database_kind}
+            if args.probe_source:
+                probe = check_source_service(config.environment)
+                result["source_probe"] = {"status": probe.status, "tag": probe.tag}
+                if probe.status != "ready":
+                    result["status"] = "invalid"
+            print(json.dumps(result))
+            return 0 if result["status"] == "valid" else 2
         return serve(config, args)
     except (LaunchConfigError, LaunchFailure) as error:
         print(str(error), file=sys.stderr)

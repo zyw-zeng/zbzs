@@ -4,7 +4,7 @@
 
 ## 部署真实房间试点
 
-在 Windows PowerShell 中进入 `backend`，安装 Python 3.12 的运行依赖。准备 PostgreSQL 数据库，以及固定版本 douyinLive v2.3.2 的私网下游服务。通过 [Caddy HTTPS/WSS 网关](docs/https-deployment.zh-CN.md)向 Web 和 Android 提供访问。下游评论服务留在本机或受控私网。
+在 Windows PowerShell 中进入 `backend`，安装 Python 3.12 的运行依赖。准备 PostgreSQL 数据库及固定版本的[私网评论服务 douyinLive v2.3.2](docs/douyinlive-deployment.zh-CN.md)。通过 [Caddy HTTPS/WSS 网关](docs/https-deployment.zh-CN.md)向 Web 和 Android 提供访问。
 
 ```powershell
 cd backend
@@ -22,11 +22,12 @@ if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 
 ```powershell
 & $python -m app.launch --env-file .env check
+& $python -m app.launch --env-file .env check --probe-source
 & $python -m app.launch --env-file .env migrate
 & $python -m app.launch --env-file .env serve --host 127.0.0.1 --port 8010
 ```
 
-`check` 只校验配置值。首次部署及版本升级先执行 `migrate`，也可在此次启动中使用 `serve --migrate --host 127.0.0.1 --port 8010`。`serve` 先启动 API 并等待 `/readyz`，真实来源已配置时再启动 worker。演示配置只启动 API。等启动器输出 `status` 为 `ready` 后再访问服务。在前台按 Ctrl+C 停止本次 `serve` 启动的进程。若只需自检，在同一 `serve` 命令加 `--verify-only`，启动器核对 API 就绪及本次启动的 worker 心跳后自行退出。
+`check` 只校验配置值。加 `--probe-source` 会核对评论服务的版本、密钥和能力。首次部署及版本升级先执行 `migrate`，也可在此次启动中使用 `serve --migrate --host 127.0.0.1 --port 8010`。`serve` 先启动 API 并等待 `/readyz`，真实来源已配置时再启动 worker。演示配置只启动 API。等启动器输出 `status` 为 `ready` 后再访问服务。在前台按 Ctrl+C 停止本次 `serve` 启动的进程。若只需自检，在同一 `serve` 命令加 `--verify-only`，启动器核对 API 就绪及本次启动的 worker 心跳后自行退出。
 
 源模式首次就绪后，如果 worker 退出，API 继续提供登录、场次查询和管理诊断。启动器从 6 秒后开始重启 worker，连续失败时逐次增加等待，最长 60 秒。排查时用 `worker_exited`、`worker_restart_scheduled`、`worker_restart_failed` 与 `worker_restarted` 日志对照管理页的 worker 编号。旧来源租约到期后，值守场次暂停并废弃旧任务。新 worker 就绪后，由现场人员在 Android 核对本场并手动恢复。API 进程提前退出时，启动器结束同批进程并返回失败。[停声与恢复验收](docs/field-acceptance.zh-CN.md#4-验证停声)
 
