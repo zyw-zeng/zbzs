@@ -93,9 +93,9 @@ class MainActivity : Activity() {
     private var faqView: LinearLayout? = null
     private val faqEditors = mutableMapOf<String, FaqEditor>()
     private var factView: LinearLayout? = null
-    private val factRooms = FactRoomDrafts<LoginScope, FactRoomEditor>()
-    private var narrationEditor: NarrationEditor? = null
-    private var narrationRequestKey: ActionKey? = null
+    private val factRooms = RoomDrafts<LoginScope, FactRoomEditor>()
+    private var narrationView: LinearLayout? = null
+    private val narrationRooms = RoomDrafts<LoginScope, NarrationEditor>()
     private var serverAddress = ""
     private var usernameValue = ""
     private var passwordValue = ""
@@ -327,6 +327,7 @@ class MainActivity : Activity() {
     private fun render() {
         faqView = null
         factView = null
+        narrationView = null
         temporaryLiveRoom?.let { (scope, roomId) ->
             if (!api.isCurrent(scope) || rooms.none { it.text("id") == roomId }) temporaryLiveRoom = null
         }
@@ -973,7 +974,7 @@ class MainActivity : Activity() {
             card.description("请先添加获准直播间")
             return
         }
-        rooms.firstOrNull { it.text("id") == room.roomId }?.let { room.label = factRoomLabel(it) }
+        rooms.firstOrNull { it.text("id") == room.roomId }?.let { room.label = boundRoomLabel(it) }
         fun currentView() = factView === card && card.isAttachedToWindow && currentPage == "回复" &&
             factRoomIsCurrent(scope, room)
         val roomIds = rooms.map { it.text("id") }.filter(String::isNotEmpty)
@@ -981,7 +982,7 @@ class MainActivity : Activity() {
         val mayWrite = factRoomCanWrite(room)
         val roomSelector = card.selector(choices.map { id ->
             if (id == room.roomId && !mayWrite) "${room.label}（授权不可用）"
-            else rooms.firstOrNull { it.text("id") == id }?.let(::factRoomLabel) ?: room.label
+            else rooms.firstOrNull { it.text("id") == id }?.let(::boundRoomLabel) ?: room.label
         }, choices.indexOf(room.roomId)).apply { isEnabled = !busy }
         card.action("加载或刷新所选房间", false) {
             if (!currentView() || busy) return@action
@@ -1034,12 +1035,12 @@ class MainActivity : Activity() {
             ?: rooms.firstOrNull { it.text("id") == selectedRoom }
             ?: rooms.firstOrNull()
 
-    private fun factRoomLabel(room: JSONObject): String =
+    private fun boundRoomLabel(room: JSONObject): String =
         room.text("label").ifEmpty { room.text("room_key").ifEmpty { room.text("id") } }
 
     private fun selectFactRoom(scope: LoginScope, room: JSONObject): FactRoomEditor? {
         val id = room.text("id")
-        val label = factRoomLabel(room)
+        val label = boundRoomLabel(room)
         return factRooms.select(scope, id) { FactRoomEditor(id, label) }?.also { it.label = label }
     }
 
@@ -1227,25 +1228,45 @@ class MainActivity : Activity() {
     }
 
     private fun narrationCard(page: LinearLayout) {
+        val scope = api.loginScope?.takeIf(foregroundAuth::ownsLogin) ?: return
+        narrationRooms.useScope(scope)
         val card = page.card()
+        narrationView = card
         card.heading("空闲讲解稿", 18)
-        val room = preferredRoom(narrationEditor?.roomId.orEmpty())
-        if (room == null) {
+        val editor = narrationRooms.selection(scope) ?: preferredRoom("")?.let { selectNarrationRoom(scope, it) }
+        if (editor == null) {
             card.description("请先添加获准直播间")
             return
         }
-        val roomSelector = card.selector(rooms.map { it.text("label") }, rooms.indexOf(room))
+        val authorized = rooms.associateBy { it.text("id") }.filterKeys(String::isNotEmpty)
+        authorized[editor.roomId]?.let { editor.roomLabel = boundRoomLabel(it) }
+        val choices = if (editor.roomId in authorized) authorized.keys.toList() else authorized.keys.toList() + editor.roomId
+        val authorizedEditor = narrationAuthorized(editor)
+        fun currentView() = narrationView === card && card.isAttachedToWindow && currentPage == "回复" &&
+            narrationCurrent(scope, editor)
+        val roomSelector = card.selector(choices.map { id ->
+            if (id == editor.roomId && !authorizedEditor) "${editor.roomLabel}（授权不可用）"
+            else authorized[id]?.let(::boundRoomLabel) ?: editor.roomLabel
+        }, choices.indexOf(editor.roomId)).apply { isEnabled = !busy }
         card.action("加载或刷新所选房间", false) {
-            val selected = rooms.getOrNull(roomSelector.selectedItemPosition) ?: return@action
-            loadNarration(selected.text("id"))
+            if (!currentView() || busy) return@action
+            val id = choices.getOrNull(roomSelector.selectedItemPosition) ?: return@action
+            val selected = rooms.firstOrNull { it.text("id") == id } ?: return@action
+            val chosen = selectNarrationRoom(scope, selected) ?: return@action
+            if (narrationAuthorized(chosen)) loadNarration(scope, chosen) else render()
+        }.isEnabled = !busy && authorized.isNotEmpty()
+        card.description("当前编辑房间  ${editor.roomLabel}")
+        if (!authorizedEditor) {
+            card.description("该房间授权当前不可用。已保留填写内容，请同步共享配置后再核对。")
         }
-        val editor = narrationEditor
-        if (editor == null || editor.roomId != room.text("id")) {
-            card.description("选择房间后读取讲解稿")
+        if (editor.readFailed) {
+            card.description(if (editor.loaded) "讲解稿暂未更新，显示上次读取版本。请重新加载所选房间。"
+                else "暂时无法读取该房间的讲解稿。请重新加载所选房间。")
+        }
+        if (!editor.loaded) {
+            if (!editor.readFailed && authorizedEditor) card.description("选择房间后读取讲解稿")
             return
         }
-
-        card.description("当前编辑房间  " + room.text("label"))
         val saved = editor.saved?.data
         val publishedRevision = saved?.optInt("published_revision") ?: 0
         if (saved != null) card.description("草稿 v${saved.optInt("draft_revision")}")
@@ -1270,48 +1291,78 @@ class MainActivity : Activity() {
         val windowStart = card.field("开始时间（选填）", editor.draft.windowStartText, "HH:mm", timeInput)
         val windowEnd = card.field("结束时间（选填）", editor.draft.windowEndText, "HH:mm", timeInput)
         listOf(label, lines, interval, windowStart, windowEnd).forEach { it.isEnabled = !busy }
-        fun readDraft(): NarrationEditor = editor.copy(
-            draft = NarrationDraft(label.text.toString(), lines.text.toString(), interval.text.toString(),
+        fun captureDraft() {
+            editor.draft = NarrationDraft(label.text.toString(), lines.text.toString(), interval.text.toString(),
                 windowStart.text.toString(), windowEnd.text.toString())
-        ).also { narrationEditor = it }
-        observeText(label, lines, interval, windowStart, windowEnd) { readDraft() }
+        }
+        observeText(label, lines, interval, windowStart, windowEnd) {
+            if (currentView() && !busy) captureDraft()
+        }
+        if (!authorizedEditor) return
         if (editor.needsRefresh) {
-            card.action("读取最新版本并保留填写", false) { loadNarration(readDraft().roomId) }
+            card.action("读取最新版本并保留填写", false) {
+                if (!currentView() || busy) return@action
+                captureDraft()
+                loadNarration(scope, editor)
+            }
             return
         }
-        card.action("保存讲解草稿") { writeNarration(readDraft()) }
-        if (saved != null) {
-            card.action("发布讲解草稿", false) { writeNarration(readDraft(), "publish") }
-            if (publishedRevision > 0) {
-                card.action("撤回讲解稿", false) {
-                    val entered = readDraft()
-                    confirm("撤回讲解稿", "该房间的发布稿将撤回，草稿会保留。") {
-                        writeNarration(entered, "withdraw")
-                    }
+        fun write(publication: String? = null) {
+            if (!currentView() || busy) return
+            captureDraft()
+            if (publication == "withdraw") {
+                confirm("撤回讲解稿", "该房间的发布稿将撤回，草稿会保留。") {
+                    if (currentView() && !busy) writeNarration(scope, editor, publication)
                 }
+            } else writeNarration(scope, editor, publication)
+        }
+        card.action("保存讲解草稿") { write() }
+        if (saved != null) {
+            card.action("发布讲解草稿", false) { write("publish") }
+            if (publishedRevision > 0) card.action("撤回讲解稿", false) { write("withdraw") }
+        }
+    }
+
+    private fun selectNarrationRoom(scope: LoginScope, room: JSONObject): NarrationEditor? {
+        val id = room.text("id")
+        return narrationRooms.select(scope, id) { NarrationEditor(id, boundRoomLabel(room)) }
+    }
+
+    private fun narrationCurrent(scope: LoginScope, editor: NarrationEditor): Boolean =
+        loggedIn && api.isCurrent(scope) && foregroundAuth.ownsLogin(scope) &&
+            narrationRooms.isCurrent(scope, editor.roomId, editor)
+
+    private fun narrationAuthorized(editor: NarrationEditor): Boolean =
+        !editor.writeDenied && rooms.any { it.text("id") == editor.roomId }
+
+    private fun checkNarrationReply(editor: NarrationEditor, response: ApiReply, expectedId: String = ""): ApiReply {
+        val id = response.data.text("id")
+        if (response.data.text("room_id") != editor.roomId || id.isEmpty() ||
+            expectedId.isNotEmpty() && id != expectedId || response.etag.isNullOrEmpty()) {
+            throw IOException("无法确认该房间的讲解稿版本")
+        }
+        return response
+    }
+
+    private fun loadNarration(scope: LoginScope, editor: NarrationEditor) {
+        if (!narrationCurrent(scope, editor) || !narrationAuthorized(editor) || busy) return
+        val resolvingConflict = editor.needsRefresh
+        val encodedRoomId = URLEncoder.encode(editor.roomId, "UTF-8")
+        submitNarration(scope, editor, reading = true, {
+            val item = collection("narration?room_id=$encodedRoomId&limit=1", scope).firstOrNull()
+            item?.let {
+                val id = it.text("id")
+                if (id.isEmpty() || it.text("room_id") != editor.roomId) throw IOException("讲解稿与所选房间不一致")
+                checkNarrationReply(editor, api.call("GET", "narration/$id", expectedScope = scope), id)
             }
-        }
-    }
-
-    private fun loadNarration(roomId: String) {
-        val before = narrationEditor?.takeIf { it.roomId == roomId }
-        val savedDraft = before?.saved?.data?.let(NarrationDraft::from) ?: NarrationDraft()
-        val retainEdits = before != null && (before.needsRefresh || before.draft != savedDraft)
-        val encodedRoomId = URLEncoder.encode(roomId, "UTF-8")
-        submit({
-            val id = collection("narration?room_id=$encodedRoomId&limit=1").firstOrNull()?.text("id")
-            id?.takeIf(String::isNotEmpty)?.let { api.call("GET", "narration/$it") }
         }) { latest ->
-            val entered = if (retainEdits) before.draft else null
-            narrationEditor = NarrationEditor(roomId, entered
-                ?: latest?.data?.let(NarrationDraft::from) ?: NarrationDraft(), latest)
-            narrationRequestKey = null
-            if (before?.needsRefresh == true) notice = "已读取最新版本，保留了当前填写。请核对后再操作。"
-            render()
+            editor.loadLatest(latest)
+            if (resolvingConflict) notice = "已读取最新版本，保留了当前填写。请核对后再操作。"
         }
     }
 
-    private fun writeNarration(editor: NarrationEditor, publication: String? = null) {
+    private fun writeNarration(scope: LoginScope, editor: NarrationEditor, publication: String? = null) {
+        if (!narrationCurrent(scope, editor) || !editor.canWrite(narrationAuthorized(editor)) || busy) return
         val saved = editor.saved
         val id = saved?.data?.text("id").orEmpty()
         if (publication != null && id.isEmpty()) return
@@ -1341,26 +1392,33 @@ class MainActivity : Activity() {
         }
         val signature = "$path:${saved?.etag}:$body"
         val key = if (method == "POST") {
-            narrationRequestKey?.takeIf { it.signature == signature }?.value
-                ?: UUID.randomUUID().toString().also { narrationRequestKey = ActionKey(signature, it) }
+            editor.requestKey?.takeIf { it.first == signature }?.second
+                ?: UUID.randomUUID().toString().also { editor.requestKey = signature to it }
         } else null
-        submit({
-            try {
-                val etag = if (id.isEmpty()) null else saved?.etag ?: throw IOException("请先读取讲解稿版本")
-                api.call(method, path, body, etag = etag, idempotencyKey = key)
-            } catch (error: ApiError) {
-                if (error.status == 412 || (id.isEmpty() && error.status == 409)) throw NarrationConflict()
-                throw error
-            }
+        submitNarration(scope, editor, reading = false, {
+            val etag = if (id.isEmpty()) null else saved?.etag ?: throw IOException("请先读取讲解稿版本")
+            val reply = api.call(method, path, body, etag = etag, idempotencyKey = key, expectedScope = scope)
+            checkNarrationReply(editor, reply, id)
         }) { result ->
-            val retained = if (publication == "withdraw") editor.draft else NarrationDraft.from(result.data)
-            narrationEditor = NarrationEditor(editor.roomId, retained, result)
-            narrationRequestKey = null
+            editor.acceptWrite(result, keepInput = publication == "withdraw")
             notice = when (publication) {
                 "publish" -> "讲解稿已发布"
                 "withdraw" -> "讲解稿已撤回，草稿已保留"
                 else -> "讲解草稿已保存"
             }
+        }
+    }
+
+    private fun <T> submitNarration(scope: LoginScope, editor: NarrationEditor, reading: Boolean,
+                                    operation: () -> T, completed: (T) -> Unit) {
+        submit({
+            try {
+                operation()
+            } catch (error: IOException) {
+                throw NarrationRequestFailure(scope, editor, reading, error)
+            }
+        }) { result ->
+            if (narrationCurrent(scope, editor)) completed(result)
             render()
         }
     }
@@ -1924,6 +1982,11 @@ class MainActivity : Activity() {
         roomConfigurationFailed = false
         config = snapshot.settings
         rooms = snapshot.rooms
+        api.loginScope?.takeIf(foregroundAuth::ownsLogin)?.let { scope ->
+            narrationRooms.forEach(scope) { editor ->
+                if (rooms.any { it.text("id") == editor.roomId }) editor.writeDenied = false
+            }
+        }
         firstRoomAvailable = hasUnboundRoom.takeIf { rooms.isEmpty() }
         if (selectedRoom.isEmpty() || rooms.none { it.text("id") == selectedRoom }) {
             selectedRoom = config?.data?.text("default_room_id").orEmpty().ifEmpty { rooms.firstOrNull()?.text("id").orEmpty() }
@@ -4030,9 +4093,21 @@ class MainActivity : Activity() {
             api.clear()
             signOut()
         }
-        if (error is NarrationConflict) {
-            narrationEditor = narrationEditor?.copy(needsRefresh = true)
-            failure = "讲解稿已从其他端更新。读取最新版本后可继续编辑。"
+        if (error is NarrationRequestFailure) {
+            if (handleSharedReadRevocation(error.scope, error.original) || !narrationCurrent(error.scope, error.editor)) return
+            if (error.reading) error.editor.readFailed = true
+            val rejection = error.original as? ApiError
+            when {
+                rejection?.status == 412 || rejection?.status == 409 && rejection.code == "narration_already_exists" -> {
+                    error.editor.needsRefresh = true
+                    failure = "讲解稿已从其他端更新。已保留填写，请读取最新版本后继续。"
+                }
+                rejection?.status == 403 && rejection.code == "room_authorization_required" -> {
+                    error.editor.writeDenied = true
+                    failure = "当前房间授权不可用。已保留填写，请同步共享配置。"
+                }
+                else -> handleError(error.original)
+            }
             return
         }
         if (error is ModelModeConflict) {
@@ -4091,8 +4166,8 @@ class MainActivity : Activity() {
         faqEditors.clear()
         factView = null
         factRooms.useScope(null)
-        narrationEditor = null
-        narrationRequestKey = null
+        narrationView = null
+        narrationRooms.useScope(null)
         currentActionKey = null
         pendingTransfer = null
         transferInFlight = false
@@ -4252,7 +4327,8 @@ class MainActivity : Activity() {
     private class ActivationOutcomeUnknown(val scope: LoginScope, val sceneId: String) : IOException(ACTIVATION_OUTCOME_UNKNOWN)
     private class FactRequestFailure(val scope: LoginScope, val room: FactRoomEditor,
                                      val original: IOException) : IOException(original.message, original)
-    private class NarrationConflict : IOException()
+    private class NarrationRequestFailure(val scope: LoginScope, val editor: NarrationEditor, val reading: Boolean,
+                                          val original: IOException) : IOException(original.message, original)
     private class ModelModeConflict : IOException()
     private class VoiceSettingsConflict(val scope: LoginScope, val rejectedVoiceId: String?,
                                         val refreshed: Pair<ApiReply, List<JSONObject>>?) : IOException()

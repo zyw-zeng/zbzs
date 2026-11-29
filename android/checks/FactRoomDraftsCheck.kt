@@ -4,7 +4,7 @@ private data class TestScope(val account: String)
 private data class Draft(var entered: String = "")
 
 fun main() {
-    val rooms = FactRoomDrafts<TestScope, Draft>()
+    val rooms = RoomDrafts<TestScope, Draft>()
     val firstLogin = TestScope("merchant")
     val anotherLogin = TestScope("merchant")
     rooms.useScope(firstLogin)

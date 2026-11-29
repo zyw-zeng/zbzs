@@ -1,7 +1,7 @@
 package cn.zbzs.liveassistant
 
 /** Keeps room input for this exact login within the current Activity. */
-internal class FactRoomDrafts<Scope : Any, Editor : Any> {
+internal class RoomDrafts<Scope : Any, Editor : Any> {
     private var scope: Scope? = null
     private var roomId = ""
     private val editors = mutableMapOf<String, Editor>()

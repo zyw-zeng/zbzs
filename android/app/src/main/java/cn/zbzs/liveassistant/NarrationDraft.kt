@@ -3,12 +3,39 @@ package cn.zbzs.liveassistant
 import org.json.JSONArray
 import org.json.JSONObject
 
-internal data class NarrationEditor(
-    val roomId: String,
-    val draft: NarrationDraft,
-    val saved: ApiReply?,
-    val needsRefresh: Boolean = false
-)
+internal class NarrationEditor(val roomId: String, var roomLabel: String) {
+    var draft = NarrationDraft()
+    var saved: ApiReply? = null
+        private set
+    var loaded = false
+        private set
+    var needsRefresh = false
+    var readFailed = false
+    var writeDenied = false
+    var requestKey: Pair<String, String>? = null
+
+    fun canWrite(authorized: Boolean): Boolean = loaded && authorized && !writeDenied && !needsRefresh
+
+    fun loadLatest(latest: ApiReply?) {
+        val previous = saved?.data?.let(NarrationDraft::from) ?: NarrationDraft()
+        val keepInput = needsRefresh || draft != previous
+        if (saved?.etag != latest?.etag) requestKey = null
+        accept(latest, keepInput)
+    }
+
+    fun acceptWrite(latest: ApiReply, keepInput: Boolean) {
+        requestKey = null
+        accept(latest, keepInput)
+    }
+
+    private fun accept(latest: ApiReply?, keepInput: Boolean) {
+        saved = latest
+        if (!keepInput) draft = latest?.data?.let(NarrationDraft::from) ?: NarrationDraft()
+        loaded = true
+        needsRefresh = false
+        readFailed = false
+    }
+}
 
 internal data class NarrationDraft(
     val label: String = "",
