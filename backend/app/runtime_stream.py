@@ -108,7 +108,9 @@ def tick(app, token, connection_id, incoming, marker):
         kind = incoming.get("type") if incoming else None
         replaced = False
         if kind == "hello" and marker is None:
-            db.get(Installation, device_id, with_for_update=True)
+            installation = db.get(Installation, device_id, with_for_update=True, populate_existing=True)
+            if installation is None or installation.revoked_at is not None:
+                raise ApiError(401, "installation_revoked", "此安装实例已停用")
             signal = db.get(DeviceSignal, device_id, with_for_update=True)
             if signal is None:
                 signal = DeviceSignal(device_id=device_id, workspace_id=actor.workspace_id, connection_id=connection_id, seen_at=now)

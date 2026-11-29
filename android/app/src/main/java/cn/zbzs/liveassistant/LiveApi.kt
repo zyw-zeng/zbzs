@@ -30,9 +30,21 @@ internal fun JSONObject.text(key: String): String =
     if (isNull(key)) "" else optString(key)
 
 internal data class ApiReply(val data: JSONObject, val etag: String?)
-internal class LoginScope(val origin: String)
+internal const val INSTALLATION_REVOKED_MESSAGE = "此设备的助播已停用，直播送音已停止。"
+
+internal class LoginScope(val origin: String) {
+    @Volatile var installationRevoked = false
+        private set
+
+    fun recordFailure(error: IOException) {
+        if (error is ApiError && error.installationRevoked) installationRevoked = true
+    }
+}
+
 internal data class DeviceCredential(val token: String, val expiresIn: Long, val scope: LoginScope)
-internal class ApiError(val status: Int, message: String) : IOException(message)
+internal class ApiError(val status: Int, message: String, val code: String = "") : IOException(message) {
+    val installationRevoked: Boolean get() = status == 403 && code == "installation_revoked"
+}
 
 internal const val SERVICE_ORIGIN_REQUIRED = "此安装包未配置服务地址，请联系部署方。"
 
@@ -111,6 +123,7 @@ internal class LiveApi(context: Context) {
     private var loginAttempt = 0L
     val user: JSONObject? get() = session?.user
     val hasCredentials get() = session != null || vault.read().isNotEmpty()
+    val installationRevoked: Boolean get() = session?.scope?.installationRevoked == true
 
     init {
         if (!BuildConfig.DEBUG && originPolicy.restoreOrigin(storedOrigin) == null) {
@@ -184,6 +197,7 @@ internal class LiveApi(context: Context) {
             execute(active.scope.origin, method, path, body, active.accessToken, etag, idempotencyKey)
         } catch (error: IOException) {
             if (!isCurrent(active.scope)) throw loginChanged()
+            active.scope.recordFailure(error)
             throw error
         }
         val result = try {
@@ -287,9 +301,12 @@ internal class LiveApi(context: Context) {
         client.newCall(request).execute().use { response ->
             val raw = response.body?.string().orEmpty()
             val payload = runCatching { JSONObject(raw) }.getOrNull()
-            if (!response.isSuccessful) throw ApiError(response.code,
-                payload?.optJSONObject("error")?.text("message")?.ifEmpty { null }
-                    ?: "请求失败（${response.code}）")
+            if (!response.isSuccessful) {
+                val error = payload?.optJSONObject("error")
+                throw ApiError(response.code,
+                    error?.text("message")?.ifEmpty { null } ?: "请求失败（${response.code}）",
+                    error?.text("code").orEmpty())
+            }
             if (payload == null || !payload.has("data")) throw IOException("服务端响应格式有误")
             return ApiReply(payload.optJSONObject("data") ?: JSONObject(), response.header("ETag"))
         }

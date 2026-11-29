@@ -85,6 +85,7 @@ const auditLabels = {
   create_user: '开户', change_validity: '修改有效期', disable: '停用', reactivate: '恢复',
   'reset-password': '重置密码', reset_password: '重置密码',
   operator_provision_room: '录入房间授权', operator_revoke_room: '撤销房间授权', operator_provision_voice: '录入音色',
+  merchant_revoke_installation: '停用 Android 设备',
 };
 
 export async function renderUser(container, api, id) {
@@ -108,7 +109,8 @@ export async function renderUser(container, api, id) {
       if (!auditRows.length) { audit.replaceChildren(empty('暂无管理记录。')); return; }
       audit.replaceChildren(table(['时间', '操作', '操作人', '原因或审批编号', '结果'], auditRows.map((event) => [
         datetime(event.created_at || event.occurred_at), auditLabels[event.action] || event.action,
-        event.actor, event.reason || [event.changes?.room_key, event.changes?.authorization_ref].filter(Boolean).join(' · ') || null,
+        event.actor, [event.changes?.room_key, event.changes?.installation_label, event.changes?.authorization_ref, event.reason]
+          .filter(Boolean).join(' · ') || null,
         event.result === 'success' || !event.result ? '已完成' : event.result,
       ])));
       if (data.next_cursor) audit.append(el('div', { class: 'pager' }, button('加载更多', () => loadAudit(data.next_cursor), 'btn-small')));

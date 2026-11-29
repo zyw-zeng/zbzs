@@ -5,6 +5,7 @@ const incidentLabels = {
   source_disconnect: '评论源断连', comment_disconnect: '评论源断连', tts_failed: '语音合成失败', tts_timeout: '语音合成超时',
   device_offline: '终端失联', device_disconnect: '终端断连', usb_disconnect: 'USB 音频断开', usb_route_lost: 'USB 路由中断',
   authorization_revoked: '授权撤销', authorization_expired: '授权到期', playback_failed: '播放失败', session_interrupted: '场次中断',
+  installation_revoked: 'Android 设备已停用',
   faq_withdrawn: '播报中的常用回复已撤回',
   product_fact_changed: '播报中的商品资料已撤回或变更',
   model_reply_invalidated: '模型回复的授权或资料已变更',

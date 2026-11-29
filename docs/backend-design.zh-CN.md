@@ -259,6 +259,8 @@ FAQ 的决策记录发布版本和 `publication_epoch`。明确撤回时递增�
 
 商户登录 Android 后，服务端登记安装实例并发放可独立撤销的设备凭据。Android 使用该凭据连接 `WSS /api/v1/live/devices/stream`。建连、心跳和准备阶段的 USB 路由校验商户资格、安装状态及工作区归属。播放租约限定到单设备、单场次和单代次，播放、媒体与有效回执校验租约。一条连接只服务一个设备。Web 配置发布只更新相应的设置或已发布内容。
 
+商户可在 Web 直播配置按设备编号核对自己账号的安装登记。停用指定安装时，服务端在同一事务撤销该安装的设备凭据和关联场次租约，取消旧任务并记录停用原因。原设备连接在鉴权时关闭，Android 收到停用结果后停止重连。历史场次继续保留，同账号的新设备正常登记，其他设备可继续助播。
+
 Android 正式版由发布方在构建时配置 HTTPS 根地址，商户只输入账号和密码。保存的会话来源须与正式版地址一致才能续期。调试版可在登录页指定联调地址，离线 USB 自检在两种版本上均可使用。
 
 ```json
@@ -388,6 +390,8 @@ Android 在确认音轨开始送音时记录 `playing`，按播放位置确认�
 | `GET /reports/{summary,trends,sessions,exceptions}`、`GET /reports/sessions/{id}` | 商户查看自身报表。`range_days=7` 或 `30`，支持可选 `room_id`，汇总、趋势和下钻采用同一过滤与口径。单场返回最近 20 条 `comment_decisions` |
 | `GET /reports/device-status` | 商户读取当前工作区 `online_devices`、`usb_ready_devices`、`latest_online_at` 和 `as_of`。快照独立于日期和房间筛选。没有在线设备时 `latest_online_at` 为空 |
 | `POST /app/installations` | Android 登录后按工作区和安装标识幂等登记并获取独立设备身份。登记设备后仍须取得场次短期播放租约 |
+| `GET /app/installations` | 商户 Web 和 Android 按 `limit`、`cursor` 查看本人及当前工作区的设备。每项返回服务端设备 ID、名称、登记时间、停用时间、`online`／`offline`／`revoked` 状态及 USB 就绪。分页返回 `next_cursor` 和 `as_of` |
+| `POST /app/installations/{id}/revoke` | 商户携带幂等键与 `reason` 停用本人安装。返回停用后的设备。现有设备令牌失效，重新登记相同安装或申请令牌返回 `403 installation_revoked` |
 | `POST /app/installations/{id}/token` | Android 用仍有效的商户会话为该安装实例取得或续领设备短期令牌。校验安装归属、状态和凭据版本，响应不可缓存 |
 | `POST /app/sessions`、`GET /app/sessions/{id}` | Android 创建准备中的场次或读取状态。请求指定授权 `room_id`、登记 `device_id` 和允许的 `mode`。读取分别返回会话、平台场次、评论源、USB 及设备租约状态 |
 | `GET /app/sessions/{id}/comments` | Android 查询当前工作区的最近评论。响应包含接收时间、处理状态、`action`、`reason_code` 和 `evidence` |

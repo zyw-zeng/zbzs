@@ -49,11 +49,11 @@ def idempotent(request: Request, db: Session, principal: Principal, operation: s
 
 
 def invalidate_live(request: Request, db: Session, workspace_id: str, *, reason: str,
-                    user_id=None, auth_session_id=None, valid_until=None) -> None:
+                    user_id=None, auth_session_id=None, valid_until=None, device_id=None) -> None:
     hook = getattr(request.app.state, "invalidate_live_access", None)
     if hook is not None:
         hook(db, workspace_id, user_id=user_id, auth_session_id=auth_session_id,
-             reason=reason, valid_until=valid_until)
+             reason=reason, valid_until=valid_until, device_id=device_id)
 
 
 def require_etag(request: Request, tag: str, details: dict, code: str) -> None:

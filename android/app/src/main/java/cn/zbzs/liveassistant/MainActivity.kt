@@ -302,6 +302,7 @@ class MainActivity : Activity() {
                 override fun onNothingSelected(parent: AdapterView<*>?) = Unit
             }
             card.action("准备并启动助播") {
+                if (showRevokedInstallation()) return@action
                 val room = rooms.getOrNull(roomChoice.selectedItemPosition) ?: return@action
                 val mode = if (modeChoice.selectedItemPosition == 1) "attended" else "shadow"
                 selectedRoom = room.text("id")
@@ -849,13 +850,15 @@ class MainActivity : Activity() {
             heading("设备连接", 18)
             routeStatus = description("")
             deviceStatus = description("")
+            if (loggedIn && deviceId.isNotEmpty()) description("设备编号  ${deviceId.takeLast(8)}")
             description("检查 USB 扬声器和麦克风。首次接入请试播，并用另一台设备确认直播收音。")
             if (loggedIn) action("登记设备并连接") {
+                if (showRevokedInstallation()) return@action
                 if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
                     != PackageManager.PERMISSION_GRANTED) {
                     requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), NOTIFICATION_PERMISSION)
                 } else connectDevice()
-            }
+            }.isEnabled = !busy && !api.installationRevoked
             action("用 USB 试播测试音", false) {
                 if (PlaybackStatus.running) {
                     failure = "请先关闭设备通道，再进行独立试播。"
@@ -915,7 +918,7 @@ class MainActivity : Activity() {
         selectedRoom = config?.data?.text("default_room_id").orEmpty().ifEmpty { rooms.firstOrNull()?.text("id").orEmpty() }
         val existing = api.lastSessionId
         render()
-        if (deviceId.isEmpty() || (session == null && existing.isNotEmpty())) submit({
+        if (!api.installationRevoked && (deviceId.isEmpty() || (session == null && existing.isNotEmpty()))) submit({
             val id = deviceId.ifEmpty(api::registerInstallation)
             val current = if (existing.isNotEmpty()) {
                 try {
@@ -1043,10 +1046,13 @@ class MainActivity : Activity() {
     }
 
     private fun connectDevice() {
+        if (showRevokedInstallation()) return
         val connectionVersion = PlaybackStatus.stopVersion.get()
         submit({ api.registerInstallation() }) {
             deviceId = it
-            if (connectionVersion == PlaybackStatus.stopVersion.get()) PlaybackService.start(this, deviceId)
+            if (!api.installationRevoked && connectionVersion == PlaybackStatus.stopVersion.get()) {
+                PlaybackService.start(this, deviceId)
+            }
             render()
             if (session == null) submit({
                 api.call("GET", "app/sessions/current?device_id=$deviceId").data
@@ -1197,6 +1203,7 @@ class MainActivity : Activity() {
     }
 
     private fun startOrResume(live: JSONObject, action: String) {
+        if (showRevokedInstallation()) return
         if (live.text("mode") == "attended" && (!PlaybackStatus.connected || !verifiedUsb())) {
             failure = "请在设备页验证 USB 回送并连接设备通道。"
             render()
@@ -1204,6 +1211,7 @@ class MainActivity : Activity() {
     }
 
     private fun createAndStart(room: String, mode: String, narrationEnabled: Boolean) {
+        if (showRevokedInstallation()) return
         val startedAtEpoch = PlaybackStatus.stopVersion.get()
         val signature = "$room:$mode:$narrationEnabled"
         val key = createSessionKey?.takeIf { it.signature == signature }?.value
@@ -1571,7 +1579,7 @@ class MainActivity : Activity() {
     }
 
     private fun updateStatus() {
-        deviceStatus?.text = PlaybackStatus.description
+        deviceStatus?.text = if (api.installationRevoked) INSTALLATION_REVOKED_MESSAGE else PlaybackStatus.description
         val route = usb.route()
         routeStatus?.text = "USB 输出  ${route.label.ifEmpty { "未检测到" }}\nUSB 麦克风  " +
             (route.input?.productName?.toString() ?: "未检测到") +
@@ -1591,6 +1599,12 @@ class MainActivity : Activity() {
     }
 
     private fun verifiedUsb(): Boolean = VerifiedRoute.matches(usb.route())
+
+    private fun showRevokedInstallation(): Boolean {
+        if (!api.installationRevoked) return false
+        render()
+        return true
+    }
 
     private fun status(page: LinearLayout) {
         if (failure.isNotEmpty()) page.description(failure).setTextColor(ERROR)
@@ -1622,6 +1636,10 @@ class MainActivity : Activity() {
     }
 
     private fun handleError(error: Throwable) {
+        if (error is ApiError && error.installationRevoked) {
+            PlaybackService.stop(this)
+            return
+        }
         if (error is SessionConflict) {
             acceptSession(error.latest)
             currentActionKey = null

@@ -2,16 +2,18 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import Field
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from .accounts import Input, REDACT_HEADERS
+from .accounts import Input, REDACT_HEADERS, ReasonInput, pack_cursor, unpack_cursor
 from .contracts import ApiError, success
-from .db import get_db, iso, utc_now
-from .models import (Faq, FaqVersion, Installation, Room, RoomGrant, VoiceProfile, WorkspaceSettings,
+from .db import as_utc, get_db, iso, utc_now
+from .models import (AuditEvent, Faq, FaqVersion, Installation, Room, RoomGrant, VoiceProfile, WorkspaceSettings,
                      active_room_grant_filter, get_active_room_grant)
-from .mutations import idempotent, require_etag
+from .mutations import idempotent, invalidate_live, require_etag
+from .runtime import SIGNAL_TIMEOUT, lock_installation
+from .runtime_models import DeviceSignal
 from .security import Principal, issue_access, require_android, require_merchant
 
 
@@ -282,31 +284,66 @@ def installation_data(install: Installation) -> dict:
             "workspace_id": install.workspace_id, "created_at": iso(install.created_at)}
 
 
+def managed_installation_data(install: Installation, now, seen_at=None, usb_ready=False) -> dict:
+    status = "offline"
+    if install.revoked_at is not None:
+        status = "revoked"
+    elif seen_at is not None and now - SIGNAL_TIMEOUT < as_utc(seen_at) <= now:
+        status = "online"
+    return {"id": install.id, "label": install.label, "created_at": iso(install.created_at),
+            "revoked_at": iso(install.revoked_at), "status": status, "usb_ready": bool(usb_ready and status == "online")}
+
+
+@router.get("/app/installations")
+def list_installations(request: Request, limit: int = Query(default=25, ge=1, le=100),
+                       cursor: str | None = Query(default=None, max_length=200),
+                       principal: Principal = Depends(require_merchant), db: Session = Depends(get_db)):
+    now = utc_now()
+    query = select(Installation, DeviceSignal.seen_at, DeviceSignal.usb_ready).outerjoin(DeviceSignal, and_(
+        DeviceSignal.device_id == Installation.id, DeviceSignal.workspace_id == Installation.workspace_id,
+    )).where(Installation.workspace_id == principal.workspace_id, Installation.user_id == principal.user_id)
+    if cursor:
+        created, row_id = unpack_cursor(cursor)
+        query = query.where(or_(Installation.created_at < created,
+                                and_(Installation.created_at == created, Installation.id < row_id)))
+    rows = db.execute(query.order_by(Installation.created_at.desc(), Installation.id.desc()).limit(limit + 1)).all()
+    items = [managed_installation_data(install, now, seen_at, usb_ready) for install, seen_at, usb_ready in rows[:limit]]
+    marker = pack_cursor(rows[limit - 1][0].created_at, rows[limit - 1][0].id) if len(rows) > limit else None
+    return success(request, {"items": items, "next_cursor": marker, "as_of": iso(now)}, headers=REDACT_HEADERS)
+
+
 @router.post("/app/installations")
 def add_installation(payload: InstallationInput, request: Request, principal: Principal = Depends(require_android),
                      db: Session = Depends(get_db)):
     lookup = select(Installation).where(Installation.workspace_id == principal.workspace_id,
-                                        Installation.installation_id == payload.installation_id)
+                                        Installation.installation_id == payload.installation_id).with_for_update()
+
+    def existing_installation():
+        installation = db.scalar(lookup)
+        if installation is not None:
+            if installation.user_id != principal.user_id:
+                raise ApiError(404, "installation_not_found", "未找到安装实例")
+            if installation.revoked_at is not None:
+                raise ApiError(403, "installation_revoked", "此安装实例已停用")
+        return installation
+
+    existing = existing_installation()
 
     def mutate():
-        installation = db.scalar(lookup)
-        if installation is None:
-            try:
-                with db.begin_nested():
-                    installation = Installation(workspace_id=principal.workspace_id, user_id=principal.user_id,
-                                                installation_id=payload.installation_id, label=payload.label)
-                    db.add(installation)
-                    db.flush()
-                return 201, installation_data(installation), None
-            except IntegrityError:
-                installation = db.scalar(lookup)
-                if installation is None:
-                    raise
-        if installation.user_id != principal.user_id:
-            raise ApiError(404, "installation_not_found", "未找到安装实例")
-        if installation.revoked_at is not None:
-            raise ApiError(403, "installation_revoked", "此安装实例已停用")
-        return 200, installation_data(installation), None
+        if existing is not None:
+            return 200, installation_data(existing), None
+        try:
+            with db.begin_nested():
+                installation = Installation(workspace_id=principal.workspace_id, user_id=principal.user_id,
+                                            installation_id=payload.installation_id, label=payload.label)
+                db.add(installation)
+                db.flush()
+            return 201, installation_data(installation), None
+        except IntegrityError:
+            installation = existing_installation()
+            if installation is None:
+                raise
+            return 200, installation_data(installation), None
 
     return idempotent(request, db, principal, "android.add_installation", payload.model_dump(), mutate)
 
@@ -314,10 +351,32 @@ def add_installation(payload: InstallationInput, request: Request, principal: Pr
 @router.post("/app/installations/{installation_id}/token")
 def installation_token(installation_id: str, request: Request, principal: Principal = Depends(require_android),
                        db: Session = Depends(get_db)):
-    installation = owned_row(db, Installation, installation_id, principal.workspace_id)
-    if installation.user_id != principal.user_id:
+    installation = lock_installation(db, principal, installation_id)
+    if installation is None:
         raise ApiError(404, "installation_not_found", "未找到安装实例")
     if installation.revoked_at is not None:
         raise ApiError(403, "installation_revoked", "此安装实例已停用")
     token, seconds = issue_access(request.app.state.settings, principal.user, principal.auth_session, installation)
     return success(request, {"device_token": token, "expires_in": seconds}, headers=REDACT_HEADERS)
+
+
+@router.post("/app/installations/{installation_id}/revoke")
+def revoke_installation(installation_id: str, payload: ReasonInput, request: Request,
+                        principal: Principal = Depends(require_merchant), db: Session = Depends(get_db)):
+    def mutate():
+        installation = lock_installation(db, principal, installation_id)
+        if installation is None:
+            raise ApiError(404, "installation_not_found", "未找到安装实例")
+        now = utc_now()
+        if installation.revoked_at is None:
+            installation.revoked_at = now
+            installation.credential_version += 1
+            db.add(AuditEvent(actor_id=principal.user_id, target_id=principal.user_id, workspace_id=principal.workspace_id,
+                              action="merchant_revoke_installation", request_id=request.state.request_id, reason=payload.reason,
+                              changes={"installation_id": installation.id, "installation_label": installation.label}))
+            invalidate_live(request, db, principal.workspace_id, device_id=installation.id, reason="installation_revoked")
+        return 200, managed_installation_data(installation, now), None
+
+    response = idempotent(request, db, principal, f"merchant.revoke_installation.{installation_id}", payload.model_dump(), mutate)
+    response.headers.update(REDACT_HEADERS)
+    return response

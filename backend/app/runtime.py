@@ -83,6 +83,13 @@ def session_for(db: Session, principal: Principal, session_id: str, *, lock: boo
     return row
 
 
+def lock_installation(db: Session, actor: Principal, installation_id) -> Installation | None:
+    return db.scalar(select(Installation).where(
+        Installation.id == installation_id, Installation.workspace_id == actor.workspace_id,
+        Installation.user_id == actor.user_id,
+    ).with_for_update())
+
+
 def room_grant(db: Session, row: LiveSession, now: datetime):
     return get_active_room_grant(db, row.workspace_id, row.platform_room_key, now=now)
 
@@ -162,9 +169,13 @@ def create_session(payload: SessionStart, request: Request, db: Db, actor: Andro
     if record:
         return success(request, session_view(session_for(db, actor, record.resource_id)), status=201)
     room = db.get(Room, payload.room_id)
-    device = db.get(Installation, payload.device_id)
-    if not room or not device or room.workspace_id != actor.workspace_id or device.workspace_id != actor.workspace_id or device.user_id != actor.user_id or device.revoked_at:
+    if not room or room.workspace_id != actor.workspace_id:
         raise ApiError(404, "room_or_device_not_found", "房间或设备不存在。")
+    device = lock_installation(db, actor, payload.device_id)
+    if not device:
+        raise ApiError(404, "room_or_device_not_found", "房间或设备不存在。")
+    if device.revoked_at is not None:
+        raise ApiError(403, "installation_revoked", "此安装实例已停用")
     now = datetime.now(UTC)
     row = LiveSession(
         id=id_value(), workspace_id=room.workspace_id, room_id=room.id, device_id=device.id,
@@ -227,6 +238,11 @@ def require_narration(db, row, now):
 @router.post("/app/sessions/{session_id}/controls")
 def control_session(session_id: str, payload: Control, request: Request, db: Db, actor: Android, key: Key):
     operation = "session:" + session_id
+    device = None
+    if payload.action in {"start", "resume"}:
+        device_id = select(LiveSession.device_id).where(LiveSession.id == session_id).scalar_subquery()
+        # Device revocation takes the installation lock before touching its scenes.
+        device = lock_installation(db, actor, device_id)
     row = session_for(db, actor, session_id, lock=True)
     if row.user_id != actor.user_id:
         raise ApiError(403, "session_control_forbidden", "该场次由其他成员控制。")
@@ -240,6 +256,10 @@ def control_session(session_id: str, payload: Control, request: Request, db: Db,
         raise ApiError(409, "generation_conflict", "场次代次已更新。", {"current_generation": row.generation})
     action = payload.action
     if action in {"start", "resume"}:
+        if not device:
+            raise ApiError(404, "room_or_device_not_found", "房间或设备不存在。")
+        if device.revoked_at is not None:
+            raise ApiError(403, "installation_revoked", "此安装实例已停用")
         if row.status != ("ready" if action == "start" else "paused"):
             raise ApiError(409, "session_state_conflict", "当前状态不允许开场或恢复。")
         if ((row.source == "douyinlive" and request.app.state.runtime_source is None)
@@ -424,7 +444,7 @@ def media_directory():
 
 
 def invalidate_live_access(db, workspace_id, user_id=None, auth_session_id=None, reason="access_revoked", valid_until=None,
-                           *, room_key=None):
+                           *, room_key=None, device_id=None):
     now = datetime.now(UTC)
     if workspace_id is None:
         return
@@ -435,6 +455,8 @@ def invalidate_live_access(db, workspace_id, user_id=None, auth_session_id=None,
         filters.append(LiveSession.controller_session_id == auth_session_id)
     if room_key is not None:
         filters.append(LiveSession.platform_room_key == room_key)
+    if device_id is not None:
+        filters.append(LiveSession.device_id == device_id)
     rows = db.scalars(select(LiveSession).where(*filters).with_for_update())
     for row in rows:
         if valid_until and utc(valid_until) > now and (not row.lease_expires_at or utc(row.lease_expires_at) <= utc(valid_until)):

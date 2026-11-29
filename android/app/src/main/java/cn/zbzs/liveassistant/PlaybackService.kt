@@ -88,6 +88,10 @@ internal class PlaybackService : Service() {
             val current = socket
             val now = SystemClock.elapsedRealtime()
             when {
+                AppState.api.installationRevoked -> {
+                    stopRevokedInstallation()
+                    return
+                }
                 current == null -> connect()
                 !credentialIsCurrent() -> disconnected("登录已更新，设备通道已关闭")
                 (!PlaybackStatus.connected || lease != null) && lastServerSignal > 0 &&
@@ -133,7 +137,9 @@ internal class PlaybackService : Service() {
         }
         if (PlaybackStatus.running && device != requested) disconnected("已切换安装实例")
         device = requested
-        if (intent?.getIntExtra("armVersion", -1) == PlaybackStatus.stopVersion.get()) PlaybackStatus.armed = true
+        if (!AppState.api.installationRevoked && intent?.getIntExtra("armVersion", -1) == PlaybackStatus.stopVersion.get()) {
+            PlaybackStatus.armed = true
+        }
         startForeground(NOTIFICATION_ID, notification())
         PlaybackStatus.running = true
         if (!PlaybackStatus.connected) PlaybackStatus.description = "正在连接设备通道"
@@ -146,7 +152,7 @@ internal class PlaybackService : Service() {
 
     override fun onDestroy() {
         main.removeCallbacks(heartbeat)
-        disconnected("设备通道已关闭")
+        disconnected(if (AppState.api.installationRevoked) INSTALLATION_REVOKED_MESSAGE else "设备通道已关闭")
         PlaybackStatus.running = false
         observer?.let(audio::forget)
         setup.shutdownNow()
@@ -164,6 +170,10 @@ internal class PlaybackService : Service() {
             main.post {
                 if (!PlaybackStatus.running || attempt != connectionAttempt) return@post
                 connecting = false
+                if (AppState.api.installationRevoked) {
+                    stopRevokedInstallation()
+                    return@post
+                }
                 result.onSuccess { credential ->
                     if (!AppState.api.isCurrent(credential.scope)) return@onSuccess
                     acceptCredential(credential)
@@ -216,6 +226,10 @@ internal class PlaybackService : Service() {
             main.post {
                 if (socket !== current) return@post
                 renewalFetching = false
+                if (AppState.api.installationRevoked) {
+                    stopRevokedInstallation()
+                    return@post
+                }
                 renewAt = SystemClock.elapsedRealtime() + 5000
                 result.onSuccess { credential ->
                     if (!AppState.api.isCurrent(credential.scope)) return@onSuccess
@@ -415,7 +429,7 @@ internal class PlaybackService : Service() {
     }
 
     private fun valid(job: Delivery): Boolean {
-        if (socket !== job.socket) return false
+        if (socket !== job.socket || AppState.api.installationRevoked) return false
         val current = lease ?: return false
         val now = SystemClock.elapsedRealtime()
         return PlaybackStatus.armed && PlaybackStatus.connected && !job.stopped && current.id == job.lease.id &&
@@ -469,6 +483,13 @@ internal class PlaybackService : Service() {
         connecting = false
         connectionAttempt++
         PlaybackStatus.connected = false
+    }
+
+    private fun stopRevokedInstallation() {
+        PlaybackStatus.stopVersion.incrementAndGet()
+        main.removeCallbacks(heartbeat)
+        disconnected(INSTALLATION_REVOKED_MESSAGE)
+        stopSelf()
     }
 
     private fun notification(): Notification {
