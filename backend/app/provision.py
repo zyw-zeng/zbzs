@@ -13,7 +13,7 @@ from .config import Settings
 from .contracts import ApiError
 from .db import create_engine_for, new_id, reserve_sqlite_writer
 from .models import AuditEvent, Membership, User, VoiceProfile
-from .room_grants import GrantChange, lock_grant_workspace, provision_room, revoke_room
+from .room_grants import GrantChange, lock_audited_workspace, provision_room, revoke_room
 from .security import normalize_username
 
 
@@ -75,18 +75,19 @@ def resolve_scope(db: Session, actor_name: str, selector: str, *, lock: bool = T
     if len(owners) != 1:
         raise ProvisionError("必须匹配到唯一的商户工作区及所有者")
     workspace_id, owner_id = owners[0]
-    if lock and not lock_grant_workspace(db, workspace_id):
+    if lock and not lock_audited_workspace(db, workspace_id, actor_id, owner_id):
         raise ProvisionError("工作区不存在")
     return actor_id, workspace_id, owner_id
 
 
-def provision_voice(db: Session, args: argparse.Namespace, workspace_id: str) -> tuple[str, dict]:
-    provider_id = args.provider_voice_id.strip()
-    label = args.label.strip()
+def record_voice_profile(db: Session, workspace_id: str, provider_voice_id: str, label: str, *,
+                         update_existing: bool = False, enable: bool = False) -> tuple[VoiceProfile, dict]:
+    provider_id = provider_voice_id.strip()
+    label = label.strip()
     if not provider_id or len(provider_id) > 100 or not provider_id.isprintable():
-        raise ProvisionError("音色 ID 无效")
+        raise ApiError(422, "invalid_provider_voice_id", "音色 ID 无效")
     if not label or len(label) > 100 or not label.isprintable():
-        raise ProvisionError("音色名称无效")
+        raise ApiError(422, "invalid_voice_label", "音色名称无效")
     voice = db.scalar(select(VoiceProfile).where(VoiceProfile.workspace_id == workspace_id,
                                                  VoiceProfile.provider_voice_id == provider_id))
     beforehand = None
@@ -94,12 +95,21 @@ def provision_voice(db: Session, args: argparse.Namespace, workspace_id: str) ->
         voice = VoiceProfile(workspace_id=workspace_id, provider_voice_id=provider_id, label=label, enabled=True)
         db.add(voice)
     else:
+        if not update_existing:
+            raise ApiError(409, "voice_profile_already_exists", "该工作区已录入这个音色 ID。")
         beforehand = {"enabled": voice.enabled}
         voice.label = label
-        if args.enable:
+        if enable:
             voice.enabled = True
     db.flush()
-    return voice.id, {"record_id": voice.id, "before": beforehand, "after": {"enabled": voice.enabled}}
+    return voice, {"record_id": voice.id, "voice_label": voice.label,
+                   "before": beforehand, "after": {"enabled": voice.enabled}}
+
+
+def provision_voice(db: Session, args: argparse.Namespace, workspace_id: str) -> tuple[str, dict]:
+    voice, changes = record_voice_profile(db, workspace_id, args.provider_voice_id, args.label,
+                                          update_existing=True, enable=args.enable)
+    return voice.id, changes
 
 
 def main(argv: list[str] | None = None, *, settings: Settings | None = None) -> int:

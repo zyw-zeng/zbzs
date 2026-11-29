@@ -1,4 +1,5 @@
 import { idempotencyKey } from './api.js';
+import { adminVoicesPanel } from './admin-voices.js';
 import { roomGrantsPanel } from './room-grants.js';
 import {
   el, button, field, options, heading, panel, table, facts, empty, notice, errorArea, run,
@@ -171,7 +172,7 @@ function auditDetail(event) {
   const notes = event.action === 'session_device_transferred'
     ? [previous && `原设备 ${previous.slice(-8)}`, next && `新设备 ${next.slice(-8)}`,
       Number.isInteger(changes.generation) && `场次代次 ${changes.generation}`]
-    : [changes.room_key, changes.installation_label, changes.authorization_ref];
+    : [changes.room_key, changes.installation_label, changes.authorization_ref, changes.voice_label];
   return [...notes, event.reason].filter(Boolean).join(' · ') || null;
 }
 
@@ -276,7 +277,8 @@ export async function renderUser(container, api, id, routeSearch) {
   }
   drawAccount();
   const grants = roomGrantsPanel(api, path, loadAudit);
-  container.replaceChildren(accountArea, panel('近 7 天助播', '', activity), grants.element,
-    panel('管理记录', '账号、设备和房间授权的操作审计。', audit));
-  await Promise.all([loadActivity(), grants.load(), loadAudit()]);
+  const voices = adminVoicesPanel(api, path, loadAudit);
+  container.replaceChildren(accountArea, panel('近 7 天助播', '', activity), grants.element, voices.element,
+    panel('管理记录', '账号、设备、房间授权和音色的操作审计。', audit));
+  await Promise.all([loadActivity(), grants.load(), voices.load(), loadAudit()]);
 }

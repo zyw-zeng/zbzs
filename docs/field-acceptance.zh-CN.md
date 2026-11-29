@@ -26,7 +26,7 @@ $roomKey = '替换为已授权房间标识'
 
 诊断就绪需要至少一条有明确平台场次归属的评论。观察期间如果下游报告离线或结束，预检保留已取得的样本，并返回该状态。重新开播后在新的平台场次中核对。
 
-获准送音后更新房间授权，并把核验所得时间字段与单位录入同一 `.env`。字段支持 `common.createTime` 或 `eventTime`，单位支持 `seconds` 或 `milliseconds`。设置 MiniMax 密钥、选中已获准音色并重新启动配置进程。在实际开启值守助播前再检查一次。
+获准送音后更新房间授权，并把核验所得时间字段与单位录入同一 `.env`。字段支持 `common.createTime` 或 `eventTime`，单位支持 `seconds` 或 `milliseconds`。设置 MiniMax 密钥并重新启动配置进程。在管理员的商户详情录入已获准音色，并核对管理记录。商户在 Web 或 Android 选中该音色，试听后保存为默认。实际开启值守助播前再检查一次。
 
 ```powershell
 & $python -m app.launch --env-file .env run preflight --workspace $workspace --room-key $roomKey --mode attended --observe-seconds 20

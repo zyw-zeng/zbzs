@@ -55,7 +55,11 @@ $validUntil = '替换为有效期，格式 YYYY-MM-DD'
 
 首次接入时，可以给上面的预检命令加 `--diagnose-timestamps`。请在观察窗口内发送数条新评论，核对 `timestamp_evidence` 中的候选时间字段、单位和消息标识计数。配置后，再按现场步骤复查 `fresh_comment`。[评论源验收](docs/field-acceptance.zh-CN.md#1-核对评论源)
 
-拿到目标平台场次、稳定消息标识和实际评论时间后，再按核验所得值设置 `ZBZS_DOUYINLIVE_TIMESTAMP_UNIT` 与 `ZBZS_DOUYINLIVE_TIMESTAMP_FIELD`。获准播报后，在商户详情更新房间授权并启用播报。使用命令行时，将 `--shadow-only` 替换为 `--allow-playback`。填写 `ZBZS_MINIMAX_API_KEY`，录入获准音色，再由商户选为工作区默认音色。外部模型许可单独录入。 [douyinLive HTTP 接口](https://github.com/jwwsjlm/douyinLive/blob/v2.3.2/docs/http-api.md) · [douyinLive WebSocket 接口](https://github.com/jwwsjlm/douyinLive/blob/v2.3.2/docs/websocket-client.md) · [MiniMax 语音接口](https://platform.minimax.cn/docs/api-reference/speech-t2a-http)
+拿到目标平台场次、稳定消息标识和实际评论时间后，再按核验所得值设置 `ZBZS_DOUYINLIVE_TIMESTAMP_UNIT` 与 `ZBZS_DOUYINLIVE_TIMESTAMP_FIELD`。获准播报后，在商户详情更新房间授权并启用播报。使用命令行时，将 `--shadow-only` 替换为 `--allow-playback`。外部模型许可单独录入。 [douyinLive HTTP 接口](https://github.com/jwwsjlm/douyinLive/blob/v2.3.2/docs/http-api.md) · [douyinLive WebSocket 接口](https://github.com/jwwsjlm/douyinLive/blob/v2.3.2/docs/websocket-client.md)
+
+在实例配置中填写 `ZBZS_MINIMAX_API_KEY`。管理员进入「用户管理 → 商户详情 → 商户音色」，点「录入音色」，填写已获准的 MiniMax 音色 ID 及商户可读的名称。录入后，商户在 Web 或 Android 试听并保存为工作区默认音色。录入和试听分别执行。 [MiniMax 语音接口](https://platform.minimax.cn/docs/api-reference/speech-t2a-http)
+
+运维也可在同一实例使用命令行录入。
 
 ```powershell
 $voiceId = '替换为获准使用的 MiniMax 音色 ID'

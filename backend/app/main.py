@@ -9,6 +9,7 @@ from sqlalchemy.orm import sessionmaker
 
 from .accounts import bootstrap_admin, router as account_router
 from .admin_room_grants import router as admin_room_grants_router
+from .admin_voice_profiles import router as admin_voice_profiles_router
 from .audio_readiness import router as audio_readiness_router
 from .config import Settings
 from .contracts import ApiError, register_contracts, success
@@ -69,6 +70,7 @@ def create_app(settings: Settings | None = None, runtime_router=None) -> FastAPI
 
     # Match the room grant collection before the generic account action route.
     app.include_router(admin_room_grants_router, prefix=PREFIX)
+    app.include_router(admin_voice_profiles_router, prefix=PREFIX)
     app.include_router(account_router, prefix=PREFIX)
     app.include_router(merchant_router, prefix=PREFIX)
     app.include_router(voice_preview_router, prefix=PREFIX)

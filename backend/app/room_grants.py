@@ -31,7 +31,10 @@ class GrantChange:
     restore_revoked: bool = False
 
 
-def lock_grant_workspace(db: Session, workspace_id: str) -> bool:
+def lock_audited_workspace(db: Session, workspace_id: str, actor_id: str, owner_id: str) -> bool:
+    # Account changes lock user rows first; acquire audit references before the workspace.
+    db.execute(select(User.id).where(User.id.in_((actor_id, owner_id))).order_by(User.id)
+               .with_for_update(read=True, key_share=True)).all()
     return db.scalar(select(Workspace.id).where(Workspace.id == workspace_id).with_for_update()) is not None
 
 
@@ -42,10 +45,7 @@ def _locked_grant(db: Session, change: GrantChange, workspace_id: str, actor_id:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,119}", change.authorization_ref):
         raise ApiError(422, "invalid_authorization_ref", "需提供不含秘密或链接的审批编号")
 
-    # Account changes lock user rows before touching scenes. Acquire these audit references first.
-    db.execute(select(User.id).where(User.id.in_((actor_id, owner_id))).order_by(User.id)
-               .with_for_update(read=True, key_share=True)).all()
-    if not lock_grant_workspace(db, workspace_id):
+    if not lock_audited_workspace(db, workspace_id, actor_id, owner_id):
         raise ApiError(404, "workspace_not_found", "工作区不存在")
     query = select(RoomGrant).where(RoomGrant.workspace_id == workspace_id,
                                     RoomGrant.platform == "douyin", RoomGrant.room_key == change.room_key)
