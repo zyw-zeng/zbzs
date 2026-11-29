@@ -110,8 +110,7 @@ internal class PlaybackService : Service() {
                 }
                 current == null -> connect()
                 !credentialIsCurrent() -> disconnected("登录已更新，设备通道已关闭", PLAYBACK_LOGIN_CHECK)
-                (!PlaybackStatus.connected || lease != null) && lastServerSignal > 0 &&
-                    now - lastServerSignal > 4000 -> disconnected("设备通道超时")
+                deviceHeartbeatExpired(lastServerSignal, now) -> disconnected("设备通道超时")
                 PlaybackStatus.connected -> {
                     val currentLease = lease
                     if (currentLease != null && now >= currentLease.deadline) {
@@ -514,7 +513,8 @@ internal class PlaybackService : Service() {
         val now = SystemClock.elapsedRealtime()
         return PlaybackStatus.allowsPlayback(job.lease.scene) && PlaybackStatus.connected && !job.stopped &&
             current.id == job.lease.id && current.scene == job.lease.scene &&
-            now - lastServerSignal < 4000 && now < current.deadline && now < job.deadline && credentialIsCurrent()
+            now - lastServerSignal < DEVICE_HEARTBEAT_TIMEOUT_MS &&
+            now < current.deadline && now < job.deadline && credentialIsCurrent()
     }
 
     private fun credentialIsCurrent() = credential?.let { AppState.api.isCurrent(it.scope) } == true
