@@ -1,5 +1,5 @@
 import { el, button, heading, panel, table, empty, pill, datetime } from './ui.js';
-import { showSessionDetail } from './reports.js';
+import { showSessionDetail, sourceFaultName } from './reports.js';
 import { sessionStatusReason } from './session-status-reason.js';
 
 const units = new Intl.NumberFormat('zh-CN');
@@ -24,7 +24,8 @@ const alertSeverities = { error: ['failed', '错误'], warning: ['expired', '警
 const deliveryStates = {
   configured: ['', '投递地址已配置'], unconfigured: ['', '未配置通知投递'], invalid: ['expired', '投递配置无效'],
 };
-const playbackAlerts = {
+const drilldownAlerts = {
+  source_faults: { label: '评论源故障', unit: '次', sceneCount: '本场评论源故障', sceneUnit: '次', timeLabel: '最近故障时间' },
   reply_queue_backlog: { label: '回复队列积压', unit: '个场次', sceneCount: '待发回复', sceneUnit: '条', timeLabel: '最早进入队列' },
   reply_latency_over_budget: { label: '回复起播时延超限', unit: '条任务', sceneCount: '超限回复', sceneUnit: '条', timeLabel: '最近超限起播回执' },
   lease_flapping: { label: '租约或心跳反复异常', unit: '个场次', sceneCount: '相关异常', sceneUnit: '次', timeLabel: '最近租约或心跳异常' },
@@ -32,10 +33,8 @@ const playbackAlerts = {
 const taskKinds = { reply: '答复', narration: '讲解' };
 const taskStatuses = { queued: '排队', generating: '合成中', ready: '待发', dispatched: '已下发', accepted: '已接收', playing: '播放中' };
 const faultLabels = {
-  worker_not_online: '暂无在线后台进程', source_faults: '评论源故障', tts_faults: '语音合成故障', device_faults: '设备故障',
-  source_disconnected: '评论源断连', source_offline: '直播间已离线', source_ended: '平台直播已结束',
-  source_unavailable: '评论源不可用', source_lease_expired: '评论源租约已过期', source_not_found: '评论源找不到房间',
-  platform_session_changed: '平台直播场次已变化', authorization_revoked: '授权已撤销',
+  worker_not_online: '暂无在线后台进程', tts_faults: '语音合成故障', device_faults: '设备故障',
+  authorization_revoked: '授权已撤销',
   password_changed: '商户已修改账号密码',
   tts_timeout: '语音合成超时', tts_unconfigured: '语音服务未配置', tts_provider_error: '语音服务返回错误',
   tts_http_error: '语音服务请求失败', tts_transport_error: '语音服务连接异常', tts_invalid_audio: '音频校验失败',
@@ -59,7 +58,9 @@ function badge(choices, value) {
 }
 
 function faultName(code) {
-  if (Object.hasOwn(playbackAlerts, code)) return playbackAlerts[code].label;
+  if (Object.hasOwn(drilldownAlerts, code)) return drilldownAlerts[code].label;
+  const sourceFault = sourceFaultName(code);
+  if (sourceFault) return sourceFault;
   if (Object.hasOwn(faultLabels, code)) return faultLabels[code];
   return typeof code === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(code) ? code : '其他运行异常';
 }
@@ -122,11 +123,14 @@ function affectedScenes(alert, kind, openScene, expanded) {
     ? `受影响场次 · 显示 ${count(scenes.length)} / ${count(alert.scene_count)} 场` : '受影响场次';
   return el('details', { class: 'operations-affected', 'data-alert-code': alert.code, open: expanded.has(alert.code) },
     el('summary', { id: `operations-alert-${alert.code}`, 'aria-label': `${kind.label}的${summary}` }, summary),
-    el('ul', { class: 'operations-affected-scenes' }, scenes.map((scene) => el('li', {},
-      el('div', { class: 'operation-cell' }, el('strong', {}, scene.room_label || '直播间'),
+    el('ul', { class: 'operations-affected-scenes' }, scenes.map((scene) => {
+      const sourceFault = alert.code === 'source_faults' && sourceFaultName(scene.last_fault_code);
+      return el('li', {}, el('div', { class: 'operation-cell' }, el('strong', {}, scene.room_label || '直播间'),
         el('div', { class: 'muted small' }, scene.workspace_name, scene.workspace_name && ' · ', sceneStatus(scene.status)),
         el('div', { class: 'small' }, `${kind.sceneCount} ${count(scene.count)} ${kind.sceneUnit}`),
-        detail(kind.timeLabel, scene.observed_at)), sceneAction(scene, alert.code, openScene)))));
+        sourceFault && el('div', { class: 'small' }, '最近原因 ', sourceFault),
+        detail(kind.timeLabel, scene.observed_at)), sceneAction(scene, alert.code, openScene));
+    })));
 }
 
 function alertThresholds(limits) {
@@ -184,7 +188,7 @@ function snapshotPanels(data, openScene, expanded) {
     : empty('暂无工作进程上报。'));
   const alertPanel = panel('运维告警', '汇总可包含已结束的场次。场次列表标注当前可见场次。', el('div', {}, alerts.length
     ? el('ul', { class: 'operations-alerts' }, alerts.map((alert) => {
-      const kind = Object.hasOwn(playbackAlerts, alert.code) ? playbackAlerts[alert.code] : null;
+      const kind = Object.hasOwn(drilldownAlerts, alert.code) ? drilldownAlerts[alert.code] : null;
       const unit = kind ? ` ${kind.unit}` : '';
       return el('li', {}, badge(alertSeverities, alert.severity),
         el('span', {}, faultName(alert.code)), el('strong', {}, `${count(alert.count)}${unit}`),

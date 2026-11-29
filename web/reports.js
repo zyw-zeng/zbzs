@@ -7,8 +7,18 @@ import { listenerChecksPanel } from './listener-checks.js';
 import { exceptionEventsPanel } from './exception-events.js';
 import { commentReviewPanel } from './comment-review.js';
 
+const sourceFaultLabels = {
+  source_disconnected: '评论源断连', source_lease_expired: '评论源租约已过期', source_unavailable: '评论源不可用',
+  source_offline: '抖音直播间已离线', source_ended: '抖音直播已结束', source_account_no_room: '抖音账号暂无直播间',
+  source_not_found: '评论源找不到房间', source_unknown: '抖音直播状态待确认', platform_session_changed: '抖音直播场次已变化',
+};
+
+export function sourceFaultName(code) {
+  return Object.hasOwn(sourceFaultLabels, code) ? sourceFaultLabels[code] : null;
+}
+
 const incidentLabels = {
-  source_disconnect: '评论源断连', source_disconnected: '评论源断连', comment_disconnect: '评论源断连',
+  source_disconnect: '评论源断连', comment_disconnect: '评论源断连',
   tts_failed: '语音合成失败', tts_timeout: '语音合成超时',
   tts_audio_too_long: '合成音频超过 12 秒',
   device_offline: '终端失联', device_disconnect: '终端断连', usb_disconnect: 'USB 音频断开', usb_route_lost: 'USB 路由中断',
@@ -28,7 +38,12 @@ const reportRefreshInterval = 60_000;
 const maxDashboardPage = 100;
 const latencyColumns = ['来源', '回复任务', '有效样本', '过期且无起播回执', 'P50（毫秒）', 'P95（毫秒）'];
 const latencyDescription = '从服务端收到评论算到收到设备的开始送音回执。观众侧听音需独立核对。';
-const incidentName = (code) => Object.hasOwn(incidentLabels, code) ? incidentLabels[code] : (typeof code === 'string' && code) || '未知异常';
+function incidentName(code) {
+  const sourceFault = sourceFaultName(code);
+  if (sourceFault) return sourceFault;
+  if (Object.hasOwn(incidentLabels, code)) return incidentLabels[code];
+  return typeof code === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(code) ? code : '其他运行异常';
+}
 const decisionLabels = { speak: '准备回复', handoff: '转人工', ignore: '仅记录' };
 const decisionReasons = {
   faq_match: '命中已发布常用回复', product_fact_match: '命中已发布商品资料',
