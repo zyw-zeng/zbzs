@@ -14,7 +14,7 @@ from app import worker
 from app.adapters.douyinlive import CommentCandidate, RoomProbe, RoomStatus
 from app.adapters.minimax import AudioResult
 from app.config import Settings
-from app.db import utc_now
+from app.db import as_utc, utc_now
 from app.main import create_app
 from app.provision import main as provision_command
 from app.runtime_models import CommentEvent, DeviceSignal, LiveIncident, LiveSession, PlaybackTask
@@ -115,7 +115,7 @@ def test_real_source_worker_gates_and_cancels_playback(real_source_client, endin
 
         worker.record_comment(sessions, subscription, candidate("missing-time", None))
         worker.record_comment(sessions, subscription, candidate("stale", utc_now() - timedelta(seconds=30)))
-        fresh = candidate("fresh", utc_now())
+        fresh = candidate("fresh", utc_now() - timedelta(seconds=6))
         worker.record_comment(sessions, subscription, fresh)
         worker.record_comment(sessions, subscription, fresh)
         with sessions() as db:
@@ -126,6 +126,7 @@ def test_real_source_worker_gates_and_cancels_playback(real_source_client, endin
             assert len(comments) == 3
             task = db.scalars(select(PlaybackTask).where(PlaybackTask.session_id == session_id)).one()
             assert task.status == "queued"
+            assert as_utc(task.expires_at) == fresh.received_at + timedelta(seconds=12)
             task_id = task.id
 
         generation = worker.claim_generation(sessions)

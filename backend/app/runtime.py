@@ -535,8 +535,8 @@ def faq_revision(reply: ReplyDecision) -> int:
     return reply.evidence["revision"] if reply.evidence["type"] == "faq" else 0
 
 
-def reply_deadline(source_at: datetime, reply: ReplyDecision) -> datetime:
-    deadline = source_at + TASK_LIFETIME
+def reply_deadline(received_at: datetime, reply: ReplyDecision) -> datetime:
+    deadline = received_at + TASK_LIFETIME
     return min(deadline, reply.expires_at) if reply.expires_at else deadline
 
 

@@ -10,7 +10,7 @@ from sqlalchemy import select
 
 from app import worker
 from app.adapters.deepseek import DeepSeekSelector
-from app.db import utc_now
+from app.db import as_utc, utc_now
 from app.models import RoomGrant
 from app.runtime_models import CommentEvent, DeviceSignal, LiveSession, PlaybackTask
 from test_runtime import data, send
@@ -46,7 +46,8 @@ def model_scene(client, mode, *, scene_mode="attended", grants_model=True):
 def test_model_selects_only_published_copy_and_off_fences_pending_audio(real_source_client):
     client = real_source_client
     scene = model_scene(client, "assist")
-    worker.record_comment(scene.sessions, scene.subscription, candidate("model", utc_now(), "轻行椅附袋子吗"), model_available=True)
+    comment = candidate("model", utc_now() - timedelta(seconds=2), "轻行椅附袋子吗")
+    worker.record_comment(scene.sessions, scene.subscription, comment, model_available=True)
     worker.record_comment(scene.sessions, scene.subscription, candidate("second", utc_now(), "轻行椅带袋子吗"), model_available=True)
     job = worker.claim_model_decision(scene.sessions)
     assert job.question == "附袋子吗"
@@ -65,6 +66,7 @@ def test_model_selects_only_published_copy_and_off_fences_pending_audio(real_sou
     with scene.sessions() as db:
         task = db.scalars(select(PlaybackTask)).one()
         assert task.answer == "轻行椅随箱附一只收纳袋。" and task.status == "stopped"
+        assert as_utc(task.expires_at) == comment.received_at + timedelta(seconds=12)
 
 
 def test_model_worker_http_observes_without_persisting_audio(real_source_client):
