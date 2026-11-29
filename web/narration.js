@@ -22,7 +22,7 @@ function matchesDraft(script, draft) {
     && script.playback_window?.end === draft.playback_window?.end;
 }
 
-export function narrationPanel(api, getRooms, getDefaultRoom) {
+export function narrationPanel(api, getRooms, getDefaultRoom, onPublicationChange) {
   const room = el('select', { 'aria-label': '选择讲解直播间' });
   const record = el('div');
   const edit = button('新增讲解脚本', () => openEditor(room.value, script?.id), 'btn-small');
@@ -150,6 +150,7 @@ export function narrationPanel(api, getRooms, getDefaultRoom) {
           catch (failure) {
             if (failure.status !== 412 || !current) throw failure;
             ({ data: current, etag } = await api(`/narration/${encodeURIComponent(current.id)}`));
+            onPublicationChange(roomId);
             await load();
             throw new Error(`服务器草稿已更新为 v${current.draft_revision}，名称为「${current.label}」，共 ${current.lines.length} 条短句，${cadence(current.interval_seconds)}，播报时段 ${windowText(current.playback_window)}（北京时间）。本次输入已保留，核对后可再次保存。`);
           }
@@ -171,6 +172,7 @@ export function narrationPanel(api, getRooms, getDefaultRoom) {
       const fingerprint = `${path}:${etag}`;
       const response = await api(path, { method: 'POST', headers: { 'If-Match': etag, 'Idempotency-Key': getKey(fingerprint) } });
       requestKeys.delete(fingerprint);
+      onPublicationChange(roomId);
       await accept(response, action === 'publish' ? `脚本 v${response.data.published_revision} 已发布。` : '已撤回脚本，草稿仍可编辑。');
     }
 

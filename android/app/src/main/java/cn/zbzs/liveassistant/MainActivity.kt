@@ -97,6 +97,7 @@ class MainActivity : Activity() {
     private var showCommentLoading = false
     private var commentsFailed = false
     private var diagnosticDialog: AlertDialog? = null
+    private var audioReadinessDialog: AlertDialog? = null
     private var roomDialog: AlertDialog? = null
     private var transferDialog: AlertDialog? = null
     @Volatile private var trialAllowed = false
@@ -161,6 +162,7 @@ class MainActivity : Activity() {
     override fun onStop() {
         main.removeCallbacks(statusPoll)
         liveViewEpoch++
+        audioReadinessDialog?.dismiss()
         playbackRequestedAt = null
         trialAllowed = false
         usb.stop()
@@ -169,6 +171,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         diagnosticDialog?.dismiss()
+        audioReadinessDialog?.dismiss()
         roomDialog?.dismiss()
         transferDialog?.dismiss()
         jobs.shutdown()
@@ -217,6 +220,7 @@ class MainActivity : Activity() {
                         notice = ""
                         if (tab != currentPage) {
                             liveViewEpoch++
+                            audioReadinessDialog?.dismiss()
                             playbackRequestedAt = null
                         }
                         currentPage = tab
@@ -301,8 +305,17 @@ class MainActivity : Activity() {
         val card = page.card()
         card.heading("直播间", 18)
         if (active) {
-            card.description(live.text("room_label").ifEmpty { live.text("room_id") })
+            val roomId = live.text("room_id")
+            val roomLabel = live.text("room_label").ifEmpty { roomId }
+            val sessionId = live.text("id")
+            card.description(roomLabel)
             card.description(if (live.text("mode") == "attended") "值守播报" else "影子观察")
+            if (roomId.isNotEmpty()) card.action("语音准备状态", false) {
+                showAudioReadiness(roomId, roomLabel) {
+                    session?.let { it.text("id") == sessionId && it.text("room_id") == roomId &&
+                        it.text("status") !in terminalStates } == true
+                }
+            }
         } else if (rooms.isEmpty()) {
             card.description("工作区还没有可用的授权房间。管理员完成授权后，刷新共享配置。")
         } else {
@@ -351,6 +364,14 @@ class MainActivity : Activity() {
                 val id = chosen.text("id")
                 selectedRoom = id
                 updateSettings("default_room_id", id)
+            }
+            card.action("语音准备状态", false) {
+                val room = rooms.getOrNull(roomChoice.selectedItemPosition) ?: return@action
+                val roomId = room.text("id")
+                showAudioReadiness(roomId, room.text("label").ifEmpty { roomId }) {
+                    roomChoice.isAttachedToWindow && rooms.getOrNull(roomChoice.selectedItemPosition)?.text("id") == roomId &&
+                        (session?.text("status") ?: "ended") in terminalStates
+                }
             }
         }
         if (!active || live.text("status") == "ready" || pendingTransfer != null) {
@@ -1449,6 +1470,10 @@ class MainActivity : Activity() {
         }
         val changedSession = session?.text("id") != id
         if (changedSession) clearComments()
+        if (changedSession || session?.text("room_id") != value.text("room_id") ||
+            value.text("status") in terminalStates && session?.text("status") !in terminalStates) {
+            audioReadinessDialog?.dismiss()
+        }
         if (changedSession || session?.optLong("generation") != value.optLong("generation")) {
             livePlayback = null
             playbackRequestedAt = null
@@ -1471,6 +1496,7 @@ class MainActivity : Activity() {
         currentActionKey = null
         createSessionKey = null
         diagnosticDialog?.dismiss()
+        audioReadinessDialog?.dismiss()
         clearComments()
         notice = "场次已由其他设备或登录会话接管，本机已退出场控。"
     }
@@ -1535,6 +1561,73 @@ class MainActivity : Activity() {
                 if (wasLoading || previouslyFailed != commentsFailed || previous != recentComments) renderComments()
             }
         }
+    }
+
+    private fun showAudioReadiness(roomId: String, roomLabel: String, roomIsCurrent: () -> Boolean) {
+        if (roomId.isEmpty() || !roomIsCurrent()) return
+        audioReadinessDialog?.dismiss()
+        val epoch = liveViewEpoch
+        val path = "rooms/${URLEncoder.encode(roomId, "UTF-8")}/audio-readiness"
+        val content = linear().apply { setPadding(dp(22), dp(6), dp(22), dp(10)) }
+        val dialog = AlertDialog.Builder(this).setTitle("语音准备状态")
+            .setView(ScrollView(this).apply { addView(content) })
+            .setPositiveButton("关闭", null).setNeutralButton("刷新", null).create()
+        fun isCurrent() = audioReadinessDialog === dialog && dialog.isShowing && !isDestroyed && loggedIn &&
+            currentPage == "直播" && epoch == liveViewEpoch && roomIsCurrent()
+
+        dialog.setOnDismissListener { if (audioReadinessDialog === dialog) audioReadinessDialog = null }
+        dialog.setOnShowListener {
+            val refresh = dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
+            fun load() {
+                if (!isCurrent()) {
+                    dialog.dismiss()
+                    return
+                }
+                refresh.isEnabled = false
+                content.removeAllViews()
+                content.heading(roomLabel, 16)
+                content.description("正在读取语音准备状态…")
+                commentJobs.execute {
+                    val result = runCatching { audioReadinessLines(roomId, api.call("GET", path).data) }
+                    main.post {
+                        if (!isCurrent()) {
+                            if (dialog.isShowing) dialog.dismiss()
+                            return@post
+                        }
+                        refresh.isEnabled = true
+                        content.removeAllViews()
+                        content.heading(roomLabel, 16)
+                        result.onSuccess { lines -> lines.forEach { content.description(it) } }.onFailure {
+                            content.description("暂时无法读取语音准备状态，请重试。").setTextColor(ERROR)
+                        }
+                    }
+                }
+            }
+            refresh.setOnClickListener { load() }
+            load()
+        }
+        audioReadinessDialog = dialog
+        dialog.show()
+    }
+
+    private fun audioReadinessLines(roomId: String, snapshot: JSONObject): List<String> {
+        if (snapshot.text("room_id") != roomId) throw IOException("语音准备状态的房间不一致")
+        val time = diagnosticTime(snapshot.text("as_of")) ?: throw IOException("语音准备状态缺少读取时间")
+        fun counts(key: String, label: String, unit: String): String {
+            val data = snapshot.optJSONObject(key) ?: throw IOException("语音准备数量不可用")
+            val published = data.optInt("published", -1)
+            val prepared = data.optInt("prepared", -1)
+            if (prepared !in 0..published) throw IOException("语音准备数量无效")
+            return if (published == 0) "$label  暂无已发布内容" else "$label  已准备 $prepared / 已发布 $published $unit"
+        }
+        val lines = when (snapshot.text("status")) {
+            "available" -> listOfNotNull(snapshot.text("voice_label").takeIf(String::isNotEmpty)?.let { "默认音色  $it" },
+                counts("faq", "常用回复", "条"), counts("narration", "空闲讲解", "句"))
+            "playback_not_authorized" -> listOf("此房间尚未获准播报。")
+            "voice_unavailable" -> listOf("当前默认音色不可用。")
+            else -> throw IOException("无法识别语音准备状态")
+        }
+        return lines + "读取时间  $time"
     }
 
     private fun showDiagnostics(sessionId: String) {
@@ -1916,6 +2009,7 @@ class MainActivity : Activity() {
 
     private fun signOut() {
         diagnosticDialog?.dismiss()
+        audioReadinessDialog?.dismiss()
         roomDialog?.dismiss()
         transferDialog?.dismiss()
         loggedIn = false

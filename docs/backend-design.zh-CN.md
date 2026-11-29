@@ -257,6 +257,8 @@ FAQ 的决策记录发布版本和 `publication_epoch`。明确撤回时递增�
 
 worker 分别领取互动与讲解合成任务。运维可在开播前通过 `prewarm_narration` 按已审核发布的顺序准备讲解句音频，每批最多向语音服务提交 20 句。缓存绑定工作区、讲解稿、发布批次、句序、已发布文本、音色和合成配置，单句上限 4.2 秒。普通草稿编辑保留已发布版缓存。改发、撤回或房间撤权清除相关音频。命中有效缓存时准备播放任务，未命中时实时合成。实时合成失败或超长时关闭连续讲解并记录异常。派发时按当前场次、设备租约、发布批次和每日时段核验。开场启用讲解时，已准备的首句可用作开场白。
 
+Web 和 Android 商户可按房间读取音频准备快照。已发布数按当前生效的 FAQ 和讲解句数统计，已准备数按当前发布批次、默认可用音色及合成配置匹配已保存的缓存标识。授权、音色和计数来自同一次读事务快照，刷新进度只读元数据。worker 使用缓存生成任务前继续核对 WAV 格式、时长和校验值。有播报授权且选中默认音色时提供计数。准备进度供现场检查，开场按原授权和设备检查执行。
+
 [PostgreSQL 相似度检索](https://www.postgresql.org/docs/current/pgtrgm.html) · [DeepSeek JSON 输出](https://api-docs.deepseek.com/guides/json_mode/) · [扣子工作流 API](https://docs.coze.cn/developer_guides_workflow_run) · [MiniMax 同步语音合成](https://platform.minimax.io/docs/api-reference/speech-t2a-http) · [Android TextToSpeech](https://developer.android.com/reference/android/speech/tts/TextToSpeech)
 
 ## 8. Android 交付与 USB 入流
@@ -388,6 +390,7 @@ Android 在确认音轨开始送音时记录 `playing`，按播放位置确认�
 | --- | --- |
 | `GET/PATCH /settings` | Web 与 Android 商户读取默认房间、默认音色、配置版本及 `reply_model_mode`。模型模式为 `off`、`observe` 或 `assist`。更新只提交修改字段，带 `If-Match`，不匹配返回 `412` 与当前版本 |
 | `GET /rooms/eligible` | Web 与 Android 商户读取当前工作区获准但尚未添加的抖音房间。每项包含 `room_key`、`allow_playback` 和 `valid_until`，有效期为 UTC 截止时刻或空值。用 `limit` 和 `cursor` 分页，响应含 `next_cursor`，审批编号保存在管理员审计中 |
+| `GET /rooms/{room_id}/audio-readiness` | Web 与 Android 商户读取本工作区房间的准备快照。返回 `room_id`、UTC `as_of`、`voice_label` 和 `faq` 与 `narration` 的 `published`／`prepared` 计数。状态为 `available`、`playback_not_authorized` 或 `voice_unavailable`，状态不可用时计数为零占位。响应不可缓存 |
 | `GET/POST /rooms` | 查看当前工作区已添加的房间及授权状态，或按 `room_key` 和 `label` 加入房间。添加时再次查询有效授权。旧客户端可传已有授权记录的内部 ID `authorization_ref`。采集地址和上游凭据由部署方配置 |
 | `GET/POST /faq`、`GET/PATCH /faq/{id}`、`POST /faq/{id}/publish`、`POST /faq/{id}/withdraw` | 两端读取／创建草稿、编辑、发布和撤回。详情返回独立 `ETag`。编辑及发布状态变更使用 `If-Match`，发布和撤回用幂等键重试 |
 | `GET/POST /knowledge`、`GET/PATCH /knowledge/{id}`、`POST /knowledge/{id}/publish`、`POST /knowledge/{id}/withdraw` | 两端按房间维护商品资料。草稿和生效快照分别返回版本及到期时间。写入以 `If-Match` 防并发覆盖，创建和发布状态操作按幂等键重试 |

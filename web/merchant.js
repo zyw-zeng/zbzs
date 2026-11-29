@@ -1,4 +1,5 @@
 import { idempotencyKey } from './api.js';
+import { audioReadinessPanel } from './audio-readiness.js';
 import { deviceStatusPanel } from './device-status.js';
 import { knowledgePanel } from './knowledge.js';
 import { narrationPanel } from './narration.js';
@@ -112,13 +113,15 @@ export async function renderSettings(container, api, user) {
   const chooseRoom = el('select', { 'aria-label': '按直播间筛选常用回复' });
   const roomOptions = () => rooms.filter((room) => room.authorized).map((room) => [room.id, room.label || room.room_key]);
   const knowledge = knowledgePanel(api, () => rooms, () => settings.default_room_id);
-  const narration = narrationPanel(api, () => rooms, () => settings.default_room_id);
+  const readiness = audioReadinessPanel(api,
+    () => rooms.find((room) => room.id === (chooseRoom.value || settings.default_room_id)), refreshReadinessScope);
+  const narration = narrationPanel(api, () => rooms, () => settings.default_room_id, readiness.load);
 
   function updateVersion() {
     version.replaceChildren(el('strong', {}, `配置版本 ${settings.revision}`), ' · 最近更新 ', datetime(settings.updated_at));
   }
 
-  function applySettings({ data, etag: nextTag }) {
+  function applySettings({ data, etag: nextTag }, { refreshReadiness = true } = {}) {
     const previous = settings;
     settings = data;
     etag = nextTag;
@@ -131,6 +134,29 @@ export async function renderSettings(container, api, user) {
       control.value = value;
     }
     updateVersion();
+    if (refreshReadiness && (previous.voice_profile_id !== settings.voice_profile_id ||
+        (!chooseRoom.value && previous.default_room_id !== settings.default_room_id))) readiness.load();
+  }
+
+  async function refreshReadinessScope(isCurrent) {
+    if (chooseRoom.value) return;
+    const latest = await api('/settings');
+    const stillRelevant = () => isCurrent() && !chooseRoom.value && latest.data.revision >= settings.revision;
+    if (!stillRelevant()) return;
+    const roomId = latest.data.default_room_id;
+    let missingRoom;
+    if (roomId && !rooms.some((room) => room.id === roomId)) {
+      let cursor;
+      do {
+        const { data } = await api(`/rooms${query({ cursor, limit: 100 })}`);
+        if (!stillRelevant()) return;
+        missingRoom = data.items.find((room) => room.id === roomId);
+        cursor = data.next_cursor;
+      } while (!missingRoom && cursor);
+      if (missingRoom && !rooms.some((room) => room.id === roomId)) rooms = [...rooms, missingRoom];
+    }
+    applySettings(latest, { refreshReadiness: false });
+    if (missingRoom) loadRoomPanels();
   }
 
   function refreshRoomControls(selectedRoom = settings.default_room_id) {
@@ -173,13 +199,17 @@ export async function renderSettings(container, api, user) {
     return form;
   }
 
+  function loadRoomPanels() {
+    refreshRoomControls(settingRoom.value);
+    knowledge.updateRooms();
+    narration.updateRooms();
+    return Promise.all([knowledge.load(), narration.load()]);
+  }
+
   async function reloadRooms() {
     try {
       rooms = (await api('/rooms')).data.items || [];
-      refreshRoomControls(settingRoom.value);
-      knowledge.updateRooms();
-      narration.updateRooms();
-      await Promise.all([knowledge.load(), narration.load()]);
+      await Promise.all([loadRoomPanels(), readiness.load()]);
       roomFeedback.textContent = '房间列表已更新。';
       roomFeedback.className = 'notice';
     } catch (error) {
@@ -295,6 +325,7 @@ export async function renderSettings(container, api, user) {
     async function conflict(error) {
       if (error.status !== 412) throw error;
       await readLatest();
+      readiness.load(item.room_id);
       const publication = item.published_revision == null ? '当前未发布' : `已发布版本 ${item.published_revision}`;
       throw new Error(`另一端更新了这条回复。当前草稿第 ${item.draft_revision} 版，${publication}。本次输入已保留。服务器问题为「${item.question}」，答复为「${item.answer}」。请核对后再操作。`);
     }
@@ -332,6 +363,7 @@ export async function renderSettings(container, api, user) {
         method: 'POST', headers: { 'If-Match': draftTag, 'Idempotency-Key': publicationKeys.get(fingerprint) },
       });
       publicationKeys.delete(fingerprint);
+      readiness.load(response.data.room_id);
       await applyChange(response, action === 'publish' ? '回复已发布，之后生成的回复会使用此版本。' : '已撤回发布。草稿和当前输入已保留。');
     }
 
@@ -353,7 +385,7 @@ export async function renderSettings(container, api, user) {
     drawPublished();
   }
 
-  chooseRoom.addEventListener('change', () => loadFaq());
+  chooseRoom.addEventListener('change', () => { loadFaq(); readiness.load(); });
   updateVersion();
   refreshRoomControls();
   refreshVoiceControl();
@@ -371,6 +403,6 @@ export async function renderSettings(container, api, user) {
   const deviceStatus = deviceStatusPanel(api, { manage: true });
   container.replaceChildren(heading('直播配置', `${user.workspace_name || '商户工作区'} · Web 和 Android 共享已保存的配置`), version, settingsError,
     el('div', { class: 'settings-grid' }, el('div', { class: 'stack' }, roomPanel, voicePanel, modelPanel, narration.element),
-      el('div', { class: 'stack' }, faqPanel, knowledge.element, deviceStatus.element, devicePanel)));
-  await Promise.all([loadFaq(), knowledge.load(), narration.load(), deviceStatus.load()]);
+      el('div', { class: 'stack' }, faqPanel, readiness.element, knowledge.element, deviceStatus.element, devicePanel)));
+  await Promise.all([loadFaq(), readiness.load(), knowledge.load(), narration.load(), deviceStatus.load()]);
 }

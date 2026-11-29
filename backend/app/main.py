@@ -8,6 +8,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 
 from .accounts import bootstrap_admin, router as account_router
+from .audio_readiness import router as audio_readiness_router
 from .config import Settings
 from .contracts import ApiError, register_contracts, success
 from .db import create_engine_for
@@ -66,6 +67,7 @@ def create_app(settings: Settings | None = None, runtime_router=None) -> FastAPI
 
     app.include_router(account_router, prefix=PREFIX)
     app.include_router(merchant_router, prefix=PREFIX)
+    app.include_router(audio_readiness_router, prefix=PREFIX)
     app.include_router(knowledge_router, prefix=PREFIX)
     app.include_router(narration_router, prefix=PREFIX)
     if runtime_router is not None:
