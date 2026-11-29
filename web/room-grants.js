@@ -92,6 +92,7 @@ export function roomGrantsPanel(api, accountPath, refreshAudit) {
     const isRestore = action === 'restore';
     const isRevoke = action === 'revoke';
     let current = initial;
+    let editableVersion = initial;
     let blocked = false;
     let fingerprint, key;
     const room = el('input', { name: 'room_key', required: true, maxlength: '80', autocomplete: 'off', pattern: String.raw`[A-Za-z0-9_\-][A-Za-z0-9_.\-]{0,79}` });
@@ -133,6 +134,12 @@ export function roomGrantsPanel(api, accountPath, refreshAudit) {
       if (!isOpen()) return;
       if (isCreate && room.value.trim() !== roomKey) throw new Error('直播间标识已修改，请重新读取当前版本。');
       current = data.items.find((grant) => grant.room_key === roomKey) || null;
+      if (action === 'edit' && current && current.status !== 'revoked') {
+        if (valid.value === validityDay(editableVersion.valid_until)) valid.value = validityDay(current.valid_until);
+        if (playback.checked === editableVersion.allow_playback) playback.checked = current.allow_playback;
+        if (model.checked === editableVersion.allow_model) model.checked = current.allow_model;
+        editableVersion = current;
+      }
       blocked = isCreate ? Boolean(current) : !current?.etag || (isRestore ? current.status !== 'revoked' : current.status === 'revoked');
       submit.disabled = blocked;
       fingerprint = undefined;
