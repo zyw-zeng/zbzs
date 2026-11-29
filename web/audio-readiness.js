@@ -9,6 +9,7 @@ const unavailable = {
 const contentNames = { faq: '常用回复', narration: '讲解短句' };
 const resultCounts = ['pending', 'stored', 'cached', 'stale', 'failed'];
 const preparationWaitDeadlineMs = 40_000;
+const readinessReadDeadlineMs = 15_000;
 const attemptsByAccount = new WeakMap();
 
 function preparedCount(group, name, unit) {
@@ -182,8 +183,9 @@ export function audioReadinessPanel(api, getRoom, refreshScope, signal, getSetti
     invalidateDialog?.();
     refresh.disabled = true;
     body.replaceChildren(empty('正在读取音频准备状态…'));
+    const readSignal = AbortSignal.any([signal, AbortSignal.timeout(readinessReadDeadlineMs)]);
     try {
-      if (refreshSavedScope) await refreshScope(isCurrent);
+      if (refreshSavedScope) await refreshScope(isCurrent, readSignal);
       if (!isCurrent()) return;
       const room = getRoom();
       if (!room) {
@@ -191,7 +193,7 @@ export function audioReadinessPanel(api, getRoom, refreshScope, signal, getSetti
         return;
       }
       body.replaceChildren(empty(`正在读取「${room.label || room.room_key}」的音频准备状态…`));
-      const { data } = await api(`/rooms/${encodeURIComponent(room.id)}/audio-readiness`);
+      const { data } = await api(`/rooms/${encodeURIComponent(room.id)}/audio-readiness`, { signal: readSignal });
       if (!isCurrent() || getRoom()?.id !== room.id) return;
       if (data?.room_id !== room.id || (data.status !== 'available' && !Object.hasOwn(unavailable, data.status))) {
         throw new Error('Unexpected audio readiness response');
@@ -223,7 +225,8 @@ export function audioReadinessPanel(api, getRoom, refreshScope, signal, getSetti
       }
     } catch (error) {
       if (isCurrent() && error.name !== 'AbortError') {
-        body.replaceChildren(notice('暂时无法读取音频准备状态，请刷新重试。', 'inline-error'));
+        const feedback = error.name === 'TimeoutError' ? '读取音频准备状态超时，请刷新重试。' : '暂时无法读取音频准备状态，请刷新重试。';
+        body.replaceChildren(notice(feedback, 'inline-error'));
       }
     } finally {
       if (isCurrent()) refresh.disabled = false;

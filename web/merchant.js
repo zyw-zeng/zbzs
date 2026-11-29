@@ -276,15 +276,15 @@ export async function renderSettings(container, api, user, signal, { faqId, audi
         (!chooseRoom.value && previous.default_room_id !== settings.default_room_id))) readiness.load();
   }
 
-  async function refreshReadinessScope(isCurrent) {
+  async function refreshReadinessScope(isCurrent, readSignal) {
     if (chooseRoom.value || roomRequest) return;
     const revision = roomRevision;
-    const latest = await api('/settings');
+    const latest = await api('/settings', { signal: readSignal });
     const stillRelevant = () => isCurrent() && !chooseRoom.value && revision === roomRevision && latest.data.revision >= settings.revision;
     if (!stillRelevant()) return;
     const roomId = latest.data.default_room_id;
     if (roomId && !rooms.some((room) => room.id === roomId)) {
-      const currentRooms = await readBoundRooms(api, signal);
+      const currentRooms = await readBoundRooms(api, readSignal);
       if (!stillRelevant()) return;
       applyRoomScope(currentRooms, latest);
       loadRoomPanels();
