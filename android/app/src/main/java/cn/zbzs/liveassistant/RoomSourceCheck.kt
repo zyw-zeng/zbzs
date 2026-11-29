@@ -1,6 +1,26 @@
 package cn.zbzs.liveassistant
 
+import okhttp3.Call
+import okhttp3.Request
+
 internal const val ROOM_SOURCE_CHECK_SECONDS = 10
+
+internal class RoomSourceCheckCancellation(private val transport: Call.Factory) : Call.Factory {
+    @Volatile private var cancelled = false
+    @Volatile private var activeCall: Call? = null
+
+    fun canSend(): Boolean = !cancelled
+
+    override fun newCall(request: Request): Call = transport.newCall(request).also { call ->
+        activeCall = call
+        if (cancelled) call.cancel()
+    }
+
+    fun cancel() {
+        cancelled = true
+        activeCall?.cancel()
+    }
+}
 
 internal data class SourceCheckObservation(val receivedAt: String, val sourceAt: String?, val fresh: Boolean)
 

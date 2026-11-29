@@ -5,6 +5,7 @@ import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import okhttp3.Call
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
@@ -211,9 +212,11 @@ internal class LiveApi(context: Context) {
              canSend: (() -> Boolean)? = null): ApiReply =
         authenticatedCall(method, path, body, etag, idempotencyKey, expectedScope, canSend = canSend).first
 
-    fun checkRoomSource(roomId: String, scope: LoginScope): ApiReply = authenticatedCall(
+    fun newRoomSourceCheck() = RoomSourceCheckCancellation(sourceCheckClient)
+
+    fun checkRoomSource(roomId: String, scope: LoginScope, cancellation: RoomSourceCheckCancellation): ApiReply = authenticatedCall(
         "POST", "rooms/${URLEncoder.encode(roomId, "UTF-8")}/source-check", json(),
-        expectedScope = scope, transport = sourceCheckClient,
+        expectedScope = scope, transport = cancellation, canSend = cancellation::canSend,
     ).first
 
     fun checkForegroundLogin(scope: LoginScope, canSend: () -> Boolean): JSONObject? =
@@ -221,7 +224,7 @@ internal class LiveApi(context: Context) {
 
     private fun authenticatedCall(method: String, path: String, body: JSONObject? = null, etag: String? = null,
                                   idempotencyKey: String? = null, expectedScope: LoginScope? = null,
-                                  transport: OkHttpClient = client, canSend: (() -> Boolean)? = null): Pair<ApiReply, LoginScope> {
+                                  transport: Call.Factory = client, canSend: (() -> Boolean)? = null): Pair<ApiReply, LoginScope> {
         fun checkVisibility() {
             if (canSend?.invoke() == false) throw IOException("页面已离开")
         }
@@ -344,7 +347,7 @@ internal class LiveApi(context: Context) {
 
     private fun execute(server: String, method: String, path: String, body: JSONObject?,
                         bearer: String = "", etag: String? = null, key: String? = null,
-                        transport: OkHttpClient = client, oneShot: Boolean = false): ApiReply {
+                        transport: Call.Factory = client, oneShot: Boolean = false): ApiReply {
         val builder = Request.Builder().url(url(server, path)).header("Accept", "application/json")
         if (bearer.isNotEmpty()) builder.header("Authorization", "Bearer $bearer")
         if (etag != null) builder.header("If-Match", etag)

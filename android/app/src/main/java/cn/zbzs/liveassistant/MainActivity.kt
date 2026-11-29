@@ -320,7 +320,7 @@ class MainActivity : Activity() {
         jobs.shutdown()
         commentJobs.shutdownNow()
         sharedContentJobs.shutdownNow()
-        sourceCheckJobs.shutdownNow()
+        sourceCheckJobs.shutdown()
         super.onDestroy()
     }
 
@@ -2961,7 +2961,7 @@ class MainActivity : Activity() {
 
         fun sourceCheckIsCurrent() = isCurrent() && stopVersion == PlaybackStatus.stopVersion.get()
 
-        var sourceRequest: Future<*>? = null
+        var sourceRequest: Pair<RoomSourceCheckCancellation, Future<*>>? = null
         sourceButton.setOnClickListener {
             if (!sourceCheckIsCurrent()) {
                 dialog.dismiss()
@@ -2971,9 +2971,11 @@ class MainActivity : Activity() {
             sourceButton.isEnabled = false
             sourceResult.removeAllViews()
             sourceResult.description("正在探测直播间，连接后观察最多 $ROOM_SOURCE_CHECK_SECONDS 秒…")
-            sourceRequest = sourceCheckJobs.submit {
-                val result = runCatching { api.checkRoomSource(target.roomId, scope).data }
+            val cancellation = api.newRoomSourceCheck()
+            sourceRequest = cancellation to sourceCheckJobs.submit {
+                val result = runCatching { api.checkRoomSource(target.roomId, scope, cancellation).data }
                 main.post {
+                    if (sourceRequest?.first !== cancellation) return@post
                     val error = result.exceptionOrNull() as? ApiError
                     if (showingCurrentTarget() && stopVersion == PlaybackStatus.stopVersion.get() &&
                         (sameAccount() || api.user == null) && error != null &&
@@ -3012,7 +3014,11 @@ class MainActivity : Activity() {
 
         dialog.setOnDismissListener {
             open.set(false)
-            sourceRequest?.cancel(true)
+            sourceRequest?.let { (cancellation, job) ->
+                cancellation.cancel()
+                job.cancel(false)
+            }
+            sourceRequest = null
             if (startReadinessDialog === dialog) startReadinessDialog = null
         }
         dialog.setOnShowListener {
