@@ -110,6 +110,7 @@ export function knowledgePanel(api, getRooms, getDefaultRoom) {
     let busy = false;
 
     function syncStatus() {
+      if (item?.room_id) room.value = item.room_id;
       room.disabled = Boolean(item);
       publish.hidden = !item;
       withdraw.hidden = item?.published_revision == null;
@@ -147,6 +148,7 @@ export function knowledgePanel(api, getRooms, getDefaultRoom) {
     async function act(control, execute) {
       if (busy) return;
       busy = true;
+      room.disabled = true;
       for (const action of [save, publish, withdraw]) {
         if (action !== control) action.disabled = true;
       }
