@@ -11,14 +11,16 @@ function submitButton(label, danger = false) {
   return el('button', { type: 'submit', class: `btn ${danger ? 'btn-danger' : 'btn-primary'}` }, label);
 }
 
-function secretDialog(title, account, detailHref) {
+function secretDialog(title, account, { detailHref, reset = false } = {}) {
   const password = account.initial_password;
   const identity = facts([['登录账号', account.username], ['商户名称', account.workspace_name]]);
   const detail = detailHref && el('a', { href: detailHref, class: 'btn' }, '查看账号详情');
   const done = button('完成', closeDialog, 'btn-primary');
   if (!password) {
-    showDialog(title, el('div', { class: 'stack' }, identity,
-      notice('服务端已确认操作完成。初始密码仅随首次成功响应返回。需要新密码时，请在账号详情重置。'),
+    const confirmation = reset
+      ? '服务端已确认密码重置。新密码仅随首次成功响应返回。如需重新签发，请返回账号详情发起新的重置。'
+      : '服务端已确认操作完成。初始密码仅随首次成功响应返回。需要新密码时，请在账号详情重置。';
+    showDialog(title, el('div', { class: 'stack' }, identity, notice(confirmation),
       el('div', { class: 'actions' }, detail, done)));
     return;
   }
@@ -29,6 +31,42 @@ function secretDialog(title, account, detailHref) {
       try { await navigator.clipboard.writeText(secret.textContent); feedback.textContent = '已复制'; }
       catch { feedback.textContent = '请选中密码后手动复制。'; }
     }), detail, done, feedback)));
+}
+
+function guardAdminDialog(form, isBusy, routeSignal) {
+  const dialog = form.closest('dialog');
+  const dismiss = dialog.querySelector('#dialog-close');
+  const lifetime = new AbortController();
+  const attached = () => !lifetime.signal.aborted && !routeSignal?.aborted && dialog.open && form.isConnected;
+
+  function preventCancel(event) {
+    if (attached() && isBusy()) event.preventDefault();
+  }
+
+  function dispose() {
+    if (!dialog.open || form.isConnected) dismiss.disabled = false;
+    dialog.removeEventListener('cancel', preventCancel);
+    dialog.removeEventListener('close', closed);
+    routeSignal?.removeEventListener('abort', dispose);
+    lifetime.abort();
+  }
+
+  function closed() {
+    if (!attached()) dispose();
+  }
+
+  dialog.addEventListener('cancel', preventCancel);
+  dialog.addEventListener('close', closed);
+  routeSignal?.addEventListener('abort', dispose, { once: true });
+  return {
+    attached, dispose,
+    blockDismiss: (blocked) => { dismiss.disabled = blocked; },
+    requestSignal: () => AbortSignal.any([lifetime.signal, AbortSignal.timeout(15_000)]),
+  };
+}
+
+function adminResultUncertain(failure) {
+  return !Number.isInteger(failure.status) || failure.status >= 500 || failure.status === 408;
 }
 
 function showCreate(api, { refresh, accountHref, signal }) {
@@ -44,37 +82,18 @@ function showCreate(api, { refresh, accountHref, signal }) {
   let busy = false;
   let uncertain = false;
   showDialog('创建用户', form);
-  const dialog = form.closest('dialog');
-  const dismiss = dialog.querySelector('#dialog-close');
-  const attached = () => !signal.aborted && dialog.open && form.isConnected;
+  const guard = guardAdminDialog(form, () => busy, signal);
 
   function updateControls() {
     for (const input of [username, workspace, valid]) input.disabled = busy || uncertain;
-    submit.disabled = dismiss.disabled = busy;
+    submit.disabled = busy;
+    guard.blockDismiss(busy);
     submit.textContent = uncertain ? (busy ? '正在确认…' : '确认开户结果') : (busy ? '正在创建…' : '创建用户');
   }
 
-  function preventCancel(event) {
-    if (busy && attached()) event.preventDefault();
-  }
-
-  function dispose() {
-    dismiss.disabled = false;
-    dialog.removeEventListener('cancel', preventCancel);
-    dialog.removeEventListener('close', closed);
-    signal.removeEventListener('abort', dispose);
-  }
-
-  function closed() {
-    if (!attached()) dispose();
-  }
-
-  dialog.addEventListener('cancel', preventCancel);
-  dialog.addEventListener('close', closed);
-  signal.addEventListener('abort', dispose, { once: true });
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
-    if (busy || !attached()) return;
+    if (busy || !guard.attached()) return;
     const body = uncertain ? attempt.body : {
       username: username.value.trim(), workspace_name: workspace.value.trim(), valid_until: valid.value,
     };
@@ -83,27 +102,27 @@ function showCreate(api, { refresh, accountHref, signal }) {
     busy = true;
     error.hidden = true;
     updateControls();
-    const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
+    const requestSignal = guard.requestSignal();
     try {
       const { data } = await api('/admin/users', { method: 'POST', body, signal: requestSignal,
         headers: { 'Idempotency-Key': attempt.key } });
       requestSignal.throwIfAborted();
-      if (!attached()) return;
+      if (!guard.attached()) return;
       if (!data?.id || !data.username) throw new Error('开户回执缺少账号信息。');
-      dispose();
-      secretDialog('账号已创建', data, accountHref(data.id));
+      guard.dispose();
+      secretDialog('账号已创建', data, { detailHref: accountHref(data.id) });
       await refresh();
     } catch (errorValue) {
-      if (!attached()) return;
+      if (!guard.attached()) return;
       const failure = requestSignal.reason ?? errorValue;
-      uncertain = !Number.isInteger(failure.status) || failure.status >= 500 || failure.status === 408;
+      uncertain = adminResultUncertain(failure);
       error.textContent = uncertain
         ? '暂未确认是否成功开户。可用原资料确认开户结果。若关闭，请先在用户管理中按登录账号查找。'
         : message(failure);
       error.hidden = false;
     } finally {
       busy = false;
-      if (attached()) updateControls();
+      if (guard.attached()) updateControls();
     }
   });
 }
@@ -229,6 +248,7 @@ const auditLabels = {
   merchant_revoke_installation: '停用 Android 设备',
   session_device_transferred: '同场更换 Android 设备',
 };
+const passwordResetsByAdmin = new WeakMap();
 
 function auditDetail(event) {
   const changes = event.changes || {};
@@ -242,13 +262,15 @@ function auditDetail(event) {
   return [...notes, event.reason].filter(Boolean).join(' · ') || null;
 }
 
-export async function renderUser(container, api, id, routeSearch) {
+export async function renderUser(container, api, id, routeSearch, administrator, signal) {
   const path = `/admin/users/${encodeURIComponent(id)}`;
   const returnHref = `#/admin/users${query(userListFilters(routeSearch))}`;
   const result = await api(path);
   let account = result.data;
   let auditRows = [];
   let auditSequence = 0;
+  const pendingPasswordResets = passwordResetsByAdmin.get(administrator) ?? new Map();
+  passwordResetsByAdmin.set(administrator, pendingPasswordResets);
   const audit = el('div');
   const activity = el('div', { class: 'surface-body' });
   const accountArea = el('div', { class: 'stack' });
@@ -306,9 +328,75 @@ export async function renderUser(container, api, id, routeSearch) {
     showDialog('修改商户有效期', form);
   }
 
+  function resetPassword() {
+    const reason = el('textarea', { required: true, maxlength: '250', rows: '3' });
+    let attempt = pendingPasswordResets.get(id);
+    let verifying = Boolean(attempt);
+    reason.value = attempt?.reason ?? '';
+    const submit = submitButton('确认重置密码');
+    const error = errorArea();
+    const uncertainText = '暂未确认密码是否已重置。本次登录期间，可在此账号详情按原原因确认重置结果。';
+    const form = el('form', { class: 'form' }, notice('旧密码和现有会话将失效，新密码只展示一次。'), field('操作原因', reason), error, submit);
+    let busy = false;
+    showDialog('重置密码', form);
+    const guard = guardAdminDialog(form, () => busy, signal);
+
+    function updateControls() {
+      reason.disabled = busy || verifying;
+      submit.disabled = busy;
+      guard.blockDismiss(busy);
+      submit.textContent = verifying ? (busy ? '正在确认…' : '确认重置结果') : (busy ? '正在重置…' : '确认重置密码');
+    }
+
+    function showFailure(text) {
+      error.textContent = text;
+      error.hidden = false;
+    }
+
+    if (verifying) showFailure(uncertainText);
+    updateControls();
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      if (busy || !guard.attached()) return;
+      const text = reason.value.trim();
+      if (!attempt && !text) { showFailure('请填写操作原因。'); return; }
+      attempt ??= { reason: text, key: idempotencyKey() };
+      pendingPasswordResets.set(id, attempt);
+      busy = true;
+      error.hidden = true;
+      updateControls();
+      const requestSignal = guard.requestSignal();
+      try {
+        const { data } = await api(`${path}/reset-password`, { method: 'POST', body: { reason: attempt.reason }, signal: requestSignal,
+          headers: { 'Idempotency-Key': attempt.key } });
+        requestSignal.throwIfAborted();
+        if (!guard.attached()) return;
+        if (data?.id !== id || !data.username) throw new Error('重置回执缺少匹配的账号信息。');
+        pendingPasswordResets.delete(id);
+        guard.dispose();
+        secretDialog('密码已重置', data, { reset: true });
+        await reloadAccount();
+      } catch (errorValue) {
+        if (!guard.attached()) return;
+        const failure = requestSignal.reason ?? errorValue;
+        verifying = adminResultUncertain(failure);
+        if (verifying) {
+          showFailure(uncertainText);
+        } else {
+          pendingPasswordResets.delete(id);
+          attempt = undefined;
+          showFailure(message(failure));
+        }
+      } finally {
+        busy = false;
+        if (guard.attached()) updateControls();
+      }
+    });
+  }
+
   function changeState(action) {
-    const actionLabels = { disable: '停用账号', reactivate: '恢复账号', 'reset-password': '重置密码' };
-    const explanations = { disable: '商户的登录会话和正在运行的助播将失效。', reactivate: '在有效期内，商户可重新登录并确认开启助播。', 'reset-password': '旧密码和现有会话将失效，新密码只展示一次。' };
+    const actionLabels = { disable: '停用账号', reactivate: '恢复账号' };
+    const explanations = { disable: '商户的登录会话和正在运行的助播将失效。', reactivate: '在有效期内，商户可重新登录并确认开启助播。' };
     const label = actionLabels[action];
     const reason = el('textarea', { required: true, maxlength: '250', rows: '3' });
     const submit = submitButton(`确认${label}`, action === 'disable');
@@ -321,10 +409,9 @@ export async function renderUser(container, api, id, routeSearch) {
         const text = reason.value.trim();
         if (!text) throw new Error('请填写操作原因。');
         if (text !== priorReason) { priorReason = text; key = idempotencyKey(); }
-        const { data } = await api(`${path}/${action}`, { method: 'POST', body: { reason: text }, headers: { 'Idempotency-Key': key } });
+        await api(`${path}/${action}`, { method: 'POST', body: { reason: text }, headers: { 'Idempotency-Key': key } });
         if (!form.closest('dialog')?.open) return;
-        if (action === 'reset-password') secretDialog('密码已重置', data);
-        else closeDialog();
+        closeDialog();
         await reloadAccount();
       });
     });
@@ -338,7 +425,7 @@ export async function renderUser(container, api, id, routeSearch) {
         ['登录账号', account.username], ['账号状态', pill(account.status)], ['服务有效期', validityDay(account.valid_until) || '—'], ['最近活动', datetime(account.last_activity_at)],
       ]), el('div', { class: 'actions' }, button('修改有效期', changeExpiry),
         button(isDisabled ? '恢复账号' : '停用账号', () => changeState(isDisabled ? 'reactivate' : 'disable'), isDisabled ? '' : 'btn-danger'),
-        button('重置密码', () => changeState('reset-password')),
+        button('重置密码', resetPassword),
         el('a', { class: 'btn', href: `#/admin/analytics?${new URLSearchParams({ user_id: id })}` }, '查看数据分析')))));
   }
   drawAccount();
