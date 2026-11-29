@@ -140,7 +140,7 @@ internal class PlaybackService : Service() {
         AppState.initialize(this)
         audio = UsbAudio(this)
         notificationManager.createNotificationChannel(
-            NotificationChannel(NOTIFICATION_CHANNEL, "直播送音", NotificationManager.IMPORTANCE_LOW))
+            NotificationChannel(PLAYBACK_NOTIFICATION_CHANNEL, "直播送音", NotificationManager.IMPORTANCE_LOW))
         observer = audio.observe {
             if (runningService !== this) return@observe
             if (PlaybackStatus.armed && !VerifiedRoute.matches(audio.route())) {
@@ -689,7 +689,7 @@ internal class PlaybackService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val stop = PendingIntent.getService(this, 1, Intent(this, PlaybackService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        return Notification.Builder(this, NOTIFICATION_CHANNEL)
+        return Notification.Builder(this, PLAYBACK_NOTIFICATION_CHANNEL)
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setContentTitle("直播助手")
             .setContentText(content.summary)
@@ -713,7 +713,6 @@ internal class PlaybackService : Service() {
     companion object {
         private const val ACTION_STOP = "cn.zbzs.liveassistant.LOCAL_STOP"
         private const val EXTRA_START_TICKET = "start_ticket"
-        private const val NOTIFICATION_CHANNEL = "usb_playback"
         private const val NOTIFICATION_ID = 11
         private val startup = DeviceServiceStartup<LoginScope>()
         private var runningService: PlaybackService? = null

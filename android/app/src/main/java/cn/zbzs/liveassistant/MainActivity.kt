@@ -3,6 +3,7 @@ package cn.zbzs.liveassistant
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.NotificationManager
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -19,6 +20,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
 import android.text.TextUtils
@@ -1489,6 +1491,9 @@ class MainActivity : Activity() {
                 }
             }
             val stop = action("停止测试", false, alwaysEnabled = true) { stopDeviceChannelAndTests() }
+            val refreshNotifications = if (loggedIn) bindPlaybackNotificationAccess {
+                loggedIn && currentPage == "设备" && foregroundAuth.foregroundVisit != null
+            } else null
             refreshDeviceActions = { verified ->
                 val channelOpen = deviceChannelOpen()
                 val recovery = step(channelOpen, verified)
@@ -1502,8 +1507,58 @@ class MainActivity : Activity() {
                 trial.visibility = if (channelOpen) View.GONE else View.VISIBLE
                 stop.visibility = if (recovery == UsbRecoveryStep.CLOSE_CHANNEL) View.GONE else View.VISIBLE
                 stop.text = if (channelOpen) "关闭设备通道" else "停止测试"
+                refreshNotifications?.invoke()
             }
         }
+    }
+
+    private fun currentPlaybackNotificationAccess(): PlaybackNotificationAccess {
+        val manager = getSystemService(NotificationManager::class.java)
+        val permissionGranted = Build.VERSION.SDK_INT < 33 ||
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        val channelEnabled = manager.getNotificationChannel(PLAYBACK_NOTIFICATION_CHANNEL)?.let {
+            it.importance != NotificationManager.IMPORTANCE_NONE
+        }
+        return playbackNotificationAccess(permissionGranted, manager.areNotificationsEnabled(), channelEnabled)
+    }
+
+    private fun LinearLayout.bindPlaybackNotificationAccess(isCurrent: () -> Boolean): () -> Unit {
+        val status = description("").apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+        val settings = action("打开系统通知设置", false, alwaysEnabled = true) {
+            if (isCurrent()) openPlaybackNotificationSettings()
+        }
+        return {
+            val state = currentPlaybackNotificationAccess()
+            val label = "通知栏急停 · ${state.label}\n$PLAYBACK_NOTIFICATION_FALLBACK"
+            if (status.text != label) status.text = label
+            settings.visibility = if (state.offersSettings) View.VISIBLE else View.GONE
+        }
+    }
+
+    private fun openPlaybackNotificationSettings() {
+        val access = currentPlaybackNotificationAccess()
+        if (!access.offersSettings) return
+        val screens = buildList {
+            if (access == PlaybackNotificationAccess.CHANNEL_DISABLED) {
+                add(Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                    .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                    .putExtra(Settings.EXTRA_CHANNEL_ID, PLAYBACK_NOTIFICATION_CHANNEL))
+            }
+            add(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
+            add(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
+        }
+        for (screen in screens) {
+            try {
+                startActivity(screen)
+                startReadinessDialog?.dismiss()
+                return
+            } catch (_: ActivityNotFoundException) {
+                continue
+            } catch (_: SecurityException) {
+                continue
+            }
+        }
+        Toast.makeText(this, "暂时无法打开系统通知设置。", Toast.LENGTH_SHORT).show()
     }
 
     private fun deviceChannelOpen(): Boolean = PlaybackService.channelOpenOrStarting() ||
@@ -2723,6 +2778,7 @@ class MainActivity : Activity() {
             if (target.attended) {
                 local.description(if (verifiedUsb()) "USB 回送 · 已通过" else "USB 回送 · 请在设备页完成麦克风回送测试。")
                 local.description(if (PlaybackStatus.connected) "设备通道 · 已连接" else "设备通道 · 请在设备页连接。")
+                local.bindPlaybackNotificationAccess(::isCurrent).invoke()
             } else local.description("影子观察无需 USB 回送或设备通道。")
         }
 

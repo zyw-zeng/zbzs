@@ -1,6 +1,21 @@
 package cn.zbzs.liveassistant
 
 fun main() {
+    fun access(permission: Boolean, app: Boolean, channel: Boolean?) =
+        playbackNotificationAccess(permissionGranted = permission, appEnabled = app, channelEnabled = channel)
+    check(access(false, true, true) == PlaybackNotificationAccess.PERMISSION_DENIED)
+    check(access(false, false, null) == PlaybackNotificationAccess.PERMISSION_DENIED)
+    check(access(true, false, true) == PlaybackNotificationAccess.APP_DISABLED)
+    check(access(true, true, false) == PlaybackNotificationAccess.CHANNEL_DISABLED)
+    check(access(true, true, null) == PlaybackNotificationAccess.CHANNEL_PENDING)
+    check(access(true, true, true) == PlaybackNotificationAccess.SETTINGS_ENABLED)
+    check(PlaybackNotificationAccess.entries.filter { it.offersSettings } == listOf(
+        PlaybackNotificationAccess.PERMISSION_DENIED, PlaybackNotificationAccess.APP_DISABLED,
+        PlaybackNotificationAccess.CHANNEL_DISABLED))
+    check(PlaybackNotificationAccess.SETTINGS_ENABLED.label.contains("系统设置"))
+    check("本机急停" in PLAYBACK_NOTIFICATION_FALLBACK)
+    check(PLAYBACK_NOTIFICATION_CHANNEL == "usb_playback")
+
     val connecting = playbackNotificationContent(connected = false, usbReady = false, armed = false, leaseReady = false)
     check("连接" in connecting.summary)
     val usb = playbackNotificationContent(connected = true, usbReady = false, armed = false, leaseReady = false)

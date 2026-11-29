@@ -1,5 +1,25 @@
 package cn.zbzs.liveassistant
 
+internal const val PLAYBACK_NOTIFICATION_CHANNEL = "usb_playback"
+internal const val PLAYBACK_NOTIFICATION_FALLBACK = "也可在直播页使用「本机急停」。"
+
+internal enum class PlaybackNotificationAccess(val label: String, val offersSettings: Boolean = false) {
+    PERMISSION_DENIED("通知权限未授权", true),
+    APP_DISABLED("应用通知已关闭", true),
+    CHANNEL_DISABLED("「直播送音」通知类别已关闭", true),
+    CHANNEL_PENDING("首次连接设备通道后再核对"),
+    SETTINGS_ENABLED("系统设置允许通知"),
+}
+
+internal fun playbackNotificationAccess(permissionGranted: Boolean, appEnabled: Boolean,
+                                        channelEnabled: Boolean?): PlaybackNotificationAccess = when {
+    !permissionGranted -> PlaybackNotificationAccess.PERMISSION_DENIED
+    !appEnabled -> PlaybackNotificationAccess.APP_DISABLED
+    channelEnabled == false -> PlaybackNotificationAccess.CHANNEL_DISABLED
+    channelEnabled == null -> PlaybackNotificationAccess.CHANNEL_PENDING
+    else -> PlaybackNotificationAccess.SETTINGS_ENABLED
+}
+
 internal data class PlaybackNotice(val summary: String, val detail: String)
 
 internal val PLAYBACK_LINK_LOST = PlaybackNotice("设备通道已断开 · 已停声",
