@@ -37,3 +37,7 @@ docker compose --env-file .\backend\.env -f .\deploy\douyinlive.compose.yaml ps
 | `unsupported_capabilities` | 核对评论类型、标准 WebSocket 路径和 Bearer 认证配置 |
 
 通过后按[项目运行手册](../README.md#部署真实房间试点)迁移并启动后端，再核对[已授权房间的评论](field-acceptance.zh-CN.md#1-核对评论源)。
+
+## 本机发布包检查记录
+
+Windows x64 临时实例使用官方 `v2.3.2` ZIP，SHA-256 与发布页一致。可执行文件报告提交 `3b0c44876c2a`。`/health` 返回 200，匿名访问能力接口返回 401，项目 `check --probe-source` 使用正确密钥时返回 `ready`，更换为错误密钥时返回 `credentials_rejected`。检查使用临时空闲端口，并于结束时回收验证进程。真实房间的评论、时间字段和观众端听音按现场流程验证。[官方发布包与校验值](https://github.com/jwwsjlm/douyinLive/releases/expanded_assets/v2.3.2)
