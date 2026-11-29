@@ -5,7 +5,7 @@ import pytest
 from sqlalchemy import select
 
 from app import worker
-from app.db import utc_now
+from app.db import iso, utc_now
 from app.runtime_models import LiveIncident, LiveSession, PlaybackReceipt, PlaybackTask
 from test_operations import admin_token
 from test_runtime import PREFIX, data, send
@@ -126,6 +126,7 @@ def test_device_focus_stop_revokes_playback_and_requires_explicit_resume(real_so
         assert send(client, "GET", media, device).status_code == 404
         assert not worker.maintain_source(sessions, original, PLATFORM_SESSION_ID)
 
+        expected_terminal = None
         with sessions() as db:
             stopped = db.get(PlaybackTask, first.task_id)
             protected = db.get(PlaybackTask, waiting.task_id)
@@ -136,7 +137,15 @@ def test_device_focus_stop_revokes_playback_and_requires_explicit_resume(real_so
                 assert receipt is None
             else:
                 assert receipt is not None and receipt.status == "stopped" and receipt.ack_seq == sequence + 1
-        operations = data(send(client, "GET", "/admin/operations", admin_token(client)))
+                expected_terminal = {"status": "stopped", "received_at": iso(receipt.received_at), "error_code": reason}
+        listener_path = f"/reports/sessions/{scene_id}/listener-checks"
+        item, = data(send(client, "GET", f"{listener_path}?task_id={first.task_id}", android))["items"]
+        assert item["device_terminal_receipt"] == expected_terminal
+        admin = admin_token(client)
+        evidence_path = f"/admin/analytics/sessions/{scene_id}/tasks/{first.task_id}/evidence"
+        assert data(send(client, "GET", evidence_path, admin))["device"]["terminal_receipt"] == expected_terminal
+
+        operations = data(send(client, "GET", "/admin/operations", admin))
         assert operations["summary"]["device_faults"] == 1
         current, = [row for row in operations["sessions"] if row["id"] == scene_id]
         assert current["status_reason_code"] == current["last_fault_code"] == reason
@@ -172,3 +181,17 @@ def test_device_focus_stop_revokes_playback_and_requires_explicit_resume(real_so
         with sessions() as db:
             assert db.get(LiveSession, scene_id).status == "active"
             assert db.scalars(select(LiveIncident.code).where(LiveIncident.session_id == scene_id)).all() == [reason]
+
+        error_code = {"playing": "device_busy", "accepted": "private diagnostic text", "expired": {"raw": "omit"}}[progress]
+        failed = playback_ack(next_play, 1, "failed", error_code)
+        stream.send_json(failed)
+        assert device_heartbeat(stream)["type"] == "lease"
+        expected_code = "device_busy" if progress == "playing" else None
+        with sessions() as db:
+            failure = db.get(PlaybackReceipt, failed["event_id"])
+            failed_at = iso(failure.received_at)
+            assert failure.status == "failed" and failure.error_code == expected_code
+        item, = data(send(client, "GET", f"{listener_path}?task_id={current_reply.task_id}", android))["items"]
+        assert item["status"] == "failed" and item["device_terminal_receipt"] == {
+            "status": "failed", "received_at": failed_at, "error_code": expected_code,
+        }

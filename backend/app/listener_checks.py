@@ -12,7 +12,7 @@ from .db import as_utc, get_db, get_read_snapshot, iso, new_id, utc_now
 from .listener_check_models import ListenerCheck
 from .mutations import idempotent
 from .playback_latency import MILLISECOND, valid_playing_receipt
-from .runtime_contracts import RECEIPT_STATUSES
+from .runtime_contracts import RECEIPT_STATUSES, TERMINAL_RECEIPT_STATUSES, safe_receipt_error_code
 from .runtime_models import CommentEvent, LiveSession, PlaybackReceipt, PlaybackTask
 from .security import Principal, get_principal, require_admin, require_merchant
 
@@ -66,13 +66,18 @@ def scoped_scene(db, session_id, workspace_id):
     return scene
 
 
-def first_receipt_time(scene, as_of, statuses, *conditions):
-    return select(func.min(PlaybackReceipt.received_at)).where(
-        PlaybackReceipt.task_id == PlaybackTask.id, PlaybackReceipt.status.in_(statuses),
+def receipt_window(scene, as_of):
+    return and_(
         PlaybackReceipt.device_id == func.coalesce(PlaybackTask.delivery_device_id, scene.device_id),
         PlaybackReceipt.received_at >= func.coalesce(PlaybackTask.dispatched_at, PlaybackTask.created_at),
         PlaybackReceipt.received_at <= as_of,
-        *conditions,
+    )
+
+
+def first_receipt_time(scene, as_of, statuses, *conditions):
+    return select(func.min(PlaybackReceipt.received_at)).where(
+        PlaybackReceipt.task_id == PlaybackTask.id, PlaybackReceipt.status.in_(statuses),
+        receipt_window(scene, as_of), *conditions,
     ).correlate(PlaybackTask, CommentEvent).scalar_subquery()
 
 
@@ -88,6 +93,24 @@ def dispatched_tasks(db, scene, as_of, task_id, limit):
     if task_id is not None:
         query = query.where(PlaybackTask.id == task_id)
     return db.execute(query.order_by(effective_at.desc(), PlaybackTask.id.desc()).limit(limit)).all()
+
+
+def terminal_receipts(db, scene, task_ids, as_of):
+    if not task_ids:
+        return {}
+    ranked = select(
+        PlaybackReceipt.task_id, PlaybackReceipt.status, PlaybackReceipt.received_at, PlaybackReceipt.error_code,
+        func.row_number().over(
+            partition_by=PlaybackReceipt.task_id,
+            order_by=(PlaybackReceipt.received_at, PlaybackReceipt.ack_seq, PlaybackReceipt.event_id),
+        ).label("position"),
+    ).join(PlaybackTask, PlaybackTask.id == PlaybackReceipt.task_id).where(
+        PlaybackTask.session_id == scene.id, PlaybackReceipt.task_id.in_(task_ids),
+        PlaybackReceipt.status.in_(TERMINAL_RECEIPT_STATUSES), receipt_window(scene, as_of),
+    ).subquery()
+    return {row.task_id: {"status": row.status, "received_at": iso(row.received_at),
+                          "error_code": safe_receipt_error_code(row.status, row.error_code)}
+            for row in db.execute(select(ranked).where(ranked.c.position == 1))}
 
 
 def latest_checks(db, task_ids, as_of, *, include_private):
@@ -123,13 +146,16 @@ def listener_report(db, scene, task_id, limit, *, include_private):
     tasks = dispatched_tasks(db, scene, now, task_id, limit)
     if task_id is not None and not tasks:
         raise ApiError(404, "listener_task_not_found", "场次没有这个已派发任务。")
-    checks = latest_checks(db, [task.id for task in tasks], now, include_private=include_private)
+    task_ids = [task.id for task in tasks]
+    checks = latest_checks(db, task_ids, now, include_private=include_private)
+    receipts = terminal_receipts(db, scene, task_ids, now)
     items = []
     for task in tasks:
         latest = checks.get(task.id)
         items.append({
             "task_id": task.id, "kind": task.kind, "status": task.status,
             "dispatched_at": iso(task.dispatched_at), "device_completed_at": iso(task.device_completed_at),
+            "device_terminal_receipt": receipts.get(task.id),
             "check_count": latest.check_count if latest is not None else 0,
             "latest_check": check_view(latest, include_private=include_private) if latest is not None else None,
         })
@@ -169,6 +195,7 @@ def task_evidence(db, scene, task_id):
             latency = (as_utc(facts.playing_at) - as_utc(facts.received_at)) // MILLISECOND
 
     latest = latest_checks(db, [task.id], now, include_private=False).get(task.id)
+    terminal = terminal_receipts(db, scene, [task.id], now).get(task.id)
     return {
         "schema_version": 1, "as_of": iso(now),
         "scene": {"id": scene.id, "source": scene.source, "mode": scene.mode, "status": scene.status,
@@ -179,7 +206,8 @@ def task_evidence(db, scene, task_id):
                  "expires_at": iso(facts.expires_at), "duration_ms": facts.duration_ms},
         "trigger": trigger,
         "device": {"accepted_at": iso(facts.accepted_at), "playing_at": iso(facts.playing_at),
-                   "completed_at": iso(task.device_completed_at), "receive_to_play_ms": latency},
+                   "completed_at": iso(task.device_completed_at), "receive_to_play_ms": latency,
+                   "terminal_receipt": terminal},
         "listener": {"check_count": latest.check_count if latest is not None else 0,
                      "latest_check": check_view(latest, include_id=False) if latest is not None else None},
     }

@@ -227,6 +227,10 @@ worker 通过 `FOR UPDATE SKIP LOCKED` 领取到期前的可执行任务，记�
 
 任务阶段 `queued → generating → ready → dispatched` 持久化。终端状态通过 `playback_receipts` 记录 `accepted`、`playing`、`completed`、`stopped`、`failed`、`expired`。同任务、同设备和同 `ack_seq` 唯一，重复 ACK 返回原结果。序号回退、终态覆盖、设备、场次或代次不符的回执不推进状态。晚到的旧代次回执可留作诊断。接口响应「已受理」表示命令已落库。场次收束时用 `stop_confirmation=device_ack` 或 `lease_expired` 区分终端确认停声与租约到期。
 
+设备终态按实际存入的回执查询。迁移 `0024_playback_receipt_reason` 为回执增加可空 `error_code`，历史记录保留原状态和接收时间。新回执仅保留与状态对应的固定原因码。`stopped` 支持 `stopped`、`locally_disarmed`、`already_started`、`audio_focus_lost`、`audio_focus_unavailable`。`failed` 支持 `device_busy`、`media_or_usb_error`。`expired` 支持 `expired`。其余原因值为空。设备回报的时间由服务端记录为接收时间。
+
+听音列表和脱敏证据在同一场次、任务及原下发设备内查找首条有效终态回执。旧任务缺少下发设备时使用场次设备。时间范围从下发时刻到查询快照，历史任务缺少下发时间时从创建时刻起算。相同接收时间按 `ack_seq` 和回执事件编号排序。列表的 `device_terminal_receipt` 与 v1 证据的 `device.terminal_receipt` 都包含 `{status, received_at, error_code}`，无对应回执时整个字段为空。业务任务状态、独立观众听音与原完成回执统计分别读取。任务被服务端收束时仍可能缺少设备终态回执。
+
 Android 场控和 Web 单场送音链路使用同一 `playback` 快照。快照内 `as_of` 为服务端 UTC 采样时间。仅有效值守场次有当前队列，须通过当前代次、房间播报授权、来源与设备租约以及新鲜的 USB 就绪上报校验。有效时 `available=true`，`pending_tasks` 统计未过期的排队、合成中、就绪任务，含互动回复和讲解。`current_task_status` 为 `dispatched`、`accepted` 或 `playing`，`current_task_kind` 为 `reply` 或 `narration`。`last_receipt_status` 和 `last_receipt_at` 取同场、同代次、同设备的最新有效回执。快照只包含状态与时间。场次暂停、授权失效或设备掉线时 `available=false`，队列及回执字段返回空值或零占位。历史送音时间线仍可查阅。
 
 设备保存任务 ID 及已开始或已完成回执。任务派发前可以重试，派发后只在终端能确认从未开始且任务仍有效时重发同一 ID。播放状态未知时标记异常，避免再次播出。`live_incidents` 记录失联、源异常、租约过期与收束原因。重启时以 PostgreSQL 当前状态和终端记录核对，已中断场次由 Android 手工确认后重新启用新场次。
@@ -371,7 +375,7 @@ Android 直播页使用当前场次查询核对状态。返回前台、切回直
 | --- | --- | --- |
 | 设备 → 服务端 | `hello`、`heartbeat`、`route_status` | 发设备版本、当前路由、最后持久处理的 `seq` 和回执状态。首次或重连先完成 `hello`，再评估是否允许开声。 |
 | 服务端 → 设备 | `sync`、`lease`、`play`、`cancel` | `sync` 返回场次、代次、有效租约和当前序号。`lease` 包含服务端时间和剩余有效时长。`play` 在租约内投递，`cancel` 撤销任务或整个代次。 |
-| 设备 → 服务端 | `playback_ack` | 回传本回执的 `event_id`、任务内递增的 `ack_seq`、`task_id`、`session_id`、`generation`、状态、时间和错误码。`accepted` 表明接单，`playing` 表明开始本机送音，`completed` 表明本机送音完成。 |
+| 设备 → 服务端 | `playback_ack` | 回传本回执的 `event_id`、任务内递增的 `ack_seq`、`task_id`、`session_id`、`generation`、`lease_id`，以及 `payload.status` 和可选的 `payload.error_code`。服务端记录接收时间。`accepted` 表明接单，`playing` 表明开始本机送音，`completed` 表明本机送音完成。 |
 
 派发状态和 `device_commands` 下发记录在同一事务提交。服务端 `seq` 在设备维度持久递增，用于查漏和恢复顺序，由 `sync` 确认最新有效的基线序号和代次。WSS 转发器只投递已提交记录，按原任务 ID 重发。后端记录 `accepted → playing → completed` 或 `expired`、`stopped`、`failed`，重复回执幂等。设备在第一次送 PCM 前持久记录已开始。重连只重投明确未开始且仍有效的任务，开始状态不明时按已开始处理。
 
@@ -513,7 +517,7 @@ P50、P95 采用最近秩法。把有效时延从小到大排序，分别读取�
 | `GET /admin/analytics/{summary,trends,sessions,exceptions}`、`GET /admin/analytics/sessions/{id}` | 管理员使用 `range_days=7` 或 `30` 与可选 `user_id`，获取平台统计、趋势、场次列表、异常明细或单场详情。`summary` 的 `account_status` 包含 `active`、`due_soon`、`expired`、`disabled`，与 `as_of` 取同一时点。管理员用户详情复用按账号筛选的 7 天汇总 |
 | `GET /admin/analytics/dashboard` | 平台管理员读取一致时点的看板，沿用 `user_id`、`range_days`、`limit`。平台总览提交 `overview=true`。用原筛选条件和 `cursor` 读取下一批场次 |
 | `GET /admin/analytics/diagnostic-sessions` | 平台管理员读取观察与未开场记录，可按 `user_id` 和 `range_days` 筛选。返回创建时间、模式、状态原因与评论数量等运营信息 |
-| `GET /admin/analytics/sessions/{id}/listener-checks` | 管理员查看该场已下发任务的设备完成回执及观众听音结论。结果提供观察时间、登记时间和实测延迟等运营字段 |
+| `GET /admin/analytics/sessions/{id}/listener-checks` | 管理员查看该场已下发任务的设备终态回执及观众听音结论。结果提供设备回执的状态、时间和可空原因，以及观察时间、登记时间和实测延迟 |
 | `GET /admin/analytics/sessions/{id}/tasks/{task_id}/evidence` | 管理员按场次和已下发任务读取脱敏验收快照，格式与商户导出一致 |
 | `GET /admin/operations` | 平台管理员读取 worker 心跳、当前场次的评论源与设备状态、待发记录和历史回执，以及近 15 分钟的来源、语音和设备故障。每场的 `playback_available` 表示当前送音状态可核验。默认返回最近 30 个占用中的场次，每次最多 100 个 |
 
@@ -550,7 +554,7 @@ P50、P95 采用最近秩法。把有效时延从小到大排序，分别读取�
 | `GET /reports/sessions/{id}/comment-review` | 本工作区的商户读取本场漏答，默认 20 条，每页最多 50 条。返回场次和房间 ID、`items` 与 `next_cursor`，正文清理后为 `null`。按接收时间和事件 ID 倒序，签名游标绑定账号、工作区、场次和来源，并保留首次查询的接收时间上界。响应为 `private, no-store` |
 | `GET /reports/dashboard` | 商户读取本工作区一致时点的看板，支持 `room_id`、`range_days` 和 `limit`。用原筛选条件和 `cursor` 读取下一批场次 |
 | `GET /reports/diagnostic-sessions` | 商户读取本工作区的观察与未开场记录，按 `room_id` 和 `range_days` 筛选。响应包含 `as_of`、业务日期范围、`items` 和 `next_cursor`，不可缓存。单场列表项提供 `comment_count`、`last_comment_at` 及当前场次状态，评论正文通过商户单场详情读取 |
-| `GET/POST /reports/sessions/{id}/listener-checks` | 商户读取或登记本场独立观众听音。GET 默认返回最近 20 个已下发任务，可用 `task_id` 定位旧任务，包含 `device_completed_at`、`latest_check` 和 `check_count`。POST 携带 `Idempotency-Key`，提交任务和实际听音结论，重复发送同一请求返回原记录 |
+| `GET/POST /reports/sessions/{id}/listener-checks` | 商户读取或登记本场独立观众听音。GET 默认返回最近 20 个已下发任务，可用 `task_id` 定位旧任务，包含 `device_terminal_receipt`、`device_completed_at`、`latest_check` 和 `check_count`。POST 携带 `Idempotency-Key`，提交任务和实际听音结论，重复发送同一请求返回原记录 |
 | `GET /reports/sessions/{id}/tasks/{task_id}/evidence` | 商户按编号读取本工作区单个已下发回复或讲解任务的验收快照。未知、跨场次、跨工作区及尚未下发的任务返回 `404` |
 | `GET /reports/device-status` | 商户读取当前工作区 `online_devices`、`usb_ready_devices`、`latest_online_at` 和 `as_of`。快照独立于日期和房间筛选。没有在线设备时 `latest_online_at` 为空 |
 | `POST /app/installations` | Android 登录后按工作区和安装标识幂等登记并获取独立设备身份。登记设备后仍须取得场次短期播放租约 |

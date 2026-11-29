@@ -24,10 +24,20 @@ SESSION_STATUS_REASON_CODES = frozenset({
 _PLAYBACK_PROGRESS = {"dispatched": "accepted", "accepted": "playing", "playing": "completed"}
 _INTERRUPTION_RECEIPTS = ("stopped", "expired", "failed")
 RECEIPT_STATUSES = (*_PLAYBACK_PROGRESS.values(), *_INTERRUPTION_RECEIPTS)
+TERMINAL_RECEIPT_STATUSES = ("completed", *_INTERRUPTION_RECEIPTS)
+_RECEIPT_ERROR_CODES = {
+    "stopped": ("stopped", "locally_disarmed", "already_started", *AUDIO_FOCUS_INTERRUPTION_CODES),
+    "failed": ("device_busy", "media_or_usb_error"),
+    "expired": ("expired",),
+}
 
 
 def safe_status_reason_code(code: str | None) -> str | None:
     return code if code in SESSION_STATUS_REASON_CODES else None
+
+
+def safe_receipt_error_code(status: str, code: object) -> str | None:
+    return code if isinstance(code, str) and code in _RECEIPT_ERROR_CODES.get(status, ()) else None
 
 
 def utc(value: datetime) -> datetime:

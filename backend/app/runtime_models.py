@@ -126,6 +126,7 @@ class PlaybackReceipt(Base):
     ack_seq: Mapped[int] = mapped_column(Integer)
     status: Mapped[str] = mapped_column(String(24))
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    error_code: Mapped[str | None] = mapped_column(String(64))
 
 
 class LiveIncident(Base):

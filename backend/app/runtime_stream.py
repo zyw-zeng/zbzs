@@ -13,7 +13,8 @@ from .narration_runtime import current_task_content, disable_narration, finish_s
 from .reply_decisions import protected_comment_reason
 from .runtime import (OCCUPIED, SIGNAL_TIMEOUT, expire_active, fixture_audio, id_value, incident, invalidate,
                       lease_deadline, room_grant, stamp, transfer_protection_active)
-from .runtime_contracts import AUDIO_FOCUS_INTERRUPTION_CODES, VOICE_DISABLED, allows_receipt, safe_status_reason_code, utc
+from .runtime_contracts import (AUDIO_FOCUS_INTERRUPTION_CODES, TERMINAL_RECEIPT_STATUSES, VOICE_DISABLED,
+                                allows_receipt, safe_receipt_error_code, safe_status_reason_code, utc)
 from .runtime_models import CommentEvent, DeviceSignal, LiveSession, PlaybackReceipt, PlaybackTask
 from .security import authenticate_token
 
@@ -41,7 +42,7 @@ def acknowledge(db, row, device_id, message, received_at):
         return
     if task.delivery_device_id is not None and task.delivery_device_id != device_id:
         return
-    reason = payload.get("error_code")
+    reason = safe_receipt_error_code(status, payload.get("error_code"))
     focus_stop = status == "stopped" and reason in AUDIO_FOCUS_INTERRUPTION_CODES
     if focus_stop and (row.mode != "attended" or not row.lease_id
                        or task.delivery_device_id != device_id or task.dispatched_at is None):
@@ -62,8 +63,8 @@ def acknowledge(db, row, device_id, message, received_at):
     if can_record:
         task.status = status
         db.add(PlaybackReceipt(event_id=event_id, task_id=task.id, device_id=device_id, ack_seq=ack_seq,
-                               status=status, received_at=received_at))
-        if status in {"completed", "expired", "stopped", "failed"}:
+                               status=status, received_at=received_at, error_code=reason))
+        if status in TERMINAL_RECEIPT_STATUSES:
             finish_sentence(db, row, task, now)
         if status == "failed":
             incident(db, row, "device_playback_failed", now)

@@ -3,10 +3,10 @@ from uuid import uuid4
 
 from sqlalchemy import event
 
-from app import listener_checks
+from app import listener_checks, runtime_stream
 from app.db import utc_now
 from app.listener_check_models import ListenerCheck
-from app.runtime_models import CommentEvent
+from app.runtime_models import CommentEvent, PlaybackReceipt
 from app.security import authenticate_token
 from test_audio_readiness import open_room
 from test_playback_latency import add_devices, add_scene, receipt, reply
@@ -56,7 +56,16 @@ def test_exact_old_task_evidence_is_scoped_and_redacted(real_source_client, monk
         receipt(db, target, delivered, 850, status="playing", seq=3)
         receipt(db, target, delivered, 1400, status="playing", seq=4)
         receipt(db, target, delivered, 1500, status="playing", seq=5)
-        receipt(db, target, delivered, 2100, status="completed", seq=6)
+        receipt(db, target, delivered, 2100, status="completed", seq=8)
+        for device, receipt_id, status, reason, elapsed, seq in (
+            (current, "wrong-device", "stopped", "already_started", 950 * tick, 3),
+            (delivered, "before-dispatch", "failed", "device_busy", 500 * tick, 9),
+            (delivered, "z-first-terminal", "stopped", "locally_disarmed", 1700 * tick, 6),
+            (delivered, "a-second-terminal", "failed", "device_busy", 1700 * tick, 7),
+            (delivered, "future", "expired", "expired", now - incoming + tick, 10),
+        ):
+            db.add(PlaybackReceipt(event_id=receipt_id, task_id=target.id, device_id=device, ack_seq=seq,
+                                   status=status, received_at=incoming + elapsed, error_code=reason))
 
         for index in range(1, 8):
             reply(db, scene, incoming + timedelta(minutes=index), device=current, status="dispatched")
@@ -134,6 +143,10 @@ def test_exact_old_task_evidence_is_scoped_and_redacted(real_source_client, monk
         incoming + 800 * tick, incoming + 1400 * tick, incoming + 2100 * tick,
     ]
     assert evidence["device"]["receive_to_play_ms"] == 500
+    terminal = evidence["device"]["terminal_receipt"]
+    assert set(terminal) == {"status", "received_at", "error_code"}
+    assert terminal["status"] == "stopped" and terminal["error_code"] == "locally_disarmed"
+    assert stamp(terminal["received_at"]) == incoming + 1700 * tick
     assert evidence["listener"]["check_count"] == 2
     check = evidence["listener"]["latest_check"]
     assert set(check) == {"result", "observed_at", "recorded_at", "delay_ms"}
@@ -178,6 +191,9 @@ def test_legacy_and_narration_task_evidence_keeps_independent_stages(real_source
     assert legacy["task"]["audio_ready_at"] is None
     assert legacy["device"]["accepted_at"] is None and legacy["device"]["playing_at"] is None
     assert stamp(legacy["device"]["completed_at"]) == queued + timedelta(milliseconds=12_900)
+    assert legacy["device"]["terminal_receipt"] == {
+        "status": "completed", "received_at": legacy["device"]["completed_at"], "error_code": None,
+    }
     assert legacy["device"]["receive_to_play_ms"] is None
     assert legacy["listener"] == {"check_count": 0, "latest_check": None}
 
@@ -186,4 +202,46 @@ def test_legacy_and_narration_task_evidence_keeps_independent_stages(real_source
     assert stamp(narration["device"]["accepted_at"]) == queued + timedelta(milliseconds=1100)
     assert stamp(narration["device"]["playing_at"]) == queued + timedelta(milliseconds=1200)
     assert narration["device"]["completed_at"] is None and narration["device"]["receive_to_play_ms"] is None
+    assert narration["device"]["terminal_receipt"] is None
     assert send(client, "GET", f"/reports/sessions/{shadow_id}/tasks/{shadow_task_id}/evidence", web).status_code == 404
+
+
+def test_accepted_ack_only_persists_reason_for_its_own_status(real_source_client):
+    client = real_source_client
+    admin = login(client, "platform-admin", "local-worker-admin-only", "web")
+    _, _, android, room = open_room(client, admin, "terminal-receipt-ack")
+    state = client.app.state
+    cases = (
+        ("dispatched", "stopped", "stopped", "stopped"),
+        ("dispatched", "stopped", "already_started", "already_started"),
+        ("accepted", "failed", "device_busy", "device_busy"),
+        ("playing", "failed", "media_or_usb_error", "media_or_usb_error"),
+        ("dispatched", "expired", "expired", "expired"),
+        ("playing", "completed", "device_busy", None),
+        ("dispatched", "accepted", "expired", None),
+        ("dispatched", "failed", "private-device-error\0", None),
+        ("dispatched", "failed", {"error": "device_busy"}, None),
+        ("dispatched", "expired", "media_or_usb_error", None),
+        ("dispatched", "stopped", "audio_focus_unavailable", "audio_focus_unavailable"),
+    )
+    now = utc_now()
+    with state.session_factory.begin() as db:
+        actor = authenticate_token(db, android, state.settings)
+        device, _ = add_devices(db, actor)
+        scene = add_scene(db, actor, room, device, now, source="fixture")
+        scene.status = "active"
+        scene.ended_at = None
+        scene.lease_id = "lease-for-terminal-receipt"
+        scene.lease_expires_at = now + timedelta(minutes=1)
+        for current, incoming, reason, expected in cases:
+            task = reply(db, scene, now, device=device, status=current)
+            task.generation = scene.generation
+            event_id = str(uuid4())
+            message = {"session_id": scene.id, "generation": scene.generation, "lease_id": scene.lease_id,
+                       "task_id": task.id, "event_id": event_id, "ack_seq": 1,
+                       "payload": {"status": incoming, "error_code": reason}}
+            runtime_stream.acknowledge(db, scene, device, message, now)
+            stored = db.get(PlaybackReceipt, event_id)
+            assert (stored.status, stored.error_code) == (incoming, expected)
+            assert task.status == incoming
+        assert scene.status == "paused" and scene.status_reason_code == "audio_focus_unavailable"

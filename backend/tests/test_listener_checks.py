@@ -1,9 +1,11 @@
 from datetime import datetime, timedelta
+from uuid import uuid4
 
 from sqlalchemy import select
 
 from app.db import utc_now
 from app.models import IdempotencyRecord
+from app.runtime_models import PlaybackReceipt
 from app.security import authenticate_token
 from test_audio_readiness import open_room
 from test_playback_latency import add_devices, add_scene, receipt, reply
@@ -34,6 +36,9 @@ def test_listener_checks_preserve_independent_observations_and_device_receipts(r
         legacy = reply(db, scene, now - timedelta(minutes=12), device=delivered_device, status="completed")
         legacy.dispatched_at = None
         receipt(db, legacy, delivered_device, 1100, status="completed")
+        redacted_code_task = reply(db, scene, now - timedelta(minutes=13), device=delivered_device, status="failed")
+        db.add(PlaybackReceipt(event_id=str(uuid4()), task_id=redacted_code_task.id, device_id=delivered_device,
+                               ack_seq=1, status="failed", received_at=now, error_code="private-imported-reason"))
         queued = reply(db, scene, now - timedelta(minutes=7), device=delivered_device, status="queued")
         queued.dispatched_at = None
         other_scene = add_scene(db, other, other_room, other_device, now - timedelta(minutes=20))
@@ -41,6 +46,7 @@ def test_listener_checks_preserve_independent_observations_and_device_receipts(r
         scene_id, reply_id, narration_id, legacy_id, queued_id, foreign_id = (
             scene.id, reply_task.id, narration.id, legacy.id, queued.id, foreign_task.id,
         )
+        redacted_code_id = redacted_code_task.id
 
     path = f"/reports/sessions/{scene_id}/listener-checks"
     admin_path = f"/admin/analytics/sessions/{scene_id}/listener-checks"
@@ -48,11 +54,20 @@ def test_listener_checks_preserve_independent_observations_and_device_receipts(r
     initial = data(base_response)
     assert base_response.headers["Cache-Control"] == "private, no-store"
     assert initial["session_id"] == scene_id and initial["source"] == "douyinlive" and initial["as_of"]
-    assert [item["task_id"] for item in initial["items"]] == [narration_id, reply_id, legacy_id]
+    assert [item["task_id"] for item in initial["items"]] == [narration_id, reply_id, legacy_id, redacted_code_id]
     by_id = {item["task_id"]: item for item in initial["items"]}
     assert by_id[reply_id]["device_completed_at"] and by_id[reply_id]["latest_check"] is None
     assert by_id[narration_id]["kind"] == "narration" and by_id[narration_id]["device_completed_at"] is None
     assert by_id[legacy_id]["dispatched_at"] is None and by_id[legacy_id]["device_completed_at"]
+    assert by_id[narration_id]["device_terminal_receipt"] is None
+    for completed_id in (reply_id, legacy_id):
+        completed = by_id[completed_id]
+        assert completed["device_terminal_receipt"] == {
+            "status": "completed", "received_at": completed["device_completed_at"], "error_code": None,
+        }
+    redacted_code = by_id[redacted_code_id]["device_terminal_receipt"]
+    assert redacted_code["error_code"] is None and redacted_code["status"] == "failed"
+    assert "private-imported-reason" not in base_response.text
     baseline = data(send(client, "GET", "/reports/dashboard", web))["summary"]["reply_count"]
     assert baseline == 2
 

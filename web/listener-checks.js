@@ -1,8 +1,23 @@
 import { idempotencyKey } from './api.js';
 import { sessionSourceLabel } from './diagnostic-sessions.js';
+import { audioFocusReason } from './session-status-reason.js';
 import { button, el, empty, errorArea, field, message, options, query, table } from './ui.js';
 
 const results = { audible: '听到', partial: '不完整', not_audible: '未听到' };
+const serviceTaskStates = {
+  queued: '排队中', generating: '合成中', ready: '待下发', dispatched: '已下发', accepted: '已接收',
+  playing: '送音中', completed: '已标记完成', stopped: '已停止', failed: '失败', expired: '已过期',
+};
+const terminalReceiptStates = {
+  completed: { label: '已完成送音' },
+  stopped: { label: '已停止', reasons: {
+    stopped: '设备停止送音', locally_disarmed: 'Android 本机未允许送音', already_started: '已拦截重复送音',
+  } },
+  failed: { label: '播放失败', reasons: {
+    device_busy: '设备正在处理另一项播报', media_or_usb_error: '音频文件或 USB 送音异常',
+  } },
+  expired: { label: '已过期', reasons: { expired: '超过设备送音期限' } },
+};
 const timeFormat = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
   hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
@@ -10,8 +25,26 @@ const timeFormat = new Intl.DateTimeFormat('zh-CN', {
 const maxDelay = 2_147_483_647;
 
 function time(value) {
+  if (typeof value !== 'string') return '—';
   const date = new Date(value);
-  return value && Number.isFinite(+date) ? timeFormat.format(date) : '—';
+  return Number.isFinite(+date) ? timeFormat.format(date) : '—';
+}
+
+function terminalReceipt(entry) {
+  const reported = entry.device_terminal_receipt;
+  const state = Object.hasOwn(terminalReceiptStates, reported?.status) ? terminalReceiptStates[reported.status] : null;
+  const reportedAt = time(reported?.received_at);
+  const hasTerminal = state !== null && reportedAt !== '—';
+  const receivedAt = hasTerminal ? reportedAt : time(entry.device_completed_at);
+  if (receivedAt === '—') return '暂无设备终态回执';
+  const reasons = hasTerminal && state.reasons;
+  const code = reported?.error_code;
+  const reason = (reasons && Object.hasOwn(reasons, code) && reasons[code])
+    || (hasTerminal && reported.status === 'stopped' && audioFocusReason(code));
+  return el('div', { class: 'decision-text' },
+    el('strong', {}, hasTerminal ? state.label : terminalReceiptStates.completed.label),
+    el('div', { class: 'small muted' }, `回执 ${receivedAt}`),
+    reason && el('div', { class: 'small muted' }, reason));
 }
 
 function showError(node, error) {
@@ -66,7 +99,7 @@ export function listenerChecksPanel(api, path, sessionId, { admin }) {
   const summary = el('summary', {}, '独立观众听音');
   const element = el('details', { class: 'pipeline-trace', hidden: true }, summary,
     el('div', { class: 'pipeline-trace-body stack' },
-      el('p', { class: 'muted small' }, '设备完成回执来自播报终端，观众实测由另一台设备核对。页面显示北京时间，脱敏文件使用 UTC。'),
+      el('p', { class: 'muted small' }, '设备回执记录播报终端上报的结果，观众实测由另一台设备核对。页面显示北京时间，脱敏文件使用 UTC。'),
       search, readStatus, readError, savedStatus, exportStatus, list, editor));
   let selectedTask = null;
   let lookUpTask = '';
@@ -168,11 +201,13 @@ export function listenerChecksPanel(api, path, sessionId, { admin }) {
         throw new Error('听音记录与本次查询不一致，请重新查询。');
       }
       readStatus.textContent = `${sessionSourceLabel(data.source)} · 查询时间 ${time(data.as_of)}`;
-      const headings = ['任务', '任务下发', '设备完成回执', '观众听音登记', '操作'];
+      const headings = ['任务', '任务下发', '设备终态回执', '观众听音登记', '操作'];
       list.replaceChildren(data.items.length ? table(headings, data.items.map((entry) => [
         el('div', { class: 'decision-text' }, entry.kind === 'narration' ? '讲解' : '回复',
+          Object.hasOwn(serviceTaskStates, entry.status)
+            && el('div', { class: 'muted small' }, `任务状态 · ${serviceTaskStates[entry.status]}`),
           el('div', { class: 'muted small' }, entry.task_id)),
-        time(entry.dispatched_at), time(entry.device_completed_at), observation(entry, admin),
+        time(entry.dispatched_at), terminalReceipt(entry), observation(entry, admin),
         el('div', { class: 'actions' }, !admin && button('登记听音', () => select(entry), 'btn-small'), exportButton(entry.task_id)),
       ])) : empty(taskId ? '未找到该任务。' : '本场暂无已下发的回复或讲解。'));
     } catch (error) {

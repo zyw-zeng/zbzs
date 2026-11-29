@@ -3054,7 +3054,7 @@ class MainActivity : Activity() {
     private fun showListenerChecks(scene: DiagnosticSummaryScene, scope: LoginScope, selectedTaskId: String,
                                    currentScene: () -> DiagnosticSummaryScene?): AlertDialog {
         val panel = linear().apply { setPadding(dp(22), dp(6), dp(22), dp(10)) }
-        panel.description("设备完成回执记录终端送音。独立观众听音由现场人员核对，商户在网页登记。")
+        panel.description("设备回执记录终端送音状态。独立观众听音由现场人员核对，商户在网页登记。")
         val number = panel.field("任务编号", selectedTaskId, "输入本场的任务编号",
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS)
         val specific = panel.action("按编号查询", false) { }
@@ -3140,8 +3140,11 @@ class MainActivity : Activity() {
                 unloaded.optInt("delay_ms", -1).takeIf { it >= 0 })
             else -> return null
         }
+        val terminal = item.optJSONObject("device_terminal_receipt")?.let {
+            ListenerTerminalReceipt(it.text("status"), it.text("received_at"), it.text("error_code"))
+        }
         val task = ListenerTaskSnapshot(item.text("task_id"), item.text("kind"), item.text("status"),
-            item.text("dispatched_at"), item.text("device_completed_at"), observed, item.optInt("check_count"))
+            item.text("dispatched_at"), item.text("device_completed_at"), observed, item.optInt("check_count"), terminal)
         listenerTaskText(task, ::diagnosticTime) ?: return null
     }
 
