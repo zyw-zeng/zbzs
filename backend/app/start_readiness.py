@@ -8,6 +8,7 @@ from fastapi import APIRouter, Request
 from sqlalchemy import and_, select
 from sqlalchemy.orm import Session
 
+from .authorization_window import authorization_window
 from .contracts import ApiError, success
 from .db import utc_now
 from .models import Installation, Room, get_active_room_grant
@@ -65,6 +66,7 @@ def room_start_readiness(room_id: str, mode: StartMode, request: Request, db: Db
     authorization = "missing"
     if grant is not None:
         authorization = "playback_forbidden" if attended and not grant.allow_playback else "valid"
+    window = authorization_window(actor.valid_until, grant.valid_until) if grant and authorization == "valid" else None
 
     state = request.app.state
     fixture = state.runtime_fixture
@@ -87,5 +89,7 @@ def room_start_readiness(room_id: str, mode: StartMode, request: Request, db: Db
         scope = SimpleNamespace(workspace_id=room.workspace_id, room_id=room.id)
         checks["narration"] = "ready" if published_script(db, scope) is not None else "missing"
 
-    return success(request, {"room_id": room.id, "mode": mode, "as_of": stamp(now), "checks": checks},
-                   headers={"Cache-Control": "private, no-store"})
+    return success(request, {
+        "room_id": room.id, "mode": mode, "as_of": stamp(now), "checks": checks,
+        "authorization_window": window.to_dict() if window is not None else None,
+    }, headers={"Cache-Control": "private, no-store"})

@@ -2142,13 +2142,13 @@ class MainActivity : Activity() {
             { latestScene()?.let { startOrResume(it, action.action) } }
         }
         showStartReadiness(target, live.text("room_label"), { latestScene()?.let(::targetFor) }, confirm,
-            confirmation = control ?: SceneCheckControl.START,
-            transferWaiting = { latestScene()?.let(::awaitingDeviceTransfer) == true })
+            confirmation = control ?: if (phase == "paused") SceneCheckControl.RESUME else SceneCheckControl.START,
+            transferWaiting = { latestScene()?.let(::awaitingDeviceTransfer) == true }, readyDraft = phase == "ready")
     }
 
     private fun showStartReadiness(target: LiveStartTarget, roomLabel: String, currentTarget: () -> LiveStartTarget?,
                                    onConfirm: (() -> Unit)? = null, confirmation: SceneCheckControl = SceneCheckControl.START,
-                                   transferWaiting: () -> Boolean = { false }) {
+                                    transferWaiting: () -> Boolean = { false }, readyDraft: Boolean = false) {
         val scope = api.loginScope ?: return
         if (target.roomId.isEmpty() || target.mode !in listOf("shadow", "attended") || currentTarget() != target) return
         startReadinessDialog?.dismiss()
@@ -2244,6 +2244,9 @@ class MainActivity : Activity() {
         dialog.setOnShowListener {
             val refresh = dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
             val start = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            val resuming = confirmation == SceneCheckControl.RESUME
+            var lastAcceptedTime: Instant? = null
+            var roomAuthorizationProblem: String? = null
             fun load() {
                 if (!isCurrent()) {
                     dialog.dismiss()
@@ -2251,6 +2254,7 @@ class MainActivity : Activity() {
                 }
                 refresh.isEnabled = false
                 if (onConfirm != null) start.isEnabled = false
+                roomAuthorizationProblem = null
                 feedback.visibility = View.GONE
                 paintLocal()
                 remote.removeAllViews()
@@ -2275,22 +2279,31 @@ class MainActivity : Activity() {
                         paintLocal()
                         remote.removeAllViews()
                         remote.heading("服务端检查", 16)
-                        val snapshot = result.getOrNull()?.takeIf {
-                            it.text("room_id") == target.roomId && it.text("mode") == target.mode
+                        val snapshot = result.getOrNull()
+                        val asOf = snapshot?.let {
+                            currentStartReadinessTime(target, it.text("room_id"), it.text("mode"), it.text("as_of"), lastAcceptedTime)
                         }
-                        val time = snapshot?.text("as_of")?.let(::diagnosticTime)
-                        val checks = snapshot?.optJSONObject("checks")
-                        val lines = checks?.let { liveStartReadinessLines(it::text) }
+                        if (asOf != null) lastAcceptedTime = asOf
+                        val time = asOf?.toString()?.let(::diagnosticTime)
+                        val checks = snapshot?.takeIf { asOf != null }?.optJSONObject("checks")
+                        val authorization = checks?.text("room_authorization")
+                        roomAuthorizationProblem = liveStartAuthorizationProblem(authorization, target.attended, readyDraft, resuming)
+                        val lines = checks?.let { liveStartReadinessLines(it::text, roomAuthorizationProblem.takeIf { onConfirm == null }) }
                         if (time != null && lines != null) {
                             lines.forEach { remote.description(it) }
                             remote.description("读取时间  $time")
                         } else {
-                            remote.description("暂时无法读取开播检查。旧版服务可能不提供该接口，可刷新后重试。")
+                            remote.description(roomAuthorizationProblem
+                                ?: "暂时无法读取开播检查。旧版服务可能不提供该接口，可刷新后重试。")
                                 .setTextColor(ERROR)
+                        }
+                        if (asOf != null && authorization == "valid") {
+                            snapshot?.optJSONObject("authorization_window")?.let { window ->
+                                startAuthorizationWindowText(asOf, window::text)?.let { remote.description(it) }
+                            }
                         }
                         if (onConfirm != null) {
                             val knownFixture = time != null && lines != null && checks?.text("source") == "fixture"
-                            val resuming = confirmation == SceneCheckControl.RESUME
                             remote.description(when {
                                 knownFixture && resuming -> "确认后恢复本地联调。"
                                 knownFixture -> "确认后进入本地联调。"
@@ -2311,8 +2324,8 @@ class MainActivity : Activity() {
                     busy -> "请等待当前操作完成后重试。"
                     pendingTransfer != null -> "请先核对上次换机结果。"
                     api.installationRevoked -> INSTALLATION_REVOKED_MESSAGE
-                    confirmation == SceneCheckControl.RESUME && transferWaiting() -> TRANSFER_WAIT_MESSAGE
-                    else -> startDeviceProblem(target.attended)
+                    resuming && transferWaiting() -> TRANSFER_WAIT_MESSAGE
+                    else -> roomAuthorizationProblem ?: startDeviceProblem(target.attended)
                 }
                 if (problem != null) {
                     paintLocal()

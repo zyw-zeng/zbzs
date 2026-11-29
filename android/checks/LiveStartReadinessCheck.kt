@@ -1,5 +1,8 @@
 package cn.zbzs.liveassistant
 
+import java.time.Instant
+import java.util.TimeZone
+
 fun main() {
     val target = LiveStartTarget("room/one", "attended", true)
     check(target.path("id/device") ==
@@ -38,5 +41,48 @@ fun main() {
     check(selectedLiveRoomId(listOf("room-a", "room-c"), "room-b", login, choice) == "room-a")
     check(selectedLiveRoomId(listOf("room-a", "room-b"), "room-a", Any(), choice) == "room-a")
     check(selectedLiveRoomId(emptyList(), "room-a", login, choice).isEmpty())
+
+    val stamp = "2026-11-27T15:59:59.999+00:00"
+    val asOf = checkNotNull(currentStartReadinessTime(target, target.roomId, "attended", stamp, null))
+    check(asOf == Instant.parse("2026-11-27T15:59:59.999Z"))
+    check(currentStartReadinessTime(target, "different", "attended", stamp, null) == null)
+    check(currentStartReadinessTime(target, target.roomId, "shadow", stamp, null) == null)
+    check(currentStartReadinessTime(target, target.roomId, "attended", "invalid", null) == null)
+    check(currentStartReadinessTime(target, target.roomId, "attended", "2026-11-27T15:59:59.999", null) == null)
+    check(currentStartReadinessTime(target, target.roomId, "attended", stamp, asOf.plusSeconds(1)) == null)
+    check(currentStartReadinessTime(target, target.roomId, "attended", stamp, asOf) == asOf)
+
+    val cutoff = "2026-11-27T16:00:00+00:00"
+    val later = "2026-11-28T16:00:00Z"
+    val byRoom = mapOf("account_valid_until" to later, "room_valid_until" to cutoff,
+        "effective_valid_until" to cutoff, "limiting_factor" to "room")
+    val defaultZone = TimeZone.getDefault()
+    try {
+        TimeZone.setDefault(TimeZone.getTimeZone("America/Los_Angeles"))
+        val roomWindow = checkNotNull(startAuthorizationWindowText(asOf, byRoom::get))
+        check("2026-11-28 00:00:00（北京时间）" in roomWindow && "房间授权" in roomWindow)
+    } finally {
+        TimeZone.setDefault(defaultZone)
+    }
+    val byAccount = byRoom - "room_valid_until" + mapOf("limiting_factor" to "account", "account_valid_until" to cutoff)
+    check(startAuthorizationWindowText(asOf, byAccount::get)?.contains("账号资格") == true)
+    val both = byRoom + mapOf("limiting_factor" to "both", "account_valid_until" to cutoff)
+    check(startAuthorizationWindowText(asOf, both::get)?.contains("同一时刻") == true)
+    check(startAuthorizationWindowText(Instant.parse("2026-11-27T16:00:00Z"), byRoom::get) == null)
+    check(startAuthorizationWindowText(asOf, (byRoom + ("limiting_factor" to "account"))::get) == null)
+    check(startAuthorizationWindowText(asOf, (byRoom + ("effective_valid_until" to later))::get) == null)
+    check(startAuthorizationWindowText(asOf, (byRoom + ("effective_valid_until" to cutoff.removeSuffix("+00:00")))::get) == null)
+    check(startAuthorizationWindowText(asOf) { null } == null)
+
+    check(liveStartAuthorizationProblem("missing", true)?.contains("刷新") == true)
+    check(liveStartAuthorizationProblem("missing", false)?.contains("管理员") == true)
+    check(liveStartAuthorizationProblem("playback_forbidden", true)?.contains("影子观察") == true)
+    val readyProblem = checkNotNull(liveStartAuthorizationProblem("playback_forbidden", true, readyDraft = true))
+    val denied = checks + ("room_authorization" to "playback_forbidden")
+    check(liveStartReadinessLines(denied::get, readyProblem)?.first()?.contains("结束待启动") == true)
+    check(liveStartAuthorizationProblem("playback_forbidden", true, resuming = true)?.contains("恢复") == true)
+    check(liveStartAuthorizationProblem("playback_forbidden", false) == null)
+    check(liveStartAuthorizationProblem(null, true) == null)
+    check(liveStartAuthorizationProblem("valid", true) == null)
     println("Live start readiness checks passed.")
 }

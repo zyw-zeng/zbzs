@@ -74,6 +74,10 @@ backend/
 - **生产入口。** 依据批准的账号、事件、自动语音、外部 AI/TTS 数据用途与留存条款选择来源。官方互动工具和授权服务商均通过同一适配器契约接入。平台数据授权和产品登录分别校验。
 - **授权录入与撤权。** 平台管理员在商户详情或受信任的命令行录入审批编号和有效期，播放许可与外部模型许可分别确认。撤权在同一事务撤销关联场次的来源租约、播放租约及等待任务。单独关闭播放许可会停止该房间的值守场次，影子观察仍可继续。重复撤权沿用原记录。获准恢复时提交新审批，默认只开放影子观察，由商户重新开场。审批及历史场次保留供核对。[操作步骤](../README.md#接入已授权的房间)
 
+授权窗口使用账号资格和房间授权两者的最早截止时刻。返回 UTC 的 `account_valid_until`、`room_valid_until`、`effective_valid_until` 和限制来源 `limiting_factor`。房间长期授权时 `room_valid_until` 为空，限制来源为 `account`。房间先到期为 `room`，同时到期为 `both`。网页和 Android 以北京时间显示实际截止时刻。
+
+CLI 可用 `--planned-minutes` 检查从本次读取授权起的计划时段。结果 `plan.coverage` 为 `covered`、`expires_by_plan_end` 或 `unavailable`。计划结束时仍须有资格，计划覆盖失败使预检返回退出码 2。评论源、USB、设备心跳和短期播放租约继续独立校验。[预检操作](../README.md#开播前核对授权期限)
+
 [抖音互动工具接入指南](https://developer.open-douyin.com/docs/resource/zh-CN/live-interactive-tools/introduction/interactive-tools-guide) · [抖音直播玩法云接入指南](https://developer.open-douyin.com/docs/resource/zh-CN/interaction/develop/douyincloud/guide)
 
 ### douyinLive 适配器契约
@@ -186,7 +190,7 @@ Web 和 Android 复用账号凭据。服务端从 `users` 的平台角色或 `wo
 
 | 场次状态 | 进入条件与处理 |
 | --- | --- |
-| `ready` | Android 已保存房间、设备和模式，尚未占用运行槽 |
+| `ready` | Android 已保存房间、设备和获准的模式，尚未占用运行槽。创建值守草稿须有房间播报许可 |
 | `starting` | `start` 已受理，事务内取得运行槽，服务进一步核对授权、平台场次、评论源与设备路由 |
 | `active` | 所需条件全部满足。影子模式记录判断，值守自动互动模式才允许音频下发 |
 | `paused` | 人工暂停、接管或运行条件暂时失效。停发新音频和取消旧任务，保留已绑定房间 |
@@ -453,7 +457,7 @@ P50、P95 采用最近秩法。把有效时延从小到大排序，分别读取�
 | `GET/PATCH /settings` | Web 与 Android 商户读取默认房间、默认音色、配置版本及 `reply_model_mode`。模型模式为 `off`、`observe` 或 `assist`。更新只提交修改字段，带 `If-Match`，不匹配返回 `412` 与当前版本 |
 | `GET /rooms/eligible` | Web 与 Android 商户读取当前工作区获准但尚未添加的抖音房间。每项包含 `room_key`、`allow_playback` 和 `valid_until`，有效期为 UTC 截止时刻或空值。用 `limit` 和 `cursor` 分页，响应含 `next_cursor`，审批编号保存在管理员审计中 |
 | `GET /rooms/{room_id}/audio-readiness` | Web 与 Android 商户读取本工作区房间的准备快照。返回 `room_id`、UTC `as_of`、`voice_label` 和 `faq` 与 `narration` 的 `published`／`prepared` 计数。状态为 `available`、`playback_not_authorized` 或 `voice_unavailable`，状态不可用时计数为零占位。响应不可缓存 |
-| `GET/POST /rooms` | 查看当前工作区已添加的房间及授权状态，或按 `room_key` 和 `label` 加入房间。添加时再次查询有效授权。旧客户端可传已有授权记录的内部 ID `authorization_ref`。采集地址和上游凭据由部署方配置 |
+| `GET/POST /rooms` | 查看当前工作区已添加的房间及授权状态，或按 `room_key` 和 `label` 加入房间。有效授权附带 `allow_playback` 和 `authorization_window`。无有效授权时这两个字段为空。添加时再次查询有效授权。旧客户端可传已有授权记录的内部 ID `authorization_ref` |
 | `POST /rooms/{room_id}/source-check` | Web 和 Android 商户显式检查本工作区已授权房间。请求体为空或 `{}`。授权仅允许观察时也可调用。响应包含 `room_id`、检查结束时间 `as_of`、`observation_seconds`、`source_probe`、`source_observation`，以及可空的 `observation`。响应不可缓存 |
 | `GET/POST /faq`、`GET/PATCH /faq/{id}`、`POST /faq/{id}/publish`、`POST /faq/{id}/withdraw` | 两端读取／创建草稿、编辑、发布和撤回。详情返回独立 `ETag`。编辑及发布状态变更使用 `If-Match`，发布和撤回用幂等键重试 |
 | `GET/POST /knowledge`、`GET/PATCH /knowledge/{id}`、`POST /knowledge/{id}/publish`、`POST /knowledge/{id}/withdraw` | 两端按房间维护商品资料。草稿和生效快照分别返回版本及到期时间。写入以 `If-Match` 防并发覆盖，创建和发布状态操作按幂等键重试 |
@@ -470,8 +474,8 @@ P50、P95 采用最近秩法。把有效时延从小到大排序，分别读取�
 | `GET /app/installations` | 商户 Web 和 Android 按 `limit`、`cursor` 查看本人及当前工作区的设备。每项返回服务端设备 ID、名称、登记时间、停用时间、`online`／`offline`／`revoked` 状态及 USB 就绪。分页返回 `next_cursor` 和 `as_of` |
 | `POST /app/installations/{id}/revoke` | 商户携带幂等键与 `reason` 停用本人安装。返回停用后的设备。现有设备令牌失效，重新登记相同安装或申请令牌返回 `403 installation_revoked` |
 | `POST /app/installations/{id}/token` | Android 用仍有效的商户会话为该安装实例取得或续领设备短期令牌。校验安装归属、状态和凭据版本，响应不可缓存 |
-| `GET /app/rooms/{room_id}/start-readiness` | Android 读取开播准备状态。提交 `mode=shadow` 或 `attended`、可选的本机 `device_id` 和 `narration_enabled`。仅查询本人工作区房间、本人安装和配置状态，外部资源 ID 返回 `404`。响应包含 `room_id`、模式、UTC `as_of` 和 `checks`，不可缓存 |
-| `POST /app/sessions`、`GET /app/sessions/{id}`、`GET /app/sessions/current?device_id=…` | Android 创建准备中的场次或读取状态。创建指定授权 `room_id`、登记 `device_id` 和允许的 `mode`。读取返回场次数据及 `playback` 快照，当前设备没有占用中的场次时 `current` 返回空 |
+| `GET /app/rooms/{room_id}/start-readiness` | Android 读取开播准备状态。提交 `mode=shadow` 或 `attended`、可选的本机 `device_id` 和 `narration_enabled`。仅查询本人工作区房间、本人安装和配置状态，外部资源 ID 返回 `404`。响应包含 `room_id`、模式、UTC `as_of`、`checks` 和可空的 `authorization_window`，不可缓存 |
+| `POST /app/sessions`、`GET /app/sessions/{id}`、`GET /app/sessions/current?device_id=…` | Android 创建准备中的场次或读取状态。创建指定授权 `room_id`、登记 `device_id` 和允许的 `mode`。仅有观察授权时创建值守草稿返回 `403 room_authorization_required`。读取返回场次及 `playback` 快照，当前设备没有占用中的场次时 `current` 返回空 |
 | `GET /app/sessions/transferable?device_id=…` | Android 读取同账户、同工作区可接手的值守场次。仅返回与目标安装不同、已开场且当前房间仍允许播报的运行或暂停场次 |
 | `POST /app/sessions/{id}/device-transfer` | Android 提交备用机 `device_id`、当前 `expected_generation` 和幂等键。成功返回同一场次的新代次、已暂停状态和 `transfer_ready_at`。旧控制会话收到 `409 session_controller_changed`，备用机过早恢复返回 `409 device_transfer_wait` |
 | `GET /app/sessions/{id}/comments` | Android 查询当前工作区的最近评论。响应包含接收时间、处理状态、`action`、`reason_code` 和 `evidence` |

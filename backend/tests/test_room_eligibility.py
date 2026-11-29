@@ -1,4 +1,4 @@
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from sqlalchemy import select
 
@@ -67,13 +67,22 @@ def test_approved_unbound_rooms_are_scoped_pageable_and_consistent_across_client
     assert bind_room(client, web, "eligible-01", "foreign-reference", authorization_ref=foreign_ref).status_code == 403
     assert bind_room(client, web, "foreign-only", "foreign-room").status_code == 403
 
-    bound = get_data(bind_room(client, android, "eligible-01", "bind-first"), 201)
+    bound_response = bind_room(client, android, "eligible-01", "bind-first")
+    bound = get_data(bound_response, 201)
+    assert bound_response.headers["Cache-Control"] == "private, no-store"
     assert bound["room_key"] == "eligible-01" and bound["authorized"]
+    assert bound["allow_playback"] is False
+    assert bound["authorization_window"] == {
+        "account_valid_until": datetime.fromisoformat(merchant["valid_until"]).isoformat(),
+        "room_valid_until": expires.isoformat(), "effective_valid_until": expires.isoformat(), "limiting_factor": "room",
+    }
     duplicate = bind_room(client, web, "eligible-01", "bind-raced")
     assert duplicate.status_code == 409 and duplicate.json()["error"]["code"] == "room_already_added"
     for token in (web, android):
         assert get_data(call(client, "GET", ELIGIBLE, token)) == {"items": expected[1:], "next_cursor": None}
-        assert bound in get_data(call(client, "GET", "/rooms", token))["items"]
+        listed = call(client, "GET", "/rooms", token)
+        assert listed.headers["Cache-Control"] == "private, no-store"
+        assert bound in get_data(listed)["items"]
 
     with sessions.begin() as db:
         grant = db.scalar(select(RoomGrant).where(RoomGrant.workspace_id == workspace,
@@ -82,3 +91,11 @@ def test_approved_unbound_rooms_are_scoped_pageable_and_consistent_across_client
     stale = bind_room(client, android, "eligible-03", "bind-stale")
     assert stale.status_code == 403 and stale.json()["error"]["code"] == "room_authorization_required"
     assert get_data(call(client, "GET", ELIGIBLE, web)) == {"items": expected[1:2], "next_cursor": None}
+
+    with sessions.begin() as db:
+        grant = db.scalar(select(RoomGrant).where(RoomGrant.workspace_id == workspace, RoomGrant.room_key == "eligible-01"))
+        grant.revoked_at = utc_now()
+    no_grant = next(item for item in get_data(call(client, "GET", "/rooms", web))["items"] if item["id"] == bound["id"])
+    assert (no_grant["authorized"], no_grant["authorization_window"], no_grant["allow_playback"]) == (False, None, None)
+    replay = bind_room(client, android, "eligible-01", "bind-first")
+    assert get_data(replay, 201) == bound and replay.headers["Cache-Control"] == "private, no-store"

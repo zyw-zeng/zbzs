@@ -5,7 +5,9 @@ import asyncio
 import json
 import os
 import re
+import sys
 from contextlib import aclosing
+from datetime import timedelta
 from pathlib import Path
 from uuid import UUID
 
@@ -14,6 +16,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from .adapters.douyinlive import TIMESTAMP_PROXIMITY_SECONDS, CommentCandidate, DouyinLiveAdapter, RoomStatus, SourceUnavailable
+from .authorization_window import AuthorizationWindow, authorization_window
 from .config import Settings
 from .db import as_utc, create_engine_for, iso, utc_now
 from .models import Entitlement, Membership, Room, User, VoiceProfile, WorkspaceSettings, get_active_room_grant
@@ -61,6 +64,7 @@ def options_for_check(argv):
     parser.add_argument("--workspace", required=True, help="工作区 UUID 或商户所有者账号")
     parser.add_argument("--room-key", required=True, help="已录入授权的网页房间标识")
     parser.add_argument("--mode", choices=("shadow", "attended"), default="shadow")
+    parser.add_argument("--planned-minutes", type=int, help="检查自读取授权起至计划结束是否仍有效，填写正整数分钟")
     parser.add_argument("--probe-source", action="store_true", help="调用已授权房间的下游状态接口")
     parser.add_argument("--observe-seconds", type=int, help="连接下游观察评论，最长 30 秒")
     parser.add_argument("--diagnose-timestamps", action="store_true", help="观察同场评论并汇总候选时间字段，须指定观察时长")
@@ -69,6 +73,8 @@ def options_for_check(argv):
         parser.error("请提供网页房间标识")
     if args.observe_seconds is not None and not 1 <= args.observe_seconds <= 30:
         parser.error("观察秒数须在 1–30 之间")
+    if args.planned_minutes is not None and args.planned_minutes < 1:
+        parser.error("计划时长须为正整数分钟")
     if args.diagnose_timestamps and args.observe_seconds is None:
         parser.error("--diagnose-timestamps 需要 --observe-seconds")
     return args
@@ -84,7 +90,7 @@ def read_workspace(db, workspace):
         return items[0] if len(items) == 1 else None
 
 
-def database_checks(args, checks, now):
+def database_checks(args, checks, now) -> AuthorizationWindow | None:
     database_url = os.getenv("ZBZS_DATABASE_URL", "").strip()
     if not database_url:
         checks["database"] = "missing"
@@ -120,6 +126,7 @@ def database_checks(args, checks, now):
                     voice = db.get(VoiceProfile, settings.voice_profile_id) if settings and settings.voice_profile_id else None
                     checks["voice"] = "ready" if voice and voice.enabled and voice.workspace_id == workspace_id else "missing"
                     checks["tts"] = "configured" if tts_configured else "not_configured"
+                return authorization_window(entitlement.valid_until, grant.valid_until)
         finally:
             engine.dispose()
     except (SQLAlchemyError, ValueError, OSError, ImportError):
@@ -185,7 +192,12 @@ def main(argv=None) -> int:
     if args.mode == "attended":
         requirements.update(timestamp="configured", voice="ready", tts="configured")
     now = utc_now()
-    database_checks(args, checks, now)
+    try:
+        ends_at = now + timedelta(minutes=args.planned_minutes) if args.planned_minutes is not None else None
+    except OverflowError:
+        print("计划结束时间超出可用日期范围。", file=sys.stderr)
+        return 2
+    window = database_checks(args, checks, now)
     adapter = None
     try:
         settings = Settings.from_env()
@@ -210,8 +222,16 @@ def main(argv=None) -> int:
         if adapter and checks["room_authorization"] == "valid" and checks["database"] == "ready":
             observation = asyncio.run(inspect_source(adapter, args, checks, diagnosis=diagnosis))
     ready = all(checks[name] == expected for name, expected in requirements.items())
-    result = {"as_of": iso(utc_now()), "mode": args.mode, "ready_for_field_check": ready,
-              "checks": checks, "observation": observation}
+    result = {"as_of": iso(utc_now()), "mode": args.mode,
+              "checks": checks, "observation": observation, "authorization_window": window.to_dict() if window else None}
+    if ends_at is not None:
+        coverage = "unavailable"
+        if window is not None:
+            coverage = "covered" if window.valid_until > ends_at else "expires_by_plan_end"
+        result["plan"] = {"minutes": args.planned_minutes, "starts_at": iso(now), "ends_at": iso(ends_at),
+                          "coverage": coverage}
+        ready = ready and coverage == "covered"
+    result["ready_for_field_check"] = ready
     if diagnosis is not None:
         result["timestamp_evidence"] = diagnosis.result()
     print(json.dumps(result, ensure_ascii=False))

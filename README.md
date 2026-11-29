@@ -70,6 +70,18 @@ $voiceId = '替换为获准使用的 MiniMax 音色 ID'
 
 现场按[验收清单](docs/field-acceptance.zh-CN.md)分别检查房间权限、真实评论、Android USB 和独立观众听音。
 
+### 开播前核对授权期限
+
+商户可在 Web「直播配置 → 授权直播间」核对房间允许的模式及授权截止，在 Android「开播检查」核对本场的限制来源。需要安排值守时段时，用试点实例的同一份配置和获准房间执行以下预检。示例检查未来 90 分钟。
+
+```powershell
+& $python -m app.launch --env-file .env run preflight --workspace $workspace --room-key $roomKey --mode attended --planned-minutes 90
+```
+
+计划结束时仍须有有效授权。若账号资格或房间授权在计划结束时或此前到期，结果为 `expires_by_plan_end`。按返回的限制来源调整安排或请管理员续期。仅获准观察的房间可改用 `--mode shadow` 检查。命令读取数据库和本机配置，另加观测参数才会连接评论源。[现场验收](docs/field-acceptance.zh-CN.md#1-核对评论源)
+
+### 撤销与恢复房间授权
+
 管理员可在商户详情撤销房间授权，并在「管理记录」查看房间和审批编号。撤权阻止再次开场，并使当前场次的评论采集和播报失效。仍允许观察评论时，可单独关闭播报权限，正在播报的值守场次会停止。命令行使用以下撤权命令。
 
 ```powershell

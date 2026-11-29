@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -7,6 +8,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .accounts import Input, REDACT_HEADERS, ReasonInput, pack_cursor, unpack_cursor
+from .authorization_window import authorization_window
 from .contracts import ApiError, success
 from .db import as_utc, get_db, iso, utc_now
 from .faq_audio import FaqAudio
@@ -19,6 +21,7 @@ from .security import Principal, issue_access, require_android, require_merchant
 
 
 router = APIRouter()
+PRIVATE_ROOM_HEADERS = {"Cache-Control": "private, no-store"}
 
 
 class RoomInput(Input):
@@ -64,23 +67,27 @@ def authorized_room(db: Session, room_id: str, workspace_id: str) -> Room:
     return room
 
 
-def room_data(room: Room, authorized: bool) -> dict:
-    return {"id": room.id, "room_key": room.room_key, "label": room.label, "authorized": authorized}
+def room_data(room: Room, grant: RoomGrant | None, account_until: datetime | None) -> dict:
+    window = authorization_window(account_until, grant.valid_until) if grant is not None else None
+    return {"id": room.id, "room_key": room.room_key, "label": room.label, "authorized": grant is not None,
+            "allow_playback": grant.allow_playback if grant is not None else None,
+            "authorization_window": window.to_dict() if window is not None else None}
 
 
 @router.get("/rooms")
 def list_rooms(request: Request, limit: int = Query(default=100, ge=1, le=100),
                cursor: str | None = Query(default=None, max_length=36),
                principal: Principal = Depends(require_merchant), db: Session = Depends(get_db)):
-    query = select(Room).where(Room.workspace_id == principal.workspace_id)
+    query = select(Room, RoomGrant).outerjoin(RoomGrant, and_(
+        RoomGrant.workspace_id == Room.workspace_id, RoomGrant.platform == Room.platform,
+        RoomGrant.room_key == Room.room_key, active_room_grant_filter(utc_now()),
+    )).where(Room.workspace_id == principal.workspace_id)
     if cursor:
         query = query.where(Room.id > cursor)
-    rooms = list(db.scalars(query.order_by(Room.id).limit(limit + 1)))
-    grants = set(db.execute(select(RoomGrant.platform, RoomGrant.room_key).where(
-        RoomGrant.workspace_id == principal.workspace_id, active_room_grant_filter(utc_now()),
-    )).tuples())
-    items = [room_data(room, (room.platform, room.room_key) in grants) for room in rooms[:limit]]
-    return success(request, {"items": items, "next_cursor": rooms[limit - 1].id if len(rooms) > limit else None})
+    rows = db.execute(query.order_by(Room.id).limit(limit + 1)).all()
+    items = [room_data(room, grant, principal.valid_until) for room, grant in rows[:limit]]
+    next_cursor = rows[limit - 1][0].id if len(rows) > limit else None
+    return success(request, {"items": items, "next_cursor": next_cursor}, headers=PRIVATE_ROOM_HEADERS)
 
 
 @router.get("/rooms/eligible")
@@ -119,9 +126,11 @@ def add_room(payload: RoomInput, request: Request, principal: Principal = Depend
                 db.flush()
         except IntegrityError as exc:
             raise ApiError(409, "room_already_added", "本工作区已添加此房间") from exc
-        return 201, room_data(room, True), None
+        return 201, room_data(room, grant, principal.valid_until), PRIVATE_ROOM_HEADERS
 
-    return idempotent(request, db, principal, "merchant.add_room", payload.model_dump(), mutate)
+    response = idempotent(request, db, principal, "merchant.add_room", payload.model_dump(), mutate)
+    response.headers.update(PRIVATE_ROOM_HEADERS)
+    return response
 
 
 @router.get("/voice-profiles")

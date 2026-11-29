@@ -2,9 +2,11 @@ import json
 from datetime import timedelta
 
 import pytest
+from sqlalchemy import select
 
 from app.adapters.douyinlive import CommentCandidate, DouyinLiveAdapter, RoomProbe, RoomStatus
-from app.db import utc_now
+from app.db import iso, utc_now
+from app.models import Entitlement, RoomGrant
 from app.runtime_models import RuntimeWorker
 from test_worker import ROOM_KEY, provision, real_source_client
 
@@ -18,6 +20,70 @@ def test_preflight_reports_missing_environment_without_network(monkeypatch, caps
     outcome = json.loads(capsys.readouterr().out)
     assert outcome["checks"]["database"] == "missing"
     assert outcome["checks"]["source_probe"] == "not_checked"
+
+
+def test_preflight_reports_authorized_cutoff_and_checks_requested_duration(real_source_client, monkeypatch, capsys):
+    from app import preflight
+
+    client = real_source_client
+    provision(client)
+    monkeypatch.setenv("ZBZS_DATABASE_URL", client.app.state.settings.database_url)
+    now = utc_now().replace(microsecond=0)
+    monkeypatch.setattr(preflight, "utc_now", lambda: now)
+    sessions = client.app.state.session_factory
+    room_cutoff = now + timedelta(minutes=30)
+    account_cutoff = now + timedelta(minutes=90)
+    with sessions.begin() as db:
+        workspace = preflight.read_workspace(db, "worker-merchant")
+        grant = db.scalar(select(RoomGrant).where(RoomGrant.workspace_id == workspace, RoomGrant.room_key == ROOM_KEY))
+        db.get(Entitlement, workspace).valid_until = account_cutoff
+        grant.valid_until = room_cutoff
+        grant_id = grant.id
+        db.add(RuntimeWorker(id="planned-trial-worker", started_at=now, seen_at=now, tts_configured=True,
+                             model_configured=False))
+
+    args = ["--workspace", "worker-merchant", "--room-key", ROOM_KEY, "--mode", "attended"]
+
+    def check(minutes=None):
+        run_args = args if minutes is None else [*args, "--planned-minutes", str(minutes)]
+        status = preflight.main(run_args)
+        return status, json.loads(capsys.readouterr().out)
+
+    legacy_status, default = check()
+    assert legacy_status == 0 and default["ready_for_field_check"] and "plan" not in default
+    assert default["authorization_window"] == {
+        "account_valid_until": account_cutoff.isoformat(), "room_valid_until": room_cutoff.isoformat(),
+        "effective_valid_until": room_cutoff.isoformat(), "limiting_factor": "room",
+    }
+    status, covered = check(29)
+    assert status == 0 and covered["plan"] == {
+        "minutes": 29, "starts_at": iso(now), "ends_at": iso(now + timedelta(minutes=29)), "coverage": "covered",
+    }
+    status, expires = check(30)
+    assert status == 2 and not expires["ready_for_field_check"]
+    assert expires["checks"]["room_authorization"] == "valid" and expires["plan"]["coverage"] == "expires_by_plan_end"
+    status, next_day = check(1441)
+    assert status == 2 and next_day["plan"]["ends_at"] == iso(now + timedelta(minutes=1441))
+
+    with sessions.begin() as db:
+        db.get(Entitlement, workspace).valid_until = now + timedelta(minutes=12)
+        db.get(RoomGrant, grant_id).valid_until = None
+    status, shorter_account = check(13)
+    assert status == 2 and shorter_account["authorization_window"]["limiting_factor"] == "account"
+    assert shorter_account["authorization_window"]["room_valid_until"] is None
+
+    with sessions.begin() as db:
+        db.get(RoomGrant, grant_id).allow_playback = False
+    status, denied = check(1)
+    assert status == 2 and denied["checks"]["room_authorization"] == "playback_forbidden"
+    assert denied["authorization_window"] is None and denied["plan"]["coverage"] == "unavailable"
+
+    for invalid in (0, -1):
+        with pytest.raises(SystemExit) as bad_duration:
+            preflight.main([*args, "--planned-minutes", str(invalid)])
+        assert bad_duration.value.code == 2
+    assert preflight.main([*args, "--planned-minutes", "1000000000000000"]) == 2
+    assert "超出可用日期范围" in capsys.readouterr().err
 
 
 def test_preflight_will_observe_only_authorized_room(real_source_client, monkeypatch, capsys):

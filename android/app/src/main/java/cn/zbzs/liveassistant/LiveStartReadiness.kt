@@ -1,6 +1,12 @@
 package cn.zbzs.liveassistant
 
 import java.net.URLEncoder
+import java.time.Instant
+import java.time.OffsetDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatterBuilder
+import java.time.temporal.ChronoField
+import java.util.Locale
 
 internal fun <Scope : Any> selectedLiveRoomId(authorizedIds: List<String>, defaultId: String, scope: Scope?,
                                             temporary: Pair<Scope, String>?): String {
@@ -20,6 +26,51 @@ internal data class LiveStartTarget(val roomId: String, val mode: String, val na
         append("?mode=$mode&narration_enabled=$narrationEnabled")
         if (deviceId.isNotEmpty()) append("&device_id=${URLEncoder.encode(deviceId, "UTF-8")}")
     }
+}
+
+private val beijingCutoff = DateTimeFormatterBuilder().appendPattern("uuuu-MM-dd HH:mm:ss")
+    .appendFraction(ChronoField.NANO_OF_SECOND, 0, 9, true).toFormatter(Locale.ROOT)
+    .withZone(ZoneId.of("Asia/Shanghai"))
+
+private fun startReadinessInstant(value: String?): Instant? = value?.let {
+    runCatching { OffsetDateTime.parse(it).toInstant() }.getOrNull()
+}
+
+internal fun currentStartReadinessTime(target: LiveStartTarget, roomId: String, mode: String, asOf: String,
+                                       lastAccepted: Instant?): Instant? {
+    if (target.roomId != roomId || target.mode != mode) return null
+    return startReadinessInstant(asOf)?.takeIf { lastAccepted == null || !it.isBefore(lastAccepted) }
+}
+
+internal fun startAuthorizationWindowText(asOf: Instant, field: (String) -> String?): String? {
+    val accountUntil = startReadinessInstant(field("account_valid_until")) ?: return null
+    val roomUntil = field("room_valid_until")?.takeIf(String::isNotEmpty)?.let {
+        startReadinessInstant(it) ?: return null
+    }
+    val effectiveUntil = startReadinessInstant(field("effective_valid_until")) ?: return null
+    val expectedUntil = if (roomUntil != null && roomUntil.isBefore(accountUntil)) roomUntil else accountUntil
+    val factor = when {
+        accountUntil == roomUntil -> "both"
+        expectedUntil == accountUntil -> "account"
+        else -> "room"
+    }
+    if (effectiveUntil != expectedUntil || !effectiveUntil.isAfter(asOf) || field("limiting_factor") != factor) return null
+    val cause = when (factor) {
+        "room" -> "房间授权"
+        "both" -> "账号资格与房间授权（同一时刻）"
+        else -> "账号资格"
+    }
+    val cutoff = runCatching { beijingCutoff.format(effectiveUntil) }.getOrNull() ?: return null
+    return "本次模式授权截止  $cutoff（北京时间）\n限制来源  $cause"
+}
+
+internal fun liveStartAuthorizationProblem(status: String?, attended: Boolean, readyDraft: Boolean = false,
+                                           resuming: Boolean = false): String? = when {
+    status == "missing" -> "该房间暂无有效授权。请联系管理员，授权更新后刷新开播检查。"
+    status != "playback_forbidden" || !attended -> null
+    readyDraft -> "该房间目前只获准影子观察。要改用影子观察，请先结束待启动的值守场次，再重新选择模式。授权更新后也可刷新开播检查。"
+    resuming -> "当前场次暂无值守播报权限。请联系管理员，授权更新后刷新开播检查再恢复。"
+    else -> "该房间目前只获准影子观察。请取消后改选影子观察，或等待授权更新后刷新开播检查。"
 }
 
 private val startChecks = mapOf(
@@ -68,8 +119,11 @@ private val startChecks = mapOf(
     ),
 )
 
-internal fun liveStartReadinessLines(status: (String) -> String?): List<String>? =
-    startChecks.map { (key, values) -> values[status(key)] ?: return null }.filter(String::isNotEmpty)
+internal fun liveStartReadinessLines(status: (String) -> String?, authorizationProblem: String? = null): List<String>? =
+    startChecks.map { (key, values) ->
+        val line = values[status(key)] ?: return null
+        if (key == "room_authorization" && authorizationProblem != null) "房间授权 · $authorizationProblem" else line
+    }.filter(String::isNotEmpty)
 
 internal fun liveStartDeviceProblem(attended: Boolean, connected: Boolean, usbVerified: Boolean): String? = when {
     !attended -> null

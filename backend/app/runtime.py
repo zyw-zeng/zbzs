@@ -107,7 +107,7 @@ def lock_scene_writer(db: Session, actor: Principal, request: Request, *, lock_w
     # Credential changes lock the user before scenes. Our control receipt also references that user.
     db.scalar(select(User.id).where(User.id == actor.user_id).with_for_update(read=True, key_share=True))
     if lock_workspace:
-        # Start/resume serializes with the administrator's voice availability edits.
+        # Serialize authorization and voice availability changes before locking an installation or scene.
         db.scalar(select(Workspace.id).where(Workspace.id == actor.workspace_id).with_for_update(read=True))
     db.expire_all()
     return require_android(require_merchant(get_principal(request, db)))
@@ -235,7 +235,7 @@ def expire_active(db: Session, row: LiveSession, now: datetime) -> None:
 
 @router.post("/app/sessions")
 def create_session(payload: SessionStart, request: Request, db: Db, actor: Android, key: Key):
-    actor = lock_scene_writer(db, actor, request)
+    actor = lock_scene_writer(db, actor, request, lock_workspace=True)
     record, digest = prior_request(db, actor, "create_session", key, payload)
     if record:
         return success(request, session_view(session_for(db, actor, record.resource_id)), status=201)
@@ -254,8 +254,11 @@ def create_session(payload: SessionStart, request: Request, db: Db, actor: Andro
         controller_session_id=actor.session_id, mode=payload.mode, status="ready", created_at=now,
         source="fixture" if request.app.state.runtime_fixture else "douyinlive",
     )
-    if not room_grant(db, row, now):
-        raise ApiError(403, "room_authorization_required", "房间授权无效。")
+    grant = room_grant(db, row, now)
+    if grant is None:
+        raise ApiError(403, "room_authorization_required", "房间没有有效授权，请联系管理员核对。")
+    if row.mode == "attended" and not grant.allow_playback:
+        raise ApiError(403, "room_authorization_required", "房间目前仅允许观察。请选择影子模式，或请管理员核对送音授权。")
     if payload.narration_enabled:
         require_narration(db, row, now)
     db.add(row)
