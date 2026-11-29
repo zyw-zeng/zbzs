@@ -161,6 +161,8 @@ SQLite、临时 PostgreSQL 17.12 和实际 ASGI 设备 WebSocket 验证了可信
 
 `backend/.env.example` 提供试点变量名和默认值。API、worker、数据库迁移与预检共用同一份显式配置。源模式启动后以 API 就绪响应和所属 worker 实例的心跳为准。`serve --verify-only` 适合验证两端连通和进程收束。演示模式沿用联调入口，现场评论、合成与送音按授权房间另验。[运行手册](../README.md)
 
+在空的 PostgreSQL 17.12 中并行运行项目迁移入口和 Alembic CLI。先到的迁移暂持版本表创建事务，后到的入口在读取版本前等待。分别验证先到事务提交和回滚。提交时两个命令均成功，回滚时后到的命令从空库完成迁移。两次试验均只有一个当前版本记录。
+
 Windows 临时 SQLite 演示配置启动 API。模拟来源配置在 SQLite 与 PostgreSQL 17.12 上启动 API 和独立 worker，并验证退出后释放端口和更新所用的 worker 停止记录。当前现场缺实例配置、有效授权房间和已连接 Android，现有回环采集服务只完成健康检查。
 
 Windows 启动演练验证了私有音频目录配置为普通文件时，`check` 仍可校验配置，而 `serve --verify-only` 会在启动子进程前提示目录错误。换成可用的专用目录后，实际 API 和 worker 依次就绪，退出后端口关闭且测试文件已清理。定向测试覆盖写入和替换故障，以及目录中已有音频的保留。[运行手册](../README.md)
