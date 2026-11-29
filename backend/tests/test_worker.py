@@ -82,25 +82,18 @@ def candidate(message_id, source_at, text=QUESTION):
     return CommentCandidate(text, message_id, source_at, utc_now(), PLATFORM_SESSION_ID, True)
 
 
-def test_sqlite_comment_waits_for_competing_writer(real_source_client):
-    client = real_source_client
-    android, _, session_id = provision(client, mode="shadow")
-    data(send(client, "POST", f"/app/sessions/{session_id}/controls", android, {
-        "action": "start", "expected_generation": 0,
-    }), 202)
-    sessions = client.app.state.session_factory
-    subscription = worker.claim_source(sessions)
-    assert subscription and worker.maintain_source(sessions, subscription, PLATFORM_SESSION_ID)
+def with_competing_sqlite_writer(client, operation, *, before_release=None):
     engine = client.app.state.engine
+    sessions = client.app.state.session_factory
     ready_to_release = Event()
 
     def note_writer_attempt(_connection, _cursor, statement, *_):
         if statement == "BEGIN IMMEDIATE":
             ready_to_release.set()
 
-    def record():
+    def attempt():
         try:
-            worker.record_comment(sessions, subscription, candidate("concurrent", utc_now()))
+            return operation()
         finally:
             ready_to_release.set()
 
@@ -110,16 +103,77 @@ def test_sqlite_comment_waits_for_competing_writer(real_source_client):
             with sessions.begin() as device_transaction:
                 reserve_sqlite_writer(device_transaction)
                 ready_to_release.clear()
-                # Keep the device writer held until ingest requests its own write lock or fails.
-                job = executor.submit(record)
+                # Hold the device writer until the worker requests the next writer slot or fails.
+                job = executor.submit(attempt)
                 assert ready_to_release.wait(5)
-            job.result(timeout=5)
+                if before_release is not None:
+                    before_release()
+            return job.result(timeout=5)
     finally:
         event.remove(engine, "before_cursor_execute", note_writer_attempt)
+
+
+def test_sqlite_comment_waits_for_competing_writer(real_source_client):
+    client = real_source_client
+    android, _, session_id = provision(client, mode="shadow")
+    data(send(client, "POST", f"/app/sessions/{session_id}/controls", android, {
+        "action": "start", "expected_generation": 0,
+    }), 202)
+    sessions = client.app.state.session_factory
+    subscription = worker.claim_source(sessions)
+    assert subscription and worker.maintain_source(sessions, subscription, PLATFORM_SESSION_ID)
+    with_competing_sqlite_writer(client, lambda: worker.record_comment(sessions, subscription, candidate("concurrent", utc_now())))
 
     with sessions() as db:
         comment = db.scalars(select(CommentEvent).where(CommentEvent.session_id == session_id)).one()
         assert (comment.source_message_id, comment.reason_code) == ("concurrent", "shadow_mode")
+
+
+@pytest.mark.parametrize("operation", ["claim", "maintain", "disconnect", "lease_expires"])
+def test_sqlite_source_writers_wait_and_recheck_the_lease(real_source_client, monkeypatch, operation):
+    client = real_source_client
+    android, _, session_id = provision(client, mode="shadow")
+    data(send(client, "POST", f"/app/sessions/{session_id}/controls", android, {
+        "action": "start", "expected_generation": 0,
+    }), 202)
+    sessions = client.app.state.session_factory
+    clock = utc_now()
+    monkeypatch.setattr(worker, "utc_now", lambda: clock)
+
+    if operation == "claim":
+        claimed = with_competing_sqlite_writer(client, lambda: worker.claim_source(sessions))
+        assert claimed and claimed.session_id == session_id
+        with sessions() as db:
+            assert db.get(LiveSession, session_id).source_owner == claimed.owner
+        return
+
+    subscription = worker.claim_source(sessions)
+    assert subscription and worker.maintain_source(sessions, subscription, PLATFORM_SESSION_ID)
+    clock += timedelta(seconds=1)
+
+    def pass_deadline():
+        nonlocal clock
+        clock += worker.SOURCE_LEASE
+
+    if operation == "disconnect":
+        with_competing_sqlite_writer(client, lambda: worker.source_failure(sessions, subscription, "source_disconnected"))
+    else:
+        maintained = with_competing_sqlite_writer(
+            client, lambda: worker.maintain_source(sessions, subscription),
+            before_release=pass_deadline if operation == "lease_expires" else None,
+        )
+        assert maintained is (operation == "maintain")
+    with sessions() as db:
+        scene = db.get(LiveSession, session_id)
+        fault = db.scalar(select(LiveIncident).where(LiveIncident.session_id == session_id))
+        if operation == "maintain":
+            assert scene.status == "active" and as_utc(scene.source_expires_at) == clock + worker.SOURCE_LEASE
+            assert fault is None
+        else:
+            reason = "source_disconnected" if operation == "disconnect" else "source_lease_expired"
+            assert scene.status == "paused" and scene.source_owner is None and scene.source_expires_at is None
+            assert scene.status_reason_code == fault.code == reason
+            assert as_utc(fault.occurred_at) == clock
 
 
 @pytest.mark.parametrize("ending", ["stop", "usb_loss", "platform_rollover", "authorization_revoke", "web_revoke", "web_downgrade"])

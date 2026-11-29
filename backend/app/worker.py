@@ -49,8 +49,9 @@ class Subscription:
 
 
 def claim_source(sessions):
-    now = utc_now()
     with sessions.begin() as db:
+        reserve_sqlite_writer(db)
+        now = utc_now()
         row = db.scalar(select(LiveSession).where(
             LiveSession.source == "douyinlive", LiveSession.status.in_(("starting", "active")),
             or_(LiveSession.source_expires_at <= now, LiveSession.source_expires_at.is_(None), and_(
@@ -75,8 +76,9 @@ def owned_row(db, subscription, now):
 
 
 def source_failure(sessions, subscription, code):
-    now = utc_now()
     with sessions.begin() as db:
+        reserve_sqlite_writer(db)
+        now = utc_now()
         row = owned_row(db, subscription, now)
         if row:
             invalidate(db, row, "paused", reason=code)
@@ -102,8 +104,9 @@ def authorization(db, row, now):
 
 
 def maintain_source(sessions, subscription, platform_session_id=None):
-    now = utc_now()
     with sessions.begin() as db:
+        reserve_sqlite_writer(db)
+        now = utc_now()
         row = owned_row(db, subscription, now)
         if not row:
             return False
@@ -246,9 +249,10 @@ def allowed_model_settings(db, row, event, now):
 
 
 def claim_model_decision(sessions):
-    now = utc_now()
-    eligible = (CommentEvent.decision == "model_pending", CommentEvent.model_deadline > now)
     with sessions.begin() as db:
+        reserve_sqlite_writer(db)
+        now = utc_now()
+        eligible = (CommentEvent.decision == "model_pending", CommentEvent.model_deadline > now)
         row = db.scalar(select(LiveSession).join(CommentEvent, CommentEvent.session_id == LiveSession.id).where(
             LiveSession.status == "active", *eligible,
         ).order_by(CommentEvent.model_deadline, CommentEvent.id).limit(1).with_for_update(of=LiveSession, skip_locked=True))
@@ -272,8 +276,9 @@ def claim_model_decision(sessions):
 
 
 def finish_model_decision(sessions, job, *, candidate_id=None, error=None):
-    now = utc_now()
     with sessions.begin() as db:
+        reserve_sqlite_writer(db)
+        now = utc_now()
         row = db.get(LiveSession, job.session_id, with_for_update=True)
         if not row:
             return

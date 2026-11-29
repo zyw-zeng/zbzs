@@ -5,7 +5,7 @@ from datetime import timedelta
 from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 
-from .db import new_id, utc_now
+from .db import new_id, reserve_sqlite_writer, utc_now
 from .runtime_models import RuntimeWorker
 
 
@@ -34,12 +34,14 @@ async def publish_heartbeats(sessions, *, tts_configured: bool, model_configured
         while True:
             await asyncio.sleep(HEARTBEAT_INTERVAL)
             with sessions.begin() as db:
+                reserve_sqlite_writer(db)
                 row = db.get(RuntimeWorker, identity)
                 if row:
                     row.seen_at = utc_now()
     finally:
         try:
             with sessions.begin() as db:
+                reserve_sqlite_writer(db)
                 row = db.get(RuntimeWorker, identity)
                 if row:
                     row.stopped_at = utc_now()

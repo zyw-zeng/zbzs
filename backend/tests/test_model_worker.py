@@ -14,7 +14,7 @@ from app.db import as_utc, utc_now
 from app.models import RoomGrant
 from app.runtime_models import CommentEvent, DeviceSignal, LiveSession, PlaybackTask
 from test_runtime import data, send
-from test_worker import PLATFORM_SESSION_ID, candidate, provision, real_source_client
+from test_worker import PLATFORM_SESSION_ID, candidate, provision, real_source_client, with_competing_sqlite_writer
 
 
 def model_scene(client, mode, *, scene_mode="attended", grants_model=True):
@@ -103,6 +103,35 @@ def test_model_worker_http_observes_without_persisting_audio(real_source_client)
     with scene.sessions() as db:
         assert db.scalar(select(PlaybackTask.id)) is None
     assert data(send(client, "GET", scene.path + "/comments", scene.android))["items"][0]["reason_code"] == "model_observed"
+
+
+@pytest.mark.parametrize("operation", ["claim", "finish_after_deadline"])
+def test_sqlite_model_writers_wait_and_recheck_the_deadline(real_source_client, monkeypatch, operation):
+    client = real_source_client
+    scene = model_scene(client, "assist", scene_mode="shadow")
+    clock = utc_now()
+    monkeypatch.setattr(worker, "utc_now", lambda: clock)
+    worker.record_comment(scene.sessions, scene.subscription,
+                          candidate("model-writer-lock", clock, "轻行椅附袋子吗"), model_available=True)
+
+    def pass_deadline():
+        nonlocal clock
+        clock += worker.MODEL_BUDGET
+
+    if operation == "claim":
+        job = with_competing_sqlite_writer(client, lambda: worker.claim_model_decision(scene.sessions))
+        assert job is not None
+        worker.finish_model_decision(scene.sessions, job, candidate_id=1)
+        expected = "model_observed"
+    else:
+        job = worker.claim_model_decision(scene.sessions)
+        assert job is not None
+        with_competing_sqlite_writer(client, lambda: worker.finish_model_decision(scene.sessions, job, candidate_id=1),
+                                     before_release=pass_deadline)
+        expected = "model_timeout"
+    with scene.sessions() as db:
+        assert db.scalar(select(CommentEvent.reason_code)) == expected
+        assert db.scalar(select(PlaybackTask.id)) is None
 
 
 @pytest.mark.parametrize("allowed,text,outcome", [
