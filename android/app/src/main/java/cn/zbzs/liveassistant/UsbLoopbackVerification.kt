@@ -26,7 +26,7 @@ internal class UsbLoopbackVerification {
     class Attempt internal constructor(val ports: Pair<Int, Int>?)
 
     private var pending: Attempt? = null
-    private var verified: Pair<Int, Int>? = null
+    private var verified: Attempt? = null
 
     @Synchronized fun begin(ports: Pair<Int, Int>?): Attempt {
         verified = null
@@ -47,15 +47,25 @@ internal class UsbLoopbackVerification {
         if (pending !== attempt) return false
         pending = null
         if (currentPorts == null || currentPorts != attempt.ports) return false
-        verified = currentPorts
+        verified = attempt
         return true
     }
 
-    @Synchronized fun matches(ports: Pair<Int, Int>?): Boolean = ports != null && ports == verified
+    @Synchronized fun verification(ports: Pair<Int, Int>?): Attempt? = verified?.takeIf { it.ports == ports }
+
+    @Synchronized fun isCurrent(proof: Attempt): Boolean = verified === proof
+
+    @Synchronized fun invalidate(proof: Attempt): Boolean {
+        if (verified !== proof) return false
+        verified = null
+        return true
+    }
+
+    fun matches(ports: Pair<Int, Int>?): Boolean = verification(ports) != null
 
     @Synchronized fun removePorts(ids: List<Int>) {
         fun Pair<Int, Int>.affected() = first in ids || second in ids
         if (pending?.ports?.affected() == true) pending = null
-        if (verified?.affected() == true) verified = null
+        if (verified?.ports?.affected() == true) verified = null
     }
 }

@@ -10,6 +10,14 @@ internal enum class UsbAudioFocusInterruption(val code: String, val message: Str
 
 internal class UsbAudioFocusException(val interruption: UsbAudioFocusInterruption) : IOException(interruption.message)
 
+internal enum class UsbOutputRouteFailure(val message: String) {
+    PREFERENCE_REJECTED("系统未能选定 USB 音频输出"),
+    NOT_ROUTED("音频未路由至已验证的 USB 输出"),
+    CHANGED("USB 输出路由已切换，送音已停止"),
+}
+
+internal class UsbOutputRouteException(val failure: UsbOutputRouteFailure) : IOException(failure.message)
+
 internal fun isUsbAudioFocusLoss(change: Int): Boolean = change == AudioManager.AUDIOFOCUS_LOSS ||
     change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK
 
@@ -17,6 +25,7 @@ internal fun isTelephoneAudioMode(mode: Int): Boolean = mode == AudioManager.MOD
 
 internal class UsbAudioFocusLifetime {
     private var interruption: UsbAudioFocusInterruption? = null
+    private var routeFailure: UsbOutputRouteFailure? = null
     private var requestReturned = false
     private var closed = false
     private var released = false
@@ -35,6 +44,13 @@ internal class UsbAudioFocusLifetime {
         closed = true
     }
 
+    @Synchronized fun stopForRouteFailure(failure: UsbOutputRouteFailure): Boolean {
+        if (closed || interruption != null) return false
+        routeFailure = failure
+        closed = true
+        return true
+    }
+
     @Synchronized fun takeRelease(): Boolean {
         if (!requestReturned || released || !closed && interruption == null) return false
         released = true
@@ -43,6 +59,7 @@ internal class UsbAudioFocusLifetime {
 
     @Synchronized fun throwInterruption() {
         interruption?.let { throw UsbAudioFocusException(it) }
+        routeFailure?.let { throw UsbOutputRouteException(it) }
     }
 
     @Synchronized fun requireOpen() {

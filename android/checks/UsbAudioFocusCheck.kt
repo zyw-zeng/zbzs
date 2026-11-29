@@ -23,6 +23,7 @@ fun main() {
     loss.close()
     val reported = runCatching { loss.requireOpen() }.exceptionOrNull() as UsbAudioFocusException
     check(reported.interruption.code == "audio_focus_lost")
+    check(!loss.stopForRouteFailure(UsbOutputRouteFailure.CHANGED))
 
     val denied = UsbAudioFocusLifetime()
     denied.requestFinished()
@@ -39,6 +40,17 @@ fun main() {
     check(cancelled.takeRelease())
     check(!cancelled.interrupt(UsbAudioFocusInterruption.LOST))
     check(runCatching { cancelled.requireOpen() }.exceptionOrNull() is IOException)
+    check(!cancelled.stopForRouteFailure(UsbOutputRouteFailure.CHANGED))
+
+    val rerouted = UsbAudioFocusLifetime()
+    rerouted.requestFinished()
+    check(rerouted.stopForRouteFailure(UsbOutputRouteFailure.CHANGED))
+    check(!rerouted.interrupt(UsbAudioFocusInterruption.LOST))
+    check(!rerouted.stopForRouteFailure(UsbOutputRouteFailure.PREFERENCE_REJECTED))
+    rerouted.close()
+    val routeError = runCatching { rerouted.requireOpen() }.exceptionOrNull() as UsbOutputRouteException
+    check(routeError.failure == UsbOutputRouteFailure.CHANGED)
+    check(rerouted.takeRelease() && !rerouted.takeRelease())
 
     val next = UsbAudioFocusLifetime()
     next.requestFinished()

@@ -401,6 +401,8 @@ Android 将手动开场或恢复的本机许可绑定到服务端接受的场次
 
 Android 在有效 USB 路由上检查 `AudioTrack` 播放头。播放头走过路由检测写入的静音并越过语音 PCM 第一帧后，发送一次 `playing`。播放头到达语音结束位置，再记录 `completed`。首次写入语音 PCM 前仍持久保存任务去重状态。回执描述本机播放，观众端是否可听通过独立设备核验。[Android AudioTrack](https://developer.android.com/reference/android/media/AudioTrack#getPlaybackHeadPosition())
 
+USB 仍被系统识别时，选定输出被拒绝、静音探测期间未切至目标设备或播放中的实际路由漂移，都可使当前回送验证失效。终端终止音轨，在核对当前任务、连接、租约及同一次回送验证后撤销本机许可。随后提交任务失败回执，再上报 `route_status` 的 `usb_ready=false`。服务端暂停值守场次并撤销旧代次。普通音频下载、文件校验和焦点中断沿用各自的回执流程。新通过的回送验证受独立版本保护，恢复仍由现场确认。[Android 实际路由接口](https://developer.android.com/reference/android/media/AudioRouting#getRoutedDevice())
+
 终端先释放当前播放槽，再发送终态回执。服务端可在处理回执的同一轮派发下一条。任务回执绑定接收该任务的 WebSocket，连接更换后不会通过新连接发送旧回执。
 
 `config_revision` 固定任务使用的版本，`generation` 负责隔离已撤销的场次指令。Android 下载前和开始送音前再次核对 `session_id`、代次、租约和期限。租约只由服务端发放、续期或撤回。

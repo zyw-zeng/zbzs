@@ -460,12 +460,20 @@ internal class PlaybackService : Service() {
             try {
                 val pcm = loadAudio(job, payload)
                 if (!valid(job)) throw IOException("播放授权已过期")
-                audio.play(pcm, { valid(job) }, {
-                    if (!rememberStarted(job.taskId)) throw IOException("无法保存播放状态")
-                }, onFocusInterrupted = { interruption ->
-                    finishFocusInterruption(job, interruption)
-                }) {
-                    acknowledge(job, "playing")
+                val route = audio.route()
+                val output = route.output ?: throw IOException("未发现 USB 音频输出")
+                val proof = VerifiedRoute.verification(route) ?: throw IOException("USB 回送待验证")
+                try {
+                    audio.playOn(output, pcm, { valid(job) && VerifiedRoute.isCurrent(proof) }, {
+                        if (!rememberStarted(job.taskId)) throw IOException("无法保存播放状态")
+                    }, onFocusInterrupted = { interruption ->
+                        finishFocusInterruption(job, interruption)
+                    }) {
+                        acknowledge(job, "playing")
+                    }
+                } catch (error: UsbOutputRouteException) {
+                    finishUsbRouteFailure(job, proof, error.failure)
+                    return@execute
                 }
                 finishDelivery(job, "completed", "上条播放已送达本机 USB")
             } catch (error: Exception) {
@@ -485,6 +493,30 @@ internal class PlaybackService : Service() {
                     else -> error.message ?: "上条播放失败"
                 }
                 finishDelivery(job, reason, description, if (reason == "failed") "media_or_usb_error" else reason)
+            }
+        }
+    }
+
+    private fun finishUsbRouteFailure(job: Delivery, proof: UsbLoopbackVerification.Attempt, failure: UsbOutputRouteFailure) {
+        main.post {
+            deliveries.finish(job) {
+                val current = lease
+                if (!ownsSocket(job.socket) || job.stopped || current == null || current.id != job.lease.id ||
+                    current.scene != job.lease.scene || !PlaybackStatus.connected ||
+                    !PlaybackStatus.allowsPlayback(job.lease.scene) || AppState.api.installationRevoked ||
+                    !credentialIsCurrent()) return@finish
+                if (!VerifiedRoute.invalidate(proof)) {
+                    acknowledge(job, "failed", "media_or_usb_error")
+                    return@finish
+                }
+                job.stopped = true
+                PlaybackStatus.stopVersion.incrementAndGet()
+                lastFinished = failure.message
+                stopAudio(failure.message)
+                noticeIssue = PLAYBACK_USB_CHECK
+                acknowledge(job, "failed", "media_or_usb_error")
+                job.socket.send(routeMessage("route_status").toString())
+                updateNotification()
             }
         }
     }
