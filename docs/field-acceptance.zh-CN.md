@@ -26,6 +26,8 @@ $roomKey = '替换为已授权房间标识'
 
 首条命令读取迁移、工作区和房间授权、绑定、来源配置及 worker 心跳。第二条另行调用已授权房间的下游状态接口并观察评论。让测试观众在 20 秒窗口内发一条可识别的新评论。`source_probe=online` 表示核对到开播，`source_observation=received` 表示观察到评论。用 Android 商户账号启动影子场次，核对 HTTP 当前场次与 WebSocket 开播通知对应同一平台场次，再从最近弹幕核对实际文本与 UTC 接收时间。预检的评论样本使用时间和新鲜性字段。
 
+首次部署用独立空库验证预检返回 `database=migration_needed`、`source_probe=not_checked`。执行迁移后应返回 `database=ready`。尚未录入授权时继续等待房间资格。数据库连接或读取失败时核对 `database=unavailable`。
+
 在隔离联调中启动命令行观察，在窗口内撤销测试房间的授权，再发送模拟评论。核对结束复核显示授权不可用、`source_probe=authorization_changed`、观察摘要为空，退出码为 2。另在观察期停止 worker，核对心跳过期或停止后预检判为未就绪。授权或绑定恢复后，按当前房间重新观察。
 
 首次接入、尚未确定来源时间单位时，在观察命令末尾加 `--diagnose-timestamps`。请在观察窗口内发送数条新评论，查看 `timestamp_evidence`。最多统计 20 条明确匹配本次平台场次的评论。`fields` 分别显示 `common.createTime` 和 `eventTime` 按秒或毫秒解释后与接收时间相距不超过 60 秒的样本数，以及缺失、无效和窗口外的样本数。`source_message_id` 提供标识出现、去重及重复数量，便于与现场发送数量对照。连续样本支持同一字段与单位后，再写入配置并单独验收 `fresh_comment`。

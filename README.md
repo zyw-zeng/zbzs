@@ -31,6 +31,8 @@ if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 
 `check` 只校验配置值。加 `--probe-source` 会核对评论服务的版本、密钥和能力。首次部署及版本升级先执行 `migrate`，也可在此次启动中使用 `serve --migrate --host 127.0.0.1 --port 8010`。`serve` 先启动 API 并等待 `/readyz`，真实来源已配置时再启动 worker。演示配置只启动 API。等启动器输出 `status` 为 `ready` 后再访问服务。在前台按 Ctrl+C 停止本次 `serve` 启动的进程。若只需自检，在同一 `serve` 命令加 `--verify-only`，启动器核对 API 就绪及本次启动的 worker 心跳后自行退出。
 
+现场预检返回 `checks.database=migration_needed` 时，数据库可访问，迁移记录缺失或版本待更新。使用同一 `.env` 执行 `migrate` 后重查。返回 `unavailable` 时，先核对连接、权限和数据库可读性。[现场预检](docs/field-acceptance.zh-CN.md#1-核对评论源)
+
 源模式首次就绪后，启动器持续检查本批 worker。worker 退出，或进程仍在但连续两次确认心跳已失效时，启动器回收旧进程并从 6 秒后开始重试，连续失败时逐次增加等待，最长 60 秒。API 进程继续运行。排查时按 `worker_exited` 或 `worker_heartbeat_stalled` 区分原因，并用 `worker_restart_scheduled`、`worker_restart_failed` 和 `worker_restarted` 对照管理页的 worker 编号。旧来源租约到期后，值守场次暂停并废弃旧任务。新 worker 就绪后，由现场人员在 Android 核对并手动恢复。API 进程提前退出时，启动器结束同批进程并返回失败。[停声与恢复验收](docs/field-acceptance.zh-CN.md#4-验证停声)
 
 填写自定义 `ZBZS_MINIMAX_ENDPOINT` 时使用有效的 HTTPS 地址，并将 API 密钥单独填入 `ZBZS_MINIMAX_API_KEY`。启动检查报告错误时只显示变量名。开播检查中的语音服务配置表示地址、密钥和模型通过本地校验，供应商访问及音色权限通过试听确认。仅观察评论的试点可先留空语音凭据。

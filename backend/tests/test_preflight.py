@@ -24,6 +24,33 @@ def test_preflight_reports_missing_environment_without_network(monkeypatch, caps
     assert outcome["checks"]["source_probe"] == "not_checked"
 
 
+def test_preflight_distinguishes_unmigrated_database_from_unavailable(monkeypatch, capsys, tmp_path):
+    from app import preflight
+
+    database = tmp_path / "unmigrated.sqlite3"
+    database.touch()
+    monkeypatch.setenv("ZBZS_DATABASE_URL", f"sqlite+pysqlite:///{database.as_posix()}")
+    monkeypatch.setenv("ZBZS_DOUYINLIVE_HTTP_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("ZBZS_DOUYINLIVE_WS_URL", "ws://127.0.0.1:9")
+    monkeypatch.setenv("ZBZS_DOUYINLIVE_API_KEY", "unmigrated-fixture")
+    monkeypatch.setenv("ZBZS_FIXTURE_SOURCE", "0")
+
+    async def unexpected_probe(*_args, **_options):
+        pytest.fail("An unmigrated database cannot authorize a room probe")
+
+    monkeypatch.setattr(DouyinLiveAdapter, "probe", unexpected_probe)
+    args = ["--workspace", "worker-merchant", "--room-key", ROOM_KEY, "--probe-source"]
+    assert preflight.main(args) == 2
+    outcome = json.loads(capsys.readouterr().out)
+    assert outcome["checks"]["database"] == "migration_needed"
+    assert outcome["checks"]["source_probe"] == "not_checked"
+    assert database.stat().st_size == 0
+
+    database.write_bytes(b"invalid SQLite file" * 64)
+    assert preflight.main(args) == 2
+    assert json.loads(capsys.readouterr().out)["checks"]["database"] == "unavailable"
+
+
 def test_preflight_reports_authorized_cutoff_and_checks_requested_duration(real_source_client, monkeypatch, capsys):
     from app import preflight
 

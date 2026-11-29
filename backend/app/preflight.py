@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import inspect, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -115,7 +115,8 @@ def database_checks(args, checks, now) -> RoomAuthorizationSnapshot | None:
             with Session(engine) as db:
                 if engine.dialect.name == "postgresql":
                     db.connection(execution_options={"isolation_level": "REPEATABLE READ"})
-                if not current_revision(db.connection()):
+                connection = db.connection()
+                if not inspect(connection).has_table("alembic_version") or not current_revision(connection):
                     checks["database"] = "migration_needed"
                     return
                 checks["database"] = "ready"
