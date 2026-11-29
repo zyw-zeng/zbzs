@@ -1,13 +1,15 @@
+from contextlib import ExitStack
 from datetime import datetime, timedelta
+from threading import Event
 from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
-from app import worker
+from app import runtime, runtime_stream, start_readiness, worker
 from app.config import Settings
-from app.db import reserve_sqlite_writer, utc_now
+from app.db import as_utc, reserve_sqlite_writer, utc_now
 from app.main import create_app
 from app.models import AuditEvent, AuthSession
 from app.runtime_models import DeviceSignal, LiveSession, PlaybackTask
@@ -51,6 +53,98 @@ def acknowledge(stream, task, *states):
     for sequence, status in enumerate(states, 1):
         stream.send_json({"v": 1, "type": "playback_ack", **identity, "event_id": str(uuid4()),
                           "ack_seq": sequence, "payload": {"status": status}})
+
+
+def test_transfer_releases_destination_after_previous_stop_deadline(real_source_client, monkeypatch):
+    client = real_source_client
+    android, original_token, original_id = provision(client)
+    sessions = client.app.state.session_factory
+    with sessions() as db:
+        owner = db.get(LiveSession, original_id).user_id
+    admin = login(client, "platform-admin", "local-worker-admin-only", "web")
+    second_key = "106000138"
+    data(send(client, "POST", f"/admin/users/{owner}/room-grants", admin, {
+        "room_key": second_key, "authorization_ref": "LOCAL-TRANSFER-WINDOW", "valid_until": "2099-12-31",
+        "allow_playback": True,
+    }), 201)
+    room = data(send(client, "POST", "/rooms", android, {"room_key": second_key, "label": "已停止的直播间"}), 201)["id"]
+    backup_id, backup_token = register(client, android, "备用设备")
+    previous = data(send(client, "POST", "/app/sessions", android,
+                         {"room_id": room, "device_id": backup_id, "mode": "attended"}), 201)["id"]
+    clock = utc_now()
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(clock.timestamp(), tz)
+
+    for module in (runtime, runtime_stream):
+        monkeypatch.setattr(module, "datetime", FrozenDateTime)
+    for module in (worker, start_readiness):
+        monkeypatch.setattr(module, "utc_now", lambda: clock)
+
+    hold = Event()
+    waiting = Event()
+    release = Event()
+    tick = runtime_stream.tick
+
+    def hold_backup_tick(app, token, *args, **kwargs):
+        if token == backup_token and hold.is_set():
+            waiting.set()
+            assert release.wait(10)
+        return tick(app, token, *args, **kwargs)
+
+    monkeypatch.setattr(runtime_stream, "tick", hold_backup_tick)
+
+    def control(scene_id, action, generation):
+        return send(client, "POST", f"/app/sessions/{scene_id}/controls", android,
+                    {"action": action, "expected_generation": generation})
+
+    def activate(scene_id, stream):
+        assert sync_usb(stream, hello=True)["payload"]["status"] == "idle"
+        data(control(scene_id, "start", 0), 202)
+        assert stream.receive_json()["payload"]["status"] == "starting"
+        subscription = worker.claim_source(sessions)
+        assert subscription.session_id == scene_id
+        assert worker.maintain_source(sessions, subscription, PLATFORM_SESSION_ID)
+        assert stream.receive_json()["payload"]["status"] == "active"
+        return subscription.generation
+
+    with ExitStack() as devices:
+        backup = devices.enter_context(connect(client, backup_token))
+        previous_generation = activate(previous, backup)
+        stopping = data(control(previous, "stop", previous_generation), 202)
+        assert stopping["status"] == "stopping" and backup.receive_json()["payload"]["status"] == "stopping"
+        with sessions() as db:
+            deadline = as_utc(db.get(LiveSession, previous).lease_expires_at)
+        clock = deadline - timedelta(seconds=1)
+        assert sync_usb(backup)["type"] == "heartbeat_ack"
+        original = devices.enter_context(connect(client, original_token))
+        generation = activate(original_id, original)
+        command = {"device_id": backup_id, "expected_generation": generation}
+        transfer = f"/app/sessions/{original_id}/device-transfer"
+        readiness = f"/app/rooms/{room}/start-readiness?mode=attended&device_id={backup_id}"
+
+        hold.set()
+        try:
+            assert waiting.wait(4)
+            clock = deadline - timedelta(milliseconds=1)
+            before = send(client, "POST", transfer, android, command, key="transfer-after-lease")
+            assert before.status_code == 409 and before.json()["error"]["code"] == "device_busy"
+            clock = deadline
+            checks = data(send(client, "GET", readiness, android))["checks"]
+            assert checks["device"] == "usb_ready" and checks["occupancy"] == "available"
+            with sessions() as db:
+                assert db.get(LiveSession, previous).status == "stopping"
+            moved = data(send(client, "POST", transfer, android, command, key="transfer-after-lease"))
+            assert (moved["status"], moved["device_id"], moved["generation"]) == ("paused", backup_id, generation + 1)
+            with sessions() as db:
+                ended = db.get(LiveSession, previous)
+                assert (ended.status, ended.stop_confirmation, as_utc(ended.ended_at)) == ("ended", "lease_expired", deadline)
+        finally:
+            release.set()
+        assert backup.receive_json()["payload"]["status"] == "paused"
+        assert original.receive_json()["type"] == "cancel"
 
 
 def test_same_scene_transfer_fences_old_device_and_preserves_delivery_history(transfer_client):

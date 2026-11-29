@@ -392,12 +392,19 @@ def transfer_session_device(session_id: str, payload: DeviceTransfer, request: R
             or not row.started_at or not row.platform_session_id):
         raise ApiError(409, "transfer_not_available", "当前场次无法转移到此设备。")
 
+    # An expired stop frees the destination even before its device or worker polls again.
+    prior_stop = db.scalar(select(LiveSession).where(
+        LiveSession.device_id == device.id, LiveSession.workspace_id == row.workspace_id,
+        LiveSession.status == "stopping",
+    ).with_for_update())
     now = datetime.now(UTC)
     grant = room_grant(db, row, now)
     if not grant or not grant.allow_playback:
         raise ApiError(403, "room_authorization_required", "房间权限不允许当前模式。")
     if not device_route_ready(db, row.workspace_id, device.id, now):
         raise ApiError(409, "device_route_unavailable", "请在备用 Android 连接并确认 USB 音频路由。")
+    if prior_stop is not None:
+        finish_stop(prior_stop, now)
     occupied = db.scalar(select(LiveSession.id).where(
         LiveSession.device_id == device.id, LiveSession.status.in_(OCCUPIED),
     ).limit(1))
