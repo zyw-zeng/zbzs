@@ -575,7 +575,8 @@ export async function renderSettings(container, api, user, signal, { faqId, audi
     let confirming = false;
 
     function updateActions() {
-      room.disabled = Boolean(item?.id);
+      if (item?.room_id) room.value = item.room_id;
+      room.disabled = processing || Boolean(item?.id);
       publish.hidden = !item?.id;
       withdraw.hidden = item?.published_revision == null;
       confirmation.hidden = !confirming;
