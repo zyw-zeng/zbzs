@@ -14,7 +14,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import event, select
 
-from app import runtime, runtime_stream, security, worker
+from app import runtime, runtime_stream, security, start_readiness, worker
 from app.adapters.douyinlive import CommentCandidate, RoomProbe, RoomStatus
 from app.adapters.minimax import AudioResult
 from app.config import Settings
@@ -446,6 +446,81 @@ def test_socket_keeps_usb_state_when_optional_hardware_label_cannot_be_stored(re
         with sessions() as db:
             signal = db.get(DeviceSignal, device_id)
             assert not signal.usb_ready and signal.route is None
+
+
+def test_source_activation_requires_same_current_usb_heartbeat_as_start_check(real_source_client, monkeypatch):
+    client = real_source_client
+    android, device, session_id = provision(client)
+    state = client.app.state
+    sessions = state.session_factory
+    path = f"/app/sessions/{session_id}"
+    draft = data(send(client, "GET", path, android))
+    device_id = draft["device_id"]
+    readiness = f"/app/rooms/{draft['room_id']}/start-readiness?mode=attended&device_id={device_id}"
+    clock = utc_now()
+    reported_at = clock
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(clock.timestamp(), tz)
+
+    for module in (runtime, runtime_stream):
+        monkeypatch.setattr(module, "datetime", FrozenDateTime)
+    for module in (worker, start_readiness):
+        monkeypatch.setattr(module, "utc_now", lambda: clock)
+
+    hold = Event()
+    waiting = Event()
+    release = Event()
+    tick = runtime_stream.tick
+
+    def wait_for_source(*args, **kwargs):
+        if hold.is_set():
+            waiting.set()
+            assert release.wait(10)
+        return tick(*args, **kwargs)
+
+    monkeypatch.setattr(runtime_stream, "tick", wait_for_source)
+    heartbeat = {"v": 1, "type": "heartbeat", "payload": {"usb_ready": True, "route": "USB"}}
+    with client.websocket_connect(PREFIX + "/devices/stream", headers={"Authorization": f"Bearer {device}"}) as stream:
+        stream.send_json({**heartbeat, "type": "hello"})
+        assert stream.receive_json()["payload"]["status"] == "idle"
+        assert data(send(client, "GET", readiness, android))["checks"]["device"] == "usb_ready"
+        data(send(client, "POST", path + "/controls", android, {"action": "start", "expected_generation": 0}), 202)
+        assert stream.receive_json()["payload"]["status"] == "starting"
+
+        hold.set()
+        try:
+            assert waiting.wait(4)
+            clock = reported_at - timedelta(seconds=1)
+            assert data(send(client, "GET", readiness, android))["checks"]["device"] == "offline"
+            subscription = worker.claim_source(sessions)
+            assert subscription and not worker.maintain_source(sessions, subscription, PLATFORM_SESSION_ID)
+            with sessions() as db:
+                signal = db.get(DeviceSignal, device_id)
+                row = db.get(LiveSession, session_id)
+                assert signal.usb_ready and as_utc(signal.seen_at) == reported_at
+                assert (row.status, row.status_reason_code, row.lease_id) == ("paused", "device_route_unavailable", None)
+        finally:
+            release.set()
+        paused = stream.receive_json()
+        assert paused["payload"]["status_reason_code"] == "device_route_unavailable"
+        stream.send_json(heartbeat)
+        assert stream.receive_json()["type"] == "heartbeat_ack"
+        assert data(send(client, "GET", readiness, android))["checks"]["device"] == "usb_ready"
+
+        data(send(client, "POST", path + "/controls", android, {"action": "resume", "expected_generation": paused["generation"]}))
+        assert stream.receive_json()["payload"]["status"] == "starting"
+        recovered = worker.claim_source(sessions)
+        assert recovered and worker.maintain_source(sessions, recovered, PLATFORM_SESSION_ID)
+        assert stream.receive_json()["payload"]["status"] == "active"
+        comment = CommentCandidate(QUESTION, "fresh-after-clock-change", clock, clock, PLATFORM_SESSION_ID, True)
+        worker.record_comment(sessions, recovered, comment)
+        current = worker.claim_generation(sessions, "reply")
+        worker.finish_generation(sessions, current, state.runtime_media, audio=sample_audio())
+        play = stream.receive_json()
+        assert play["type"] == "play" and play["task_id"] == current.task_id and play["generation"] == recovered.generation
 
 
 def candidate(message_id, source_at, text=QUESTION):

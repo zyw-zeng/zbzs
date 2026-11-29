@@ -28,10 +28,11 @@ from .narration_runtime import MAX_NARRATION_MS, NARRATION_ORIGIN, current_task_
 from .provider_usage import lock_provider_workspace, reserve_provider_call
 from .reply_decisions import (ReplyDecision, all_product_evidence_current, current_product_evidence, determine_reply,
                               model_question, protected_comment_reason)
-from .runtime import (SIGNAL_TIMEOUT, controller_valid_until, expire_active, faq_revision, finish_stop, id_value, incident,
-                      invalidate, lease_deadline, media_directory, reply_deadline, reply_queue_blocked, request_scene_stop, room_grant)
+from .runtime import (controller_valid_until, device_route_ready, expire_active, faq_revision, finish_stop, id_value,
+                      incident, invalidate, lease_deadline, media_directory, reply_deadline, reply_queue_blocked,
+                      request_scene_stop, room_grant)
 from .runtime_contracts import playback_dispatch_deadline
-from .runtime_models import CommentEvent, DeviceSignal, LiveSession, PlaybackTask, occupied
+from .runtime_models import CommentEvent, LiveSession, PlaybackTask, occupied
 from .runtime_source_config import SourceConfig
 from .worker_db import worker_db, worker_transaction
 from .worker_health import finalize_heartbeat, publish_heartbeats
@@ -119,8 +120,7 @@ def authorization(db, row, now):
     if row.mode == "attended":
         if not grant.allow_playback:
             return None, None, "authorization_revoked"
-        signal = db.get(DeviceSignal, row.device_id)
-        if not signal or not signal.usb_ready or as_utc(signal.seen_at) <= now - SIGNAL_TIMEOUT:
+        if not device_route_ready(db, row.workspace_id, row.device_id, now):
             return None, None, "device_route_unavailable"
     return grant, min(controller_deadline, as_utc(entitlement.valid_until)), None
 
