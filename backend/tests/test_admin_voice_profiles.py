@@ -1,8 +1,76 @@
+from fastapi.testclient import TestClient
+
+from app.adapters.douyinlive import DouyinLiveAdapter
 from app.adapters.minimax import MiniMaxTTS
+from app.config import Settings
 from app.db import utc_now
+from app.main import create_app
 from app.models import Entitlement, Membership, VoiceProfile, Workspace
+from app.schema import upgrade_database
 from test_foundation import call, client, login, onboard
 from test_runtime import data
+
+
+def test_production_onboarding_requires_approved_default_voice(tmp_path, monkeypatch):
+    for key, value in {
+        "ZBZS_DOUYINLIVE_HTTP_URL": "http://127.0.0.1:9",
+        "ZBZS_DOUYINLIVE_WS_URL": "ws://127.0.0.1:9",
+        "ZBZS_DOUYINLIVE_API_KEY": "local-voice-onboarding-source-only",
+        "ZBZS_DOUYINLIVE_TIMESTAMP_UNIT": "seconds",
+        "ZBZS_DOUYINLIVE_TIMESTAMP_FIELD": "common.createTime",
+        "ZBZS_MEDIA_DIR": str(tmp_path / "media"),
+    }.items():
+        monkeypatch.setenv(key, value)
+
+    def unexpected_provider_call(*_args, **_kwargs):
+        raise AssertionError("Voice provisioning and start readiness must not call a provider")
+
+    monkeypatch.setattr(DouyinLiveAdapter, "probe", unexpected_provider_call)
+    monkeypatch.setattr(MiniMaxTTS, "synthesize", unexpected_provider_call)
+    app = create_app(Settings(
+        database_url="sqlite+pysqlite:///" + (tmp_path / "source.sqlite3").as_posix(),
+        signing_key="local-production-voice-onboarding-key",
+        bootstrap_admin_username="test_admin",
+        bootstrap_admin_password="Test-only-pass-123",
+    ))
+    upgrade_database(app.state.engine)
+    with TestClient(app) as production:
+        admin = login(production, "test_admin", "Test-only-pass-123")["access_token"]
+        _, _, owner = onboard(production, admin, "production-voice-owner")
+        web = login(production, owner["username"], owner["initial_password"])["access_token"]
+        android = login(production, owner["username"], owner["initial_password"], "android")["access_token"]
+        admin_path = f"/admin/users/{owner['id']}"
+        voices = f"{admin_path}/voice-profiles"
+        assert data(call(production, "GET", voices, admin))["items"] == []
+        assert data(call(production, "GET", "/voice-profiles", web))["items"] == []
+
+        settings = call(production, "GET", "/settings", web)
+        assert data(settings)["voice_profile_id"] is None
+        room_key = "100900001"
+        data(call(production, "POST", f"{admin_path}/room-grants", admin, {"Idempotency-Key": "approved-room"},
+                  json={"room_key": room_key, "authorization_ref": "approved-room-1",
+                        "valid_until": "2099-12-31", "allow_playback": True}), 201)
+        room = data(call(production, "POST", "/rooms", web, {"Idempotency-Key": "join-approved-room"},
+                         json={"room_key": room_key, "label": "试点房间"}), 201)
+        readiness = f"/app/rooms/{room['id']}/start-readiness?mode=attended"
+        first = data(call(production, "GET", readiness, android))["checks"]
+        assert first["room_authorization"] == "valid" and first["source"] == "configured"
+        assert first["voice"] == "missing"
+
+        voice = data(call(production, "POST", voices, admin, {"Idempotency-Key": "approved-voice"}, json={
+            "provider_voice_id": "female-shaonv", "label": "已获准的标准女声",
+        }), 201)
+        assert voice["enabled"] and not voice["is_default"]
+        assert data(call(production, "GET", "/settings", android)) == data(settings)
+        assert data(call(production, "GET", readiness, android))["checks"]["voice"] == "missing"
+        audit = data(call(production, "GET", f"{admin_path}/audit", admin))["items"]
+        approval, = (entry for entry in audit if entry["action"] == "operator_provision_voice")
+        assert approval["changes"]["voice_label"] == voice["label"]
+
+        selected = data(call(production, "PATCH", "/settings", web, {"If-Match": settings.headers["ETag"]},
+                             json={"voice_profile_id": voice["id"]}))
+        assert selected["voice_profile_id"] == voice["id"]
+        assert data(call(production, "GET", readiness, android))["checks"]["voice"] == "ready"
 
 
 def test_admin_records_approved_voice_without_changing_default(client, monkeypatch):
@@ -81,7 +149,7 @@ def test_admin_voice_availability_clears_default_and_requires_current_version(cl
     merchant = login(client, owner["username"], owner["initial_password"])["access_token"]
     path = f"/admin/users/{owner['id']}/voice-profiles"
     voice, = data(call(client, "GET", path, admin))["items"]
-    assert voice["enabled"] and voice["is_default"]
+    assert voice["provider_voice_id"] == "female-shaonv" and voice["enabled"] and voice["is_default"]
     endpoint = f"{path}/{voice['id']}"
     before = call(client, "GET", "/settings", merchant)
     disable = {"enabled": False, "reason": "试点音色授权到期"}

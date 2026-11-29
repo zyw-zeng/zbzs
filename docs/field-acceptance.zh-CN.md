@@ -34,6 +34,8 @@ $roomKey = '替换为已授权房间标识'
 
 获准送音后更新房间授权，并把核验所得时间字段与单位录入同一 `.env`。字段支持 `common.createTime` 或 `eventTime`，单位支持 `seconds` 或 `milliseconds`。设置 MiniMax 密钥并重新启动配置进程。在管理员的商户详情录入已获准音色，并核对管理记录。商户在 Web 或 Android 选中该音色，试听后保存为默认。实际开启值守助播前再检查一次。
 
+使用新建的正式来源商户核对开户流程。录入音色前，管理员和商户的可用列表均应为空，Android 的值守开播检查提示缺少默认音色。管理员录入后，商户在 Web 刷新音色列表或在 Android 同步配置，核对新选项可见、默认仍为空。商户保存默认后，再从另一端刷新配置并核对相同音色和开播检查结果。
+
 ```powershell
 & $python -m app.launch --env-file .env run preflight --workspace $workspace --room-key $roomKey --mode attended --observe-seconds 20
 ```

@@ -317,13 +317,16 @@ def create_user(payload: CreateUserInput, request: Request, admin: Principal = D
         except IntegrityError as exc:
             raise ApiError(409, "username_taken", "此账号已存在") from exc
         entitlement = Entitlement(workspace_id=workspace.id, valid_until=cutoff)
-        voice = VoiceProfile(workspace_id=workspace.id, label="标准女声", provider_voice_id="female-shaonv")
-        db.add_all([Membership(workspace_id=workspace.id, user_id=user.id), entitlement, voice])
-        db.flush()
-        db.add(WorkspaceSettings(workspace_id=workspace.id, voice_profile_id=voice.id))
+        db.add_all([Membership(workspace_id=workspace.id, user_id=user.id), entitlement])
+        shared = WorkspaceSettings(workspace_id=workspace.id)
         settings = request.app.state.settings
         if settings.dev_mode and settings.demo_grants:
+            voice = VoiceProfile(workspace_id=workspace.id, label="标准女声", provider_voice_id="female-shaonv")
+            db.add(voice)
+            db.flush()
+            shared.voice_profile_id = voice.id
             db.add(RoomGrant(workspace_id=workspace.id, room_key=settings.demo_room_key, allow_playback=True))
+        db.add(shared)
         audit(request, db, admin, user, workspace, "create_user", {"valid_until": iso(cutoff)})
         return 201, {**user_data(user, workspace, entitlement), "initial_password": password}, REDACT_HEADERS
 
