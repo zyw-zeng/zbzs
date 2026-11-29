@@ -223,6 +223,87 @@ def test_launcher_stops_api_when_worker_never_reports_ready(monkeypatch, tmp_pat
     assert marked == [created[1][1]["ZBZS_LAUNCH_WORKER_ID"]]
 
 
+@pytest.mark.parametrize("stalled_operation", ["startup_read", "stop_record"])
+def test_launcher_returns_and_reaps_children_when_database_io_stalls(monkeypatch, tmp_path, stalled_operation):
+    from app import launch
+
+    entered = Event()
+    release = Event()
+    children = []
+    issued_ids = []
+
+    class Child:
+        returncode = None
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            self.returncode = 0
+
+        def wait(self, timeout):
+            assert self.returncode is not None
+
+    def spawn(module, _args, environment):
+        child = Child()
+        children.append((module, child))
+        if module == "app.worker":
+            issued_ids.append(environment["ZBZS_LAUNCH_WORKER_ID"])
+        return child
+
+    def database_read(_engine, identity):
+        assert identity == issued_ids[0]
+        if stalled_operation == "startup_read":
+            entered.set()
+            assert release.wait(5)
+        return "online"
+
+    class DatabaseSession:
+        def __init__(self, _engine):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            pass
+
+        def begin(self):
+            return self
+
+        def execute(self, _statement):
+            if stalled_operation == "stop_record":
+                assert all(child.poll() is not None for _, child in children)
+                entered.set()
+                assert release.wait(5)
+
+    monkeypatch.setattr(launch, "spawn", spawn)
+    monkeypatch.setattr(launch, "api_is_ready", lambda *_args: True)
+    monkeypatch.setattr(launch, "worker_heartbeat_state", database_read)
+    monkeypatch.setattr(launch, "Session", DatabaseSession)
+    monkeypatch.setattr(launch, "WORKER_STOP_RECORD_SECONDS", 0.15, raising=False)
+    monkeypatch.setattr(launch, "create_engine_for", lambda _settings: SimpleNamespace(
+        dispose=lambda: None, dialect=SimpleNamespace(name="sqlite"),
+    ))
+    config = SimpleNamespace(mode="source", environment={"ZBZS_DATABASE_URL": "sqlite:///fixture.db"},
+                             sqlite_path=None, media_dir=tmp_path)
+    args = launch.options(["serve", "--verify-only", "--startup-timeout", "1"])
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending = executor.submit(launch.serve, config, args)
+        try:
+            assert entered.wait(3)
+            assert pending in wait([pending], timeout=2)[0], "database I/O is still blocking the supervisor"
+            if stalled_operation == "startup_read":
+                with pytest.raises(launch.LaunchFailure, match="worker"):
+                    pending.result()
+            else:
+                assert pending.result() == 0
+            assert [module for module, _ in children] == ["uvicorn", "app.worker"]
+            assert all(child.poll() is not None for _, child in children)
+        finally:
+            release.set()
+
+
 def test_running_launcher_recovers_only_worker_and_backs_off_until_it_is_healthy(monkeypatch, tmp_path, capsys):
     from app import launch
 
@@ -352,7 +433,7 @@ def test_launcher_restarts_live_worker_only_after_two_consecutive_stale_heartbea
     monkeypatch.setattr(launch, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
     monkeypatch.setattr(launch, "spawn", spawn)
     monkeypatch.setattr(launch, "api_is_ready", lambda *_args: True)
-    monkeypatch.setattr(launch, "worker_is_ready", lambda *_args: True)
+    monkeypatch.setattr(launch, "worker_ready_check", lambda *_args: lambda: True)
     monkeypatch.setattr(launch, "start_worker_heartbeat_check", probe, raising=False)
     monkeypatch.setattr(launch, "create_engine_for", lambda _settings: SimpleNamespace(dispose=lambda: None))
     monkeypatch.setattr(launch, "mark_worker_stopped", lambda _engine, identity: marked.append(identity))
@@ -522,7 +603,7 @@ def test_launcher_cleans_replacement_if_readiness_probe_is_interrupted(monkeypat
     monkeypatch.setattr(launch, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
     monkeypatch.setattr(launch, "spawn", spawn)
     monkeypatch.setattr(launch, "api_is_ready", lambda *_args: True)
-    monkeypatch.setattr(launch, "worker_is_ready", worker_ready)
+    monkeypatch.setattr(launch, "worker_ready_check", lambda engine, identity: lambda: worker_ready(engine, identity))
     monkeypatch.setattr(launch, "create_engine_for", lambda _settings: SimpleNamespace(dispose=lambda: disposed.append(True)))
     monkeypatch.setattr(launch, "mark_worker_stopped", lambda _engine, identity: marked.append(identity))
     config = SimpleNamespace(mode="source", environment={"ZBZS_DATABASE_URL": "sqlite:///test.db"},

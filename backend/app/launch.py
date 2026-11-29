@@ -13,6 +13,7 @@ from pathlib import Path
 from threading import Thread
 
 from sqlalchemy import text, update
+from sqlalchemy.engine import make_url
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -34,6 +35,8 @@ WORKER_RESTART_HEALTHY_SECONDS = 60.0
 WORKER_HEARTBEAT_POLL_SECONDS = 3.0
 WORKER_HEARTBEAT_STALE_READS = 2
 WORKER_HEARTBEAT_STATEMENT_TIMEOUT = text("SET LOCAL statement_timeout = '1500ms'")
+WORKER_DB_CONNECT_SECONDS = 3
+WORKER_STOP_RECORD_SECONDS = 2
 
 
 class LaunchFailure(RuntimeError):
@@ -100,34 +103,59 @@ def worker_heartbeat_state(engine, identity):
         return "unknown"
 
 
-def worker_is_ready(engine, identity):
-    return worker_heartbeat_state(engine, identity) == "online"
-
-
-def start_worker_heartbeat_check(engine, identity):
+def start_database_call(name, operation):
     result = Future()
 
-    def read():
+    def run():
         try:
-            state = worker_heartbeat_state(engine, identity)
-        except Exception:
-            # A diagnostic read failure cannot interrupt the API supervisor.
-            state = "unknown"
-        result.set_result((identity, state))
+            result.set_result(operation())
+        except Exception as error:
+            result.set_exception(error)
 
-    # Even a stalled connection attempt must leave child polling and termination responsive.
-    Thread(target=read, name="zbzs-worker-heartbeat", daemon=True).start()
+    Thread(target=run, name=name, daemon=True).start()
     return result
 
 
+def start_worker_heartbeat_check(engine, identity):
+    def read():
+        try:
+            return identity, worker_heartbeat_state(engine, identity)
+        except Exception:
+            # A diagnostic read failure cannot interrupt the API supervisor.
+            return identity, "unknown"
+
+    return start_database_call("zbzs-worker-heartbeat", read)
+
+
+def worker_ready_check(engine, identity):
+    pending = None
+
+    def check():
+        nonlocal pending
+        if pending is None:
+            pending = start_worker_heartbeat_check(engine, identity)
+        if not pending.done():
+            return False
+        observed_id, state = pending.result()
+        pending = None
+        return observed_id == identity and state == "online"
+
+    return check
+
+
 def mark_worker_stopped(engine, identity):
-    try:
+    def record():
         with Session(engine) as db, db.begin():
+            if engine.dialect.name == "postgresql":
+                db.execute(WORKER_HEARTBEAT_STATEMENT_TIMEOUT)
             db.execute(update(RuntimeWorker)
                        .where(RuntimeWorker.id == identity, RuntimeWorker.stopped_at.is_(None))
                        .values(stopped_at=utc_now()))
-    except SQLAlchemyError:
-        print("后台进程已退出，心跳状态将按到期时间更新。", file=sys.stderr)
+
+    try:
+        start_database_call("zbzs-worker-stop-record", record).result(timeout=WORKER_STOP_RECORD_SECONDS)
+    except (TimeoutError, SQLAlchemyError):
+        print("后台进程已退出，暂未确认停止记录。心跳状态将按到期时间更新。", file=sys.stderr)
 
 
 def wait_ready(child, check, seconds, label, *, companion=None):
@@ -140,8 +168,9 @@ def wait_ready(child, check, seconds, label, *, companion=None):
         require_running()
         if check():
             require_running()
-            return
-        time.sleep(0.15)
+            if time.monotonic() < deadline:
+                return
+        time.sleep(min(0.15, max(0, deadline - time.monotonic())))
     raise LaunchFailure(f"未在规定时间内观察到{label}就绪。")
 
 
@@ -218,25 +247,29 @@ def serve(config, args):
         nonlocal worker, worker_id, next_heartbeat_at, stale_reads
         worker_id = new_id()
         worker = spawn("app.worker", [], {**config.environment, "ZBZS_LAUNCH_WORKER_ID": worker_id})
-        wait_ready(worker, lambda: worker_is_ready(worker_engine, worker_id), args.startup_timeout, "worker", companion=api)
+        wait_ready(worker, worker_ready_check(worker_engine, worker_id), args.startup_timeout, "worker", companion=api)
         started = time.monotonic()
         next_heartbeat_at = started + WORKER_HEARTBEAT_POLL_SECONDS
         stale_reads = 0
         return started + WORKER_RESTART_HEALTHY_SECONDS
 
     def retire_worker():
-        nonlocal worker, worker_id
+        nonlocal worker, worker_id, heartbeat_check
         if worker is not None:
             stop_children([worker])
             mark_worker_stopped(worker_engine, worker_id)
         worker = worker_id = None
+        heartbeat_check = None
 
     try:
         api = spawn("uvicorn", ["app.main:app", "--host", args.host, "--port", str(args.port)],
                     {**config.environment, "ZBZS_LAUNCH_API_ID": api_id})
         wait_ready(api, lambda: api_is_ready(args.host, args.port, api_id), args.startup_timeout, "API")
         if config.mode == "source":
-            worker_engine = create_engine_for(Settings(database_url=config.environment["ZBZS_DATABASE_URL"]))
+            url = make_url(config.environment["ZBZS_DATABASE_URL"])
+            if url.get_backend_name() == "postgresql":
+                url = url.update_query_dict({"connect_timeout": str(WORKER_DB_CONNECT_SECONDS)})
+            worker_engine = create_engine_for(Settings(database_url=url.render_as_string(hide_password=False)))
             next_health_check = start_worker()
         print(json.dumps({"status": "ready", "mode": config.mode, "api": "ready",
                           "worker": "ready" if config.mode == "source" else "not_needed"}), flush=True)
