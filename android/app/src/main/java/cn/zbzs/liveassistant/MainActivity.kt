@@ -128,6 +128,7 @@ class MainActivity : Activity() {
     private var audioReadinessDialog: AlertDialog? = null
     private var providerUsageDialog: AlertDialog? = null
     private var startReadinessDialog: AlertDialog? = null
+    private var sceneEndDialog: AlertDialog? = null
     private var roomDialog: AlertDialog? = null
     private var transferDialog: AlertDialog? = null
     private var passwordDialog: AlertDialog? = null
@@ -289,6 +290,7 @@ class MainActivity : Activity() {
         audioReadinessDialog?.dismiss()
         providerUsageDialog?.dismiss()
         startReadinessDialog?.dismiss()
+        sceneEndDialog?.dismiss()
         passwordDialog?.dismiss()
         replyPreviewDialog?.dismiss()
         reloadSharedContentOnForeground = voiceRead.state == SharedContentReadState.LOADING ||
@@ -311,6 +313,7 @@ class MainActivity : Activity() {
         audioReadinessDialog?.dismiss()
         providerUsageDialog?.dismiss()
         startReadinessDialog?.dismiss()
+        sceneEndDialog?.dismiss()
         roomDialog?.dismiss()
         transferDialog?.dismiss()
         passwordDialog?.dismiss()
@@ -626,11 +629,7 @@ class MainActivity : Activity() {
                 }
                 if (live.text("status") != "stopping") {
                     action("人工接管", false) { issue("takeover", localStop = true) }
-                    action("结束助播", false) {
-                        confirm("结束本场助播", "系统停止送音。直播仍由抖音端控制。") {
-                            issue("stop", localStop = true)
-                        }
-                    }
+                    action("结束助播", false) { confirmSceneEnd(live) }
                 }
             }
             action("本机急停", false, alwaysEnabled = true) {
@@ -2684,12 +2683,50 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun issue(action: String, localStop: Boolean = false, armAfter: Boolean = false) {
+    private fun confirmSceneEnd(shown: JSONObject) {
+        val scope = api.loginScope?.takeIf(foregroundAuth::ownsLogin) ?: return
+        val visit = foregroundAuth.foregroundVisit ?: return
+        val approval = SceneEndConfirmation(scope, visit,
+            PlaybackScene(shown.text("id"), shown.optLong("generation", -1L)), shown.text("device_id"),
+            PlaybackStatus.stopVersion.get())
+        fun visible() = loggedIn && !isDestroyed && currentPage == "直播" && foregroundAuth.foregroundVisit == visit &&
+            foregroundAuth.ownsLogin(scope) && api.isCurrent(scope)
+        fun current() = !busy && visible() && session?.let {
+            approval.matches(api.loginScope, foregroundAuth.foregroundVisit, sceneIdentity(it),
+                it.optLong("generation", -1L), deviceId, PlaybackStatus.stopVersion.get())
+        } == true
+        if (!current()) return
+        sceneEndDialog?.dismiss()
+        val dialog = AlertDialog.Builder(this).setTitle("结束本场助播")
+            .setMessage("系统停止送音。直播仍由抖音端控制。")
+            .setNegativeButton("返回", null).setPositiveButton("确认", null).create()
+        dialog.setOnDismissListener { if (sceneEndDialog === dialog) sceneEndDialog = null }
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                if (sceneEndDialog !== dialog || !dialog.isShowing) return@setOnClickListener
+                dialog.dismiss()
+                if (current()) issue("stop", localStop = true, endConfirmation = approval)
+                else if (visible()) {
+                    failure = if (busy) "正在处理其他操作，请稍后重新确认结束。"
+                        else "场次或设备状态已变化。请核对后重新确认结束。"
+                    render()
+                }
+            }
+        }
+        sceneEndDialog = dialog
+        dialog.show()
+    }
+
+    private fun issue(action: String, localStop: Boolean = false, armAfter: Boolean = false,
+                      endConfirmation: SceneEndConfirmation<LoginScope>? = null) {
         val scope = api.loginScope ?: return
         val current = session ?: return
         val requested = sceneIdentity(current)
         if (!requested.maySendControls()) return
         val localId = deviceId
+        val generation = current.optLong("generation", -1L)
+        if (endConfirmation != null && (busy || !endConfirmation.matches(scope, foregroundAuth.foregroundVisit,
+                requested, generation, localId, PlaybackStatus.stopVersion.get()))) return
         if (!sceneUsesLocalDevice(localId, requested.deviceId)) {
             releaseLocalScene()
             render()
@@ -2705,7 +2742,6 @@ class MainActivity : Activity() {
             { approval.requireCurrent(PlaybackStatus.stopVersion.get(), PlaybackStatus.connectionVersion.get()) }
         } else null
         val scenePath = "app/sessions/${requested.id}"
-        val generation = current.optLong("generation", -1L)
         val signature = "${requested.id}:$generation:$action"
         val key = currentActionKey?.takeIf { it.signature == signature }?.value
             ?: UUID.randomUUID().toString().also { currentActionKey = ActionKey(signature, it) }
@@ -2807,6 +2843,7 @@ class MainActivity : Activity() {
         diagnosticDialog?.dismiss()
         audioReadinessDialog?.dismiss()
         startReadinessDialog?.dismiss()
+        sceneEndDialog?.dismiss()
         clearComments()
         notice = message
     }
@@ -4171,6 +4208,7 @@ class MainActivity : Activity() {
         audioReadinessDialog?.dismiss()
         providerUsageDialog?.dismiss()
         startReadinessDialog?.dismiss()
+        sceneEndDialog?.dismiss()
         roomDialog?.dismiss()
         transferDialog?.dismiss()
         loggedIn = false

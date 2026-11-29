@@ -1,6 +1,22 @@
 package cn.zbzs.liveassistant
 
 fun main() {
+    val login = Any()
+    val originalEnd = LocalSceneIdentity("scene-a", "device-a", "fixture", "active")
+    val endConfirmation = SceneEndConfirmation(login, 7, PlaybackScene(originalEnd.id, 3), "device-a", 1)
+    fun mayEnd(scope: Any? = login, visit: Long? = 7, current: LocalSceneIdentity? = originalEnd,
+               generation: Long = 3, localDevice: String = "device-a", stopVersion: Int = 1): Boolean =
+        endConfirmation.matches(scope, visit, current, generation, localDevice, stopVersion)
+    check(mayEnd())
+    check(!mayEnd(scope = Any()) && !mayEnd(scope = null))
+    check(!mayEnd(visit = null) && !mayEnd(visit = 8))
+    check(!mayEnd(current = originalEnd.copy(status = "paused"), generation = 4))
+    check(!mayEnd(current = originalEnd.copy(status = "stopping")))
+    check(!mayEnd(current = originalEnd.copy(status = "ended")))
+    check(!mayEnd(current = originalEnd.copy(id = "new-scene")))
+    check(!mayEnd(current = originalEnd.copy(deviceId = "other-device")))
+    check(!mayEnd(localDevice = "other-device") && !mayEnd(stopVersion = 2))
+
     check(sceneRecoveryGuidance("active", "source_lease_expired") == null)
     check(sceneRecoveryGuidance("ready", "user_paused") == null)
     val source = checkNotNull(sceneRecoveryGuidance("paused", "source_lease_expired"))

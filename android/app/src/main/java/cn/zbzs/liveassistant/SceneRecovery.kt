@@ -11,6 +11,17 @@ internal fun sceneStartCheckAllowed(status: String, control: SceneCheckControl?,
     SceneCheckControl.RESUME -> status == "paused" && !transferWaiting
 }
 
+internal class SceneEndConfirmation<Scope : Any>(private val scope: Scope, private val visit: Long,
+                                                 private val scene: PlaybackScene, private val installationId: String,
+                                                 private val stopVersion: Int) {
+    fun matches(currentScope: Scope?, currentVisit: Long?, current: LocalSceneIdentity?, generation: Long,
+                localDeviceId: String, currentStopVersion: Int): Boolean =
+        current != null && scope === currentScope && visit == currentVisit && stopVersion == currentStopVersion &&
+            scene.id.isNotEmpty() && scene.id == current.id && scene.generation >= 0 && scene.generation == generation &&
+            installationId == localDeviceId && sceneUsesLocalDevice(localDeviceId, current.deviceId) &&
+            current.maySendControls() && current.status != "stopping"
+}
+
 private val activatingSceneStates = setOf("starting", "active")
 
 internal data class SceneActivationApproval(val stopVersion: Int, val connectionVersion: Long?) {
