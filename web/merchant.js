@@ -47,6 +47,15 @@ async function readBoundRooms(api, signal) {
   return rooms;
 }
 
+async function readSettingsAndRooms(api, signal) {
+  const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
+  try {
+    return await Promise.all([api('/settings', { signal: requestSignal }), readBoundRooms(api, requestSignal)]);
+  } catch (error) {
+    throw requestSignal.reason ?? error;
+  }
+}
+
 async function readEligibleRooms(api, { cursor, limit, signal }) {
   const { data } = await api(`/rooms/eligible${query({ cursor, limit })}`, { signal });
   if (!Array.isArray(data?.items) || data.items.some((room) => typeof room?.room_key !== 'string' || !room.room_key)
@@ -178,7 +187,10 @@ function showRoomForm(api, onCreated, { firstPage, selectSingle, preferDefault, 
 }
 
 export async function renderSettings(container, api, user, signal, { faqId, audioRoomId } = {}) {
-  const [settingsAnswer, initialRooms] = await Promise.all([api('/settings'), readBoundRooms(api, signal)]);
+  const [settingsAnswer, initialRooms] = await readSettingsAndRooms(api, signal).catch((error) => {
+    if (error.name === 'TimeoutError') throw new Error('读取直播配置超时，请重新加载。');
+    throw error;
+  });
   if (signal.aborted || !container.isConnected) return;
   let settings = settingsAnswer.data;
   let etag = settingsAnswer.etag;
@@ -277,7 +289,7 @@ export async function renderSettings(container, api, user, signal, { faqId, audi
       const currentRooms = await readBoundRooms(api, signal);
       if (!stillRelevant()) return;
       applyRoomScope(currentRooms, latest);
-      await loadRoomPanels();
+      loadRoomPanels();
     } else applySettings(latest, { refreshReadiness: false });
   }
 
@@ -445,7 +457,7 @@ export async function renderSettings(container, api, user, signal, { faqId, audi
   }
 
   function loadRoomPanels() {
-    return Promise.all([loadFaq(), knowledge.load(), narration.load(), loadFirstRoom()]);
+    return Promise.allSettled([loadFaq(), knowledge.load(), narration.load(), loadFirstRoom()]);
   }
 
   async function reloadRooms() {
@@ -460,23 +472,27 @@ export async function renderSettings(container, api, user, signal, { faqId, audi
     roomFeedback.className = 'muted';
     roomFeedback.hidden = false;
     try {
-      const [nextRooms, latest] = await Promise.all([readBoundRooms(api, controller.signal), api('/settings', { signal: controller.signal })]);
+      const [latest, nextRooms] = await readSettingsAndRooms(api, controller.signal);
       if (!current()) return;
       const cleared = applyRoomScope(nextRooms, latest);
       roomFeedback.textContent = cleared ? '房间授权已更新。已调整失效的房间选择。' : '房间授权已更新。';
       roomFeedback.className = 'notice';
-      await Promise.all([loadRoomPanels(), readiness.load()]);
     } catch (error) {
       if (current() && error.name !== 'AbortError') {
-        roomFeedback.textContent = `刷新房间授权失败，仍显示上次读取的房间。${message(error)}`;
+        roomFeedback.textContent = error.name === 'TimeoutError'
+          ? '刷新房间授权超时。仍显示上次读取的房间，请重试。'
+          : `刷新房间授权失败，仍显示上次读取的房间。${message(error)}`;
         roomFeedback.className = 'inline-error';
       }
+      return;
     } finally {
       if (current()) {
         roomRequest = null;
         roomRefresh.disabled = false;
       }
     }
+    loadRoomPanels();
+    readiness.load();
   }
 
   const faqArea = el('div');
