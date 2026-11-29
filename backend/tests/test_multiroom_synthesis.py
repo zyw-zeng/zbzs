@@ -1,12 +1,16 @@
 import asyncio
 from datetime import timedelta
+from threading import Event
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from sqlalchemy import select
 
 from app import worker
+from app.adapters.douyinlive import CommentCandidate, RoomProbe, RoomStatus
 from app.db import utc_now
-from app.models import Room, WorkspaceSettings
+from app.models import Faq, FaqVersion, Room, WorkspaceSettings
 from app.runtime_models import DeviceSignal, LiveSession, PlaybackTask
 from app.security import authenticate_token
 from test_audio_readiness import open_room
@@ -136,9 +140,18 @@ def test_holding_one_rooms_tts_does_not_block_another_rooms_reply(parallel_rooms
                     follow_up_spoke.set()
                 return sample_audio()
 
+        async def wait_until_ready(task_id):
+            async with asyncio.timeout(3):
+                while True:
+                    with sessions() as db:
+                        if db.get(PlaybackTask, task_id).status == "ready":
+                            return
+                    await asyncio.sleep(0.01)
+
         process = asyncio.create_task(worker.run_worker(sessions, object(), LocalTts(), media, reply_concurrency=2))
         try:
             await asyncio.wait_for(second_room_spoke.wait(), timeout=3)
+            await wait_until_ready(other_task)
             assert called == ["首场请求", "另一场回复"]
             with sessions() as db:
                 assert db.get(PlaybackTask, first_task).status == "generating"
@@ -146,9 +159,85 @@ def test_holding_one_rooms_tts_does_not_block_another_rooms_reply(parallel_rooms
                 assert db.get(PlaybackTask, other_task).status == "ready"
             release_first.set()
             await asyncio.wait_for(follow_up_spoke.wait(), timeout=3)
+            await wait_until_ready(second_task)
         finally:
             process.cancel()
             await asyncio.gather(process, return_exceptions=True)
 
     asyncio.run(run())
     assert all((media / f"{task_id}.wav").is_file() for task_id in (first_task, second_task, other_task))
+
+
+def test_blocking_one_rooms_database_work_does_not_block_another_attended_reply(parallel_rooms, monkeypatch):
+    sessions, media, now, first, second = parallel_rooms
+    rooms = {}
+    with sessions.begin() as db:
+        for scene_id in (first, second):
+            scene = db.get(LiveSession, scene_id)
+            rooms[scene_id] = (scene.platform_room_key, scene.platform_session_id)
+            scene.status = "starting"
+            scene.source_owner = None
+        scene = db.get(LiveSession, second)
+        faq = Faq(workspace_id=scene.workspace_id, room_id=scene.room_id, question="另一场有库存吗", answer="还有库存。",
+                  draft_revision=1, published_revision=1, published_at=now)
+        db.add(faq)
+        db.flush()
+        db.add(FaqVersion(faq_id=faq.id, workspace_id=scene.workspace_id, room_id=scene.room_id, revision=1,
+                          question=faq.question, answer=faq.answer, published_at=now))
+
+    blocked = Event()
+    release = Event()
+    fallback = Event()
+    original = worker.record_comment
+
+    def record(*args, **kwargs):
+        if args[1].session_id == first:
+            blocked.set()
+            if not release.wait(3):
+                fallback.set()
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(worker, "record_comment", record)
+
+    async def run():
+        by_room = dict(rooms.values())
+        active = {room: asyncio.Event() for room in by_room}
+        comments = {room: asyncio.Queue() for room in by_room}
+
+        async def probe(room):
+            return RoomProbe("online", by_room[room], True)
+
+        async def events(room, **_timing):
+            yield RoomStatus("ROOM_ONLINE", "online", room, now)
+            active[room].set()
+            yield await comments[room].get()
+            await asyncio.Event().wait()
+
+        async def speak(_text, _voice):
+            return sample_audio()
+
+        process = asyncio.create_task(worker.run_worker(
+            sessions, SimpleNamespace(probe=probe, events=events), SimpleNamespace(configured=True, synthesize=speak), media,
+        ))
+        try:
+            async with asyncio.timeout(6):
+                await asyncio.gather(*(signal.wait() for signal in active.values()))
+                first_room, first_platform = rooms[first]
+                other_room, other_platform = rooms[second]
+                comments[first_room].put_nowait(CommentCandidate("首场问题", "101", now, now, first_platform, True))
+                assert await asyncio.to_thread(blocked.wait, 4)
+                comments[other_room].put_nowait(CommentCandidate("另一场有库存吗", "102", now, now, other_platform, True))
+                while True:
+                    with sessions() as db:
+                        task = db.scalar(select(PlaybackTask).where(PlaybackTask.session_id == second))
+                        if task is not None and task.status == "ready":
+                            assert task.answer == "还有库存。"
+                            break
+                    await asyncio.sleep(0.01)
+                assert not fallback.is_set(), "the other room waited for the first room's database call"
+        finally:
+            release.set()
+            process.cancel()
+            await asyncio.gather(process, return_exceptions=True)
+
+    asyncio.run(run())

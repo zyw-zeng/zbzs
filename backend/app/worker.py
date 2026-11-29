@@ -20,7 +20,7 @@ from .config import (
     DEFAULT_REPLY_SYNTHESIS_CONCURRENCY, MAX_REPLY_SYNTHESIS_CONCURRENCY, REPLY_SYNTHESIS_CONCURRENCY_ENV,
     Settings, parse_reply_synthesis_concurrency,
 )
-from .db import as_utc, create_engine_for, reserve_sqlite_writer, utc_now
+from .db import as_utc, create_engine_for, utc_now
 from .faq_audio import FaqAudioKey, read_faq_audio
 from .models import AuthSession, Entitlement, Installation, WorkspaceSettings
 from .narration_audio import NarrationAudioKey, read_narration_audio
@@ -30,7 +30,8 @@ from .runtime import (SIGNAL_TIMEOUT, expire_active, faq_revision, id_value, inc
                       media_directory, reply_deadline, reply_queue_blocked, room_grant)
 from .runtime_models import CommentEvent, DeviceSignal, LiveSession, PlaybackTask
 from .runtime_source_config import SourceConfig
-from .worker_health import publish_heartbeats
+from .worker_db import worker_db, worker_transaction
+from .worker_health import finalize_heartbeat, publish_heartbeats
 
 
 SOURCE_LEASE = timedelta(seconds=5)
@@ -52,8 +53,7 @@ class Subscription:
 
 
 def claim_source(sessions):
-    with sessions.begin() as db:
-        reserve_sqlite_writer(db)
+    with worker_transaction(sessions) as db:
         now = utc_now()
         row = db.scalar(select(LiveSession).where(
             LiveSession.source == "douyinlive", LiveSession.status.in_(("starting", "active")),
@@ -63,26 +63,25 @@ def claim_source(sessions):
         ).order_by(LiveSession.source_expires_at, LiveSession.id).limit(1).with_for_update(skip_locked=True))
         if not row:
             return None
-        expire_active(db, row, now)
+        expire_active(db, row, utc_now())
         if row.status != "starting":
             return None
         row.source_owner = id_value()
         return Subscription(row.id, row.generation, row.source_owner, row.platform_room_key)
 
 
-def owned_row(db, subscription, now):
+def owned_row(db, subscription):
     row = db.get(LiveSession, subscription.session_id, with_for_update=True)
+    now = utc_now()
     if not row or row.generation != subscription.generation or row.source_owner != subscription.owner:
-        return None
+        return None, now
     expire_active(db, row, now)
-    return row if row.status in {"starting", "active"} else None
+    return (row if row.status in {"starting", "active"} else None), now
 
 
 def source_failure(sessions, subscription, code):
-    with sessions.begin() as db:
-        reserve_sqlite_writer(db)
-        now = utc_now()
-        row = owned_row(db, subscription, now)
+    with worker_transaction(sessions) as db:
+        row, now = owned_row(db, subscription)
         if row:
             invalidate(db, row, "paused", reason=code)
             incident(db, row, code, now)
@@ -107,10 +106,8 @@ def authorization(db, row, now):
 
 
 def maintain_source(sessions, subscription, platform_session_id=None, *, evidence_expires_at=None):
-    with sessions.begin() as db:
-        reserve_sqlite_writer(db)
-        now = utc_now()
-        row = owned_row(db, subscription, now)
+    with worker_transaction(sessions) as db:
+        row, now = owned_row(db, subscription)
         if not row:
             return False
         grant, valid_until, reason = authorization(db, row, now)
@@ -143,10 +140,8 @@ def maintain_source(sessions, subscription, platform_session_id=None, *, evidenc
 
 
 def record_comment(sessions, subscription, event: CommentCandidate, *, model_available=False):
-    with sessions.begin() as db:
-        reserve_sqlite_writer(db)
-        now = utc_now()
-        row = owned_row(db, subscription, now)
+    with worker_transaction(sessions) as db:
+        row, now = owned_row(db, subscription)
         if not row or row.status != "active" or event.platform_session_id != row.platform_session_id:
             return
         grant, _, reason = authorization(db, row, now)
@@ -259,8 +254,7 @@ def allowed_model_settings(db, row, event, now):
 
 
 def claim_model_decision(sessions):
-    with sessions.begin() as db:
-        reserve_sqlite_writer(db)
+    with worker_transaction(sessions) as db:
         now = utc_now()
         eligible = (CommentEvent.decision == "model_pending", CommentEvent.model_deadline > now)
         row = db.scalar(select(LiveSession).join(CommentEvent, CommentEvent.session_id == LiveSession.id).where(
@@ -268,13 +262,17 @@ def claim_model_decision(sessions):
         ).order_by(CommentEvent.model_deadline, CommentEvent.id).limit(1).with_for_update(of=LiveSession, skip_locked=True))
         if not row:
             return None
-        expire_active(db, row, now)
         event = db.scalar(select(CommentEvent).where(CommentEvent.session_id == row.id, *eligible)
                           .order_by(CommentEvent.model_deadline, CommentEvent.id).limit(1).with_for_update())
-        if not event:
+        now = utc_now()
+        expire_active(db, row, now)
+        if not event or event.decision != "model_pending":
             return None
         if row.status != "active" or row.generation != event.model_generation or not allowed_model_settings(db, row, event, now):
             finish_model_status(event, "model_cancelled")
+            return None
+        if as_utc(event.model_deadline) <= now:
+            finish_model_status(event, "model_timeout")
             return None
         blocked, question, choices, replies = model_question(db, row, event.text, now)
         if blocked:
@@ -286,14 +284,13 @@ def claim_model_decision(sessions):
 
 
 def finish_model_decision(sessions, job, *, candidate_id=None, error=None):
-    with sessions.begin() as db:
-        reserve_sqlite_writer(db)
-        now = utc_now()
+    with worker_transaction(sessions) as db:
         row = db.get(LiveSession, job.session_id, with_for_update=True)
         if not row:
             return
-        expire_active(db, row, now)
         event = db.get(CommentEvent, job.comment_id, with_for_update=True)
+        now = utc_now()
+        expire_active(db, row, now)
         if not event or event.decision != "model_running" or job.owner != event.model_owner:
             return
         settings = allowed_model_settings(db, row, event, now)
@@ -321,27 +318,35 @@ def finish_model_decision(sessions, job, *, candidate_id=None, error=None):
             event.reply_policy_version = 2
 
 
+def expire_model_decisions(sessions):
+    with worker_transaction(sessions) as db:
+        db.execute(update(CommentEvent).where(
+            CommentEvent.decision.in_(("model_pending", "model_running")), CommentEvent.model_deadline <= utc_now(),
+        ).values(decision="handoff", reply_action="handoff", reason_code="model_timeout"))
+
+
 async def classify_comments(sessions, selector):
     next_sweep = 0.0
     loop = asyncio.get_running_loop()
     while True:
         if loop.time() >= next_sweep:
-            with sessions.begin() as db:
-                db.execute(update(CommentEvent).where(
-                    CommentEvent.decision.in_(("model_pending", "model_running")), CommentEvent.model_deadline <= utc_now(),
-                ).values(decision="handoff", reply_action="handoff", reason_code="model_timeout"))
+            await worker_db(sessions, expire_model_decisions)
             next_sweep = loop.time() + 1
-        job = claim_model_decision(sessions) if selector else None
+        job = await worker_db(sessions, claim_model_decision) if selector else None
         if job is None:
             await asyncio.sleep(0.2)
             continue
         try:
-            async with asyncio.timeout(max(0, (job.deadline - utc_now()).total_seconds())):
+            remaining = (job.deadline - utc_now()).total_seconds()
+            if remaining <= 0:
+                raise TimeoutError
+            async with asyncio.timeout(remaining):
                 choice = await selector.choose(job.question, job.choices)
         except (SelectorError, TimeoutError) as exc:
-            finish_model_decision(sessions, job, error=exc.code if isinstance(exc, SelectorError) else "model_timeout")
+            await worker_db(sessions, finish_model_decision, job,
+                            error=exc.code if isinstance(exc, SelectorError) else "model_timeout")
         else:
-            finish_model_decision(sessions, job, candidate_id=choice)
+            await worker_db(sessions, finish_model_decision, job, candidate_id=choice)
 
 
 async def probe_source(adapter, live_id):
@@ -351,12 +356,12 @@ async def probe_source(adapter, live_id):
 
 
 async def read_source(sessions, adapter, subscription, *, model_available=False):
-    if not maintain_source(sessions, subscription):
+    if not await worker_db(sessions, maintain_source, subscription):
         return
     try:
         probe, evidence_expires_at, next_probe_at = await probe_source(adapter, subscription.live_id)
         if not probe.online or not probe.platform_session_id:
-            source_failure(sessions, subscription, f"source_{probe.status}")
+            await worker_db(sessions, source_failure, subscription, f"source_{probe.status}")
             return
         stream = adapter.events(subscription.live_id, confirmed_platform_session_id=probe.platform_session_id,
                                 freshness_since=utc_now())
@@ -380,37 +385,37 @@ async def read_source(sessions, adapter, subscription, *, model_available=False)
 
                     item = pending_frame.result() if pending_frame in done else None
                     if isinstance(item, RoomStatus) and item.status != "online":
-                        source_failure(sessions, subscription, f"source_{item.status}")
+                        await worker_db(sessions, source_failure, subscription, f"source_{item.status}")
                         return
 
                     if pending_probe in done:
                         try:
                             checked, evidence_expires_at, next_probe_at = pending_probe.result()
                         except (SourceUnavailable, ValueError):
-                            source_failure(sessions, subscription, "source_unavailable")
+                            await worker_db(sessions, source_failure, subscription, "source_unavailable")
                             return
                         pending_probe = None
                         if not checked.online or not checked.platform_session_id:
-                            source_failure(sessions, subscription, f"source_{checked.status}")
+                            await worker_db(sessions, source_failure, subscription, f"source_{checked.status}")
                             return
-                        if not maintain_source(sessions, subscription, checked.platform_session_id,
+                        if not await worker_db(sessions, maintain_source, subscription, checked.platform_session_id,
                                                evidence_expires_at=evidence_expires_at):
                             return
 
                     if loop.time() >= next_check:
-                        if not maintain_source(sessions, subscription, evidence_expires_at=evidence_expires_at):
+                        if not await worker_db(sessions, maintain_source, subscription, evidence_expires_at=evidence_expires_at):
                             return
                         next_check = loop.time() + SOURCE_MAINTENANCE_INTERVAL
                     if item is None:
                         continue
                     if isinstance(item, RoomStatus):
                         if not source_online:
-                            if not maintain_source(sessions, subscription, probe.platform_session_id,
+                            if not await worker_db(sessions, maintain_source, subscription, probe.platform_session_id,
                                                    evidence_expires_at=evidence_expires_at):
                                 return
                             source_online = True
                     else:
-                        record_comment(sessions, subscription, item, model_available=model_available)
+                        await worker_db(sessions, record_comment, subscription, item, model_available=model_available)
                     pending_frame = asyncio.create_task(anext(stream))
             finally:
                 remaining = (pending_frame,) if pending_probe is None else (pending_frame, pending_probe)
@@ -418,9 +423,9 @@ async def read_source(sessions, adapter, subscription, *, model_available=False)
                     pending.cancel()
                 await asyncio.gather(*remaining, return_exceptions=True)
     except StopAsyncIteration:
-        source_failure(sessions, subscription, "source_disconnected")
+        await worker_db(sessions, source_failure, subscription, "source_disconnected")
     except (SourceUnavailable, ValueError):
-        source_failure(sessions, subscription, "source_unavailable")
+        await worker_db(sessions, source_failure, subscription, "source_unavailable")
 
 
 @dataclass(frozen=True)
@@ -496,8 +501,7 @@ def _generation_ready(now: datetime, kind: str | None):
 
 
 def claim_generation(sessions, kind=None):
-    with sessions.begin() as db:
-        reserve_sqlite_writer(db)
+    with worker_transaction(sessions) as db:
         now = utc_now()
         priority = (PlaybackTask.kind != "reply", PlaybackTask.created_at, PlaybackTask.id)
         row = db.scalar(select(LiveSession).join(PlaybackTask, PlaybackTask.session_id == LiveSession.id).where(
@@ -510,16 +514,20 @@ def claim_generation(sessions, kind=None):
         expire_active(db, row, now)
         if row.status != "active":
             return None
-        _, _, reason = authorization(db, row, now)
-        if reason:
-            invalidate(db, row, "paused", reason=reason)
-            incident(db, row, reason, now)
-            return None
         # The candidate query may predate another worker's commit. Check for its lease under the scene lock.
         task = db.scalar(select(PlaybackTask).where(
             PlaybackTask.session_id == row.id, PlaybackTask.generation == row.generation, _generation_ready(now, kind),
         ).order_by(*priority).limit(1).with_for_update())
         if not task:
+            return None
+        now = utc_now()
+        expire_active(db, row, now)
+        if row.status != "active" or as_utc(task.expires_at) <= now:
+            return None
+        _, _, reason = authorization(db, row, now)
+        if reason:
+            invalidate(db, row, "paused", reason=reason)
+            incident(db, row, reason, now)
             return None
         if not current_task_content(db, row, task, now):
             task.status = "stopped"
@@ -543,14 +551,13 @@ def claim_generation(sessions, kind=None):
 
 
 def finish_generation(sessions, generation, media, *, audio=None, error=None):
-    with sessions.begin() as db:
-        reserve_sqlite_writer(db)
-        now = utc_now()
+    with worker_transaction(sessions) as db:
         row = db.get(LiveSession, generation.session_id, with_for_update=True)
         if not row:
             return
-        expire_active(db, row, now)
         task = db.get(PlaybackTask, generation.task_id, with_for_update=True)
+        now = utc_now()
+        expire_active(db, row, now)
         if not task or row.status != "active" or task.generation != row.generation or (
             task.status != "generating" or task.generation_worker != generation.worker
         ):
@@ -594,12 +601,17 @@ def finish_generation(sessions, generation, media, *, audio=None, error=None):
         task.status = "ready"
 
 
+def read_generation_audio(sessions, reader, key, cache_profile):
+    with worker_transaction(sessions, write=False) as db:
+        return reader(db, key, cache_profile)
+
+
 async def synthesize(sessions, tts, media: Path, kind: str):
     cache = OrderedDict()
     cache_profile = getattr(tts, "cache_profile", None)
     read_cache = read_faq_audio if kind == "reply" else read_narration_audio
     while True:
-        generation = claim_generation(sessions, kind)
+        generation = await worker_db(sessions, claim_generation, kind)
         if not generation:
             await asyncio.sleep(0.25)
             continue
@@ -611,8 +623,7 @@ async def synthesize(sessions, tts, media: Path, kind: str):
             audio = cache.get(cache_key)
             if audio is None and cache_profile and persistent_key and generation.expires_at > utc_now():
                 try:
-                    with sessions() as db:
-                        audio = read_cache(db, persistent_key, cache_profile)
+                    audio = await worker_db(sessions, read_generation_audio, read_cache, persistent_key, cache_profile)
                 except SQLAlchemyError:
                     audio = None
             if audio is None:
@@ -628,31 +639,35 @@ async def synthesize(sessions, tts, media: Path, kind: str):
                     cache.popitem(last=False)
         except (TtsError, TimeoutError) as exc:
             code = exc.code if isinstance(exc, TtsError) else "tts_timeout"
-            finish_generation(sessions, generation, media, error=code)
+            await worker_db(sessions, finish_generation, generation, media, error=code)
         else:
-            finish_generation(sessions, generation, media, audio=audio)
+            await worker_db(sessions, finish_generation, generation, media, audio=audio)
 
 
 async def run_worker(sessions, adapter, tts, media, selector=None, *, identity=None,
                      reply_concurrency: int = DEFAULT_REPLY_SYNTHESIS_CONCURRENCY):
     if type(reply_concurrency) is not int or not 1 <= reply_concurrency <= MAX_REPLY_SYNTHESIS_CONCURRENCY:
         raise ValueError(f"reply_concurrency must be an integer from 1 to {MAX_REPLY_SYNTHESIS_CONCURRENCY}")
-    async with asyncio.TaskGroup() as group:
-        group.create_task(publish_heartbeats(sessions, tts_configured=tts.configured,
-                                             model_configured=selector is not None, identity=identity))
-        for _ in range(reply_concurrency):
-            group.create_task(synthesize(sessions, tts, media, "reply"))
-        group.create_task(synthesize(sessions, tts, media, "narration"))
-        group.create_task(classify_comments(sessions, selector))
-        readers = set()
-        while True:
-            readers = {task for task in readers if not task.done()}
-            if len(readers) < 32:
-                subscription = claim_source(sessions)
-                if subscription:
-                    readers.add(group.create_task(read_source(sessions, adapter, subscription, model_available=selector is not None)))
-                    continue
-            await asyncio.sleep(0.25)
+    identity = identity or id_value()
+    try:
+        async with asyncio.TaskGroup() as group:
+            group.create_task(publish_heartbeats(sessions, tts_configured=tts.configured,
+                                                 model_configured=selector is not None, identity=identity, finalize=False))
+            for _ in range(reply_concurrency):
+                group.create_task(synthesize(sessions, tts, media, "reply"))
+            group.create_task(synthesize(sessions, tts, media, "narration"))
+            group.create_task(classify_comments(sessions, selector))
+            readers = set()
+            while True:
+                readers = {task for task in readers if not task.done()}
+                if len(readers) < 32:
+                    subscription = await worker_db(sessions, claim_source)
+                    if subscription:
+                        readers.add(group.create_task(read_source(sessions, adapter, subscription, model_available=selector is not None)))
+                        continue
+                await asyncio.sleep(0.25)
+    finally:
+        await finalize_heartbeat(sessions, identity)
 
 
 def main():
