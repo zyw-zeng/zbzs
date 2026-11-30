@@ -98,7 +98,7 @@ def test_admin_records_approved_voice_without_changing_default(client, monkeypat
 
     created = call(client, "POST", path, admin, headers, json=payload)
     voice = data(created, 201)
-    assert voice == {**payload, "id": voice["id"], "enabled": True, "is_default": False,
+    assert voice == {**payload, "provider": "minimax", "model": None, "id": voice["id"], "enabled": True, "is_default": False,
                      "etag": f'"voice-profile-{voice["id"]}-1"'}
     assert created.headers["Cache-Control"] == "private, no-store"
     replay = call(client, "POST", path, admin, headers, json=payload)
@@ -130,7 +130,8 @@ def test_admin_records_approved_voice_without_changing_default(client, monkeypat
 
     merchant_voice = next(item for item in data(call(client, "GET", "/voice-profiles", merchant))["items"]
                           if item["id"] == voice["id"])
-    assert merchant_voice == {"id": voice["id"], "label": voice["label"]}
+    assert merchant_voice == {"id": voice["id"], "label": voice["label"], "provider": "minimax",
+                              "provider_voice_id": voice["provider_voice_id"], "model": None}
     assert voice["id"] not in call(client, "GET", "/voice-profiles", other).text
     assert data(call(client, "GET", "/settings", merchant))["voice_profile_id"] == default
     audit_response = call(client, "GET", f"/admin/users/{owner['id']}/audit", admin)
@@ -183,7 +184,10 @@ def test_admin_voice_availability_clears_default_and_requires_current_version(cl
     assert restored["enabled"] and not restored["is_default"]
     assert restored["etag"] not in (voice["etag"], disabled["etag"])
     assert data(call(client, "GET", "/settings", merchant)) == data(settings)
-    assert data(call(client, "GET", "/voice-profiles", merchant))["items"] == [{"id": voice["id"], "label": voice["label"]}]
+    assert data(call(client, "GET", "/voice-profiles", merchant))["items"] == [{
+        "id": voice["id"], "label": voice["label"], "provider": "minimax",
+        "provider_voice_id": voice["provider_voice_id"], "model": None,
+    }]
     events = data(call(client, "GET", f"/admin/users/{owner['id']}/audit", admin))["items"]
     changes = {event["action"]: event for event in events if event["action"] in {"operator_enable_voice", "operator_disable_voice"}}
     assert len(events) == 3  # Account creation and two real changes, including no replay audit.

@@ -346,6 +346,26 @@ def get_user(user_id: str, request: Request, _admin: Principal = Depends(require
     return success(request, qualification_data(*merchant(db, user_id)))
 
 
+@router.get("/admin/users/{user_id}/settings")
+def get_user_settings(user_id: str, request: Request, _admin: Principal = Depends(require_admin),
+                      db: Session = Depends(get_db)):
+    _, workspace, _ = merchant(db, user_id)
+    settings = db.scalar(select(WorkspaceSettings).where(WorkspaceSettings.workspace_id == workspace.id))
+    if settings is None:
+        raise ApiError(404, "settings_not_found", "未找到工作区配置")
+    result = {
+        "default_room_id": settings.default_room_id,
+        "voice_profile_id": settings.voice_profile_id,
+        "reply_model_mode": settings.reply_model_mode,
+        "agent_provider": settings.agent_provider,
+        "agent_app_id": settings.agent_app_id,
+        "agent_fallback_mode": settings.agent_fallback_mode,
+        "revision": settings.revision,
+        "updated_at": iso(settings.updated_at),
+    }
+    return success(request, result, headers={"ETag": f'"live-settings-{settings.revision}"', **REDACT_HEADERS})
+
+
 @router.patch("/admin/users/{user_id}")
 def edit_user(user_id: str, payload: ValidityInput, request: Request, admin: Principal = Depends(require_admin),
               db: Session = Depends(get_db)):

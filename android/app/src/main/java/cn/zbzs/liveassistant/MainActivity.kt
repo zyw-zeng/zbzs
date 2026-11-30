@@ -708,6 +708,18 @@ class MainActivity : Activity() {
             choosePreviewVoice(display.selectedId)
             description(if (saved.isNotEmpty() && saved !in labels && voiceRead.state != SharedContentReadState.CURRENT)
                 "默认音色  等待核对可用列表" else display.savedLabel)
+            val selectedVoiceProfile = choices.firstOrNull { it.text("id") == display.selectedId }
+            val voiceProvider = selectedVoiceProfile?.text("provider").orEmpty()
+            val voiceModel = selectedVoiceProfile?.text("model").orEmpty()
+            if (voiceProvider.isNotEmpty() || voiceModel.isNotEmpty()) {
+                val providerLabel = when (voiceProvider) {
+                    "aliyun_cosyvoice" -> "阿里云 CosyVoice"
+                    "minimax" -> "MiniMax"
+                    else -> voiceProvider.ifEmpty { "未指定供应商" }
+                }
+                val modelLabel = voiceModel.ifEmpty { "默认模型" }
+                description("合成配置  $providerLabel · $modelLabel")
+            }
             if (choices.isEmpty()) {
                 cancelVoicePreview()
                 if (voiceRead.state == SharedContentReadState.CURRENT) {
@@ -735,6 +747,9 @@ class MainActivity : Activity() {
                     override fun onNothingSelected(parent: AdapterView<*>?) = Unit
                 }
                 description("开播前可通过 USB 试听所选音色。请先确认抖音或录音程序当前未采集此设备。")
+                if (!voicePreviewUsbReady(outputPresent = usb.route().output != null, verified = verifiedUsb())) {
+                    description("试听前请到「设备」完成 USB 麦克风回送验证。验证通过后返回本页即可试听。")
+                }
                 voicePreviewButton = action("用 USB 试听音色", false) {
                     val id = pickedVoice().ifEmpty { return@action }
                     choosePreviewVoice(id)
@@ -893,6 +908,8 @@ class MainActivity : Activity() {
             !voicePreviewSceneAllowsPlayback(session?.text("status").orEmpty()) -> "请先结束当前助播场次，再进行试听。"
             PlaybackStatus.running -> "请在设备页先关闭设备通道，再进行试听。"
             output == null -> "未检测到 USB 音频输出，请检查设备连接。"
+            !voicePreviewUsbReady(outputPresent = true, verified = verifiedUsb()) ->
+                "请先在设备页完成 USB 麦克风回送验证，再试听音色。"
             else -> null
         }
         if (problem != null) {
@@ -973,7 +990,8 @@ class MainActivity : Activity() {
 
     private fun refreshVoicePreviewControls() {
         val active = voicePreview != null
-        voicePreviewButton?.isEnabled = !busy && !active && selectedPreviewVoice.isNotEmpty()
+        voicePreviewButton?.isEnabled = !busy && !active && selectedPreviewVoice.isNotEmpty() &&
+            voicePreviewUsbReady(outputPresent = usb.route().output != null, verified = verifiedUsb())
         voicePreviewStop?.visibility = if (active) View.VISIBLE else View.GONE
         voicePreviewStatus?.apply {
             text = voicePreviewMessage
@@ -1002,7 +1020,18 @@ class MainActivity : Activity() {
         if (pending != null && savedIndex >= 0 && selected != savedIndex) {
             card.description("当前已保存  ${MODEL_MODES[savedIndex].second}")
         }
-        card.description("此设置由工作区共享。模型按获准房间选择已审回复，影子观察只记录。")
+        val agentProvider = config?.data?.text("agent_provider").orEmpty()
+        val agentAppId = config?.data?.text("agent_app_id").orEmpty()
+        val agentFallback = config?.data?.text("agent_fallback_mode").orEmpty()
+        if (agentProvider.isNotEmpty() || agentAppId.isNotEmpty()) {
+            val fallbackLabel = when (agentFallback) {
+                "handoff" -> "转人工"
+                "faq" -> "回退已审核回复"
+                else -> agentFallback.ifEmpty { "未设置回退" }
+            }
+            card.description("智能体  ${agentProvider.ifEmpty { "未指定供应商" }} · 应用 ${agentAppId.ifEmpty { "未绑定" }} · $fallbackLabel")
+        }
+        card.description("此设置由工作区共享。模型按获准房间选择已审回复，影子观察只记录。未绑定智能体时仍使用已审核资料和规则。")
         card.action("保存模型模式", false) {
             if (busy || currentPage != "回复" || !currentView()) return@action
             val mode = MODEL_MODES.getOrNull(picker.selectedItemPosition)?.first ?: return@action

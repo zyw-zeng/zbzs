@@ -51,3 +51,6 @@ internal fun decodeVoicePreview(selectedVoice: String, voice: String, format: St
 
 internal fun voicePreviewSceneAllowsPlayback(status: String): Boolean =
     status in setOf("", "ready", "ended", "failed", "interrupted", "stopped")
+
+internal fun voicePreviewUsbReady(outputPresent: Boolean, verified: Boolean): Boolean =
+    outputPresent && verified

@@ -72,6 +72,8 @@ def scoped_voice(db: Session, request: Request, voice_id: str, *, lock_scope: bo
     voice = db.scalar(query.with_for_update(read=True) if lock_scope else query)
     if voice is None:
         raise ApiError(404, "voice_profile_not_found", "未找到可用音色。")
+    if voice.provider != "minimax":
+        raise ApiError(503, "voice_provider_unavailable", "当前音色供应商尚未配置可用的试听服务。")
     return voice
 
 

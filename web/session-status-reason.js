@@ -8,7 +8,8 @@ export function audioFocusReason(code) {
 }
 
 const componentFaultLabels = {
-  voice_unavailable: '音色不可用', tts_unconfigured: '语音服务未配置', tts_timeout: '语音合成超时',
+  voice_unavailable: '音色不可用', voice_provider_unavailable: '音色供应商未接入',
+  tts_unconfigured: '语音服务未配置', tts_timeout: '语音合成超时',
   tts_quota_unavailable: '暂时无法核对 MiniMax 调用额度',
   tts_http_error: '语音服务请求失败', tts_transport_error: '语音服务连接异常',
   tts_provider_error: '语音服务返回错误', tts_invalid_input: '语音合成请求无效', tts_invalid_response: '语音服务响应无效',

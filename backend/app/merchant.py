@@ -35,6 +35,9 @@ class SettingsInput(Input):
     default_room_id: str | None = Field(default=None, min_length=1, max_length=36)
     voice_profile_id: str | None = Field(default=None, min_length=1, max_length=36)
     reply_model_mode: Literal["off", "observe", "assist"] = "off"
+    agent_provider: Literal["none", "bailian"] = "none"
+    agent_app_id: str | None = Field(default=None, max_length=100)
+    agent_fallback_mode: Literal["faq", "handoff"] = "faq"
 
 
 class FaqInput(Input):
@@ -152,12 +155,15 @@ def add_room(payload: RoomInput, request: Request, principal: Principal = Depend
 def list_voices(request: Request, principal: Principal = Depends(require_merchant), db: Session = Depends(get_db)):
     voices = db.scalars(select(VoiceProfile).where(VoiceProfile.workspace_id == principal.workspace_id,
                                                  VoiceProfile.enabled.is_(True)).order_by(VoiceProfile.label))
-    return success(request, {"items": [{"id": voice.id, "label": voice.label} for voice in voices], "next_cursor": None})
+    return success(request, {"items": [{"id": voice.id, "label": voice.label, "provider": voice.provider,
+                                         "provider_voice_id": voice.provider_voice_id, "model": voice.model}
+                                        for voice in voices], "next_cursor": None})
 
 
 def settings_data(settings: WorkspaceSettings) -> dict:
     return {"default_room_id": settings.default_room_id, "voice_profile_id": settings.voice_profile_id,
-            "reply_model_mode": settings.reply_model_mode,
+            "reply_model_mode": settings.reply_model_mode, "agent_provider": settings.agent_provider,
+            "agent_app_id": settings.agent_app_id, "agent_fallback_mode": settings.agent_fallback_mode,
             "revision": settings.revision, "updated_at": iso(settings.updated_at)}
 
 
@@ -193,7 +199,16 @@ def edit_settings(payload: SettingsInput, request: Request, principal: Principal
         voice = owned_row(db, VoiceProfile, updates["voice_profile_id"], principal.workspace_id)
         if not voice.enabled:
             raise ApiError(422, "voice_unavailable", "当前音色不可用")
-    if "reply_model_mode" in updates and updates["reply_model_mode"] != current.reply_model_mode:
+    effective_agent_provider = updates.get("agent_provider", current.agent_provider)
+    effective_agent_app_id = updates.get("agent_app_id", current.agent_app_id)
+    if effective_agent_provider == "bailian" and not (effective_agent_app_id or "").strip():
+        raise ApiError(422, "agent_app_required", "启用百炼智能体时必须填写应用 ID")
+    if "agent_app_id" in updates and updates["agent_app_id"] is not None and not updates["agent_app_id"].strip():
+        raise ApiError(422, "agent_app_invalid", "智能体应用 ID 不能为空白")
+    if "agent_app_id" in updates and updates["agent_app_id"] is not None:
+        updates["agent_app_id"] = updates["agent_app_id"].strip()
+    agent_fields = {"agent_provider", "agent_app_id", "agent_fallback_mode", "reply_model_mode"}
+    if any(field in updates and updates[field] != getattr(current, field) for field in agent_fields):
         current.reply_model_epoch += 1
     for field, value in updates.items():
         setattr(current, field, value)

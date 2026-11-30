@@ -39,6 +39,7 @@ async function decode(data, voiceId) {
 
 function previewError(error) {
   if (error.code === 'tts_quota_exhausted') return '今日 MiniMax 调用额度已用完，已缓存的音频仍可使用。';
+  if (error.code === 'voice_provider_unavailable') return '当前音色供应商还没有接入试听服务，请联系管理员切换已配置的音色。';
   if (error.code === 'voice_preview_cooldown') {
     const seconds = error.details?.retry_after_seconds;
     return Number.isInteger(seconds) && seconds > 0

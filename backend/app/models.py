@@ -105,6 +105,8 @@ class VoiceProfile(Base):
     workspace_id: Mapped[str] = mapped_column(ForeignKey("workspaces.id"))
     label: Mapped[str] = mapped_column(String(100))
     provider_voice_id: Mapped[str] = mapped_column(String(100))
+    provider: Mapped[str] = mapped_column(String(24), default="minimax", server_default="minimax")
+    model: Mapped[str | None] = mapped_column(String(80))
     enabled: Mapped[bool] = mapped_column(default=True)
     availability_revision: Mapped[int] = mapped_column(default=1, server_default="1")
 
@@ -117,6 +119,9 @@ class WorkspaceSettings(Base):
     voice_profile_id: Mapped[str | None] = mapped_column(ForeignKey("voice_profiles.id"))
     reply_model_mode: Mapped[str] = mapped_column(String(12), default="off", server_default="off")
     reply_model_epoch: Mapped[int] = mapped_column(default=0, server_default="0")
+    agent_provider: Mapped[str] = mapped_column(String(20), default="none", server_default="none")
+    agent_app_id: Mapped[str | None] = mapped_column(String(100))
+    agent_fallback_mode: Mapped[str] = mapped_column(String(20), default="faq", server_default="faq")
     revision: Mapped[int] = mapped_column(default=1)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 

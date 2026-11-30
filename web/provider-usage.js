@@ -1,7 +1,7 @@
 import { idempotencyKey } from './api.js';
 import { button, closeDialog, datetime, el, empty, errorArea, facts, field, message, notice, panel, run, showDialog } from './ui.js';
 
-const providers = [['minimax', 'MiniMax'], ['deepseek', 'DeepSeek']];
+const providers = [['minimax', '语音合成'], ['deepseek', '智能体判定']];
 const maxLimit = 2_147_483_647;
 const numbers = new Intl.NumberFormat('zh-CN');
 const validLimit = (value) => value === null || (Number.isInteger(value) && value >= 0 && value <= maxLimit);
@@ -119,7 +119,7 @@ export function providerUsagePanel(api, { accountPath, workspaceId, refreshAudit
         }
         base = fresh;
         draw(fresh);
-        current.textContent = `已读取当前额度。MiniMax ${limitLabel(fresh.data.minimax.limit)}，DeepSeek ${limitLabel(fresh.data.deepseek.limit)}。请核对输入后保存。`;
+        current.textContent = `已读取当前额度。语音合成 ${limitLabel(fresh.data.minimax.limit)}，智能体判定 ${limitLabel(fresh.data.deepseek.limit)}。请核对输入后保存。`;
         conflict.hidden = issue.hidden = true;
         submit.hidden = false;
       });

@@ -11,6 +11,9 @@ function submitButton(label, danger = false) {
   return el('button', { type: 'submit', class: `btn ${danger ? 'btn-danger' : 'btn-primary'}` }, label);
 }
 
+const agentProviderLabels = { none: '仅使用已审核回复', bailian: '百炼智能体' };
+const agentFallbackLabels = { faq: '回退到已审核回复', handoff: '转人工处理' };
+
 function secretDialog(title, account, { detailHref, reset = false } = {}) {
   const password = account.initial_password;
   const identity = facts([['登录账号', account.username], ['商户名称', account.workspace_name]]);
@@ -462,7 +465,35 @@ export async function renderUser(container, api, id, routeSearch, administrator,
   const grants = roomGrantsPanel(api, path, loadAudit);
   const voices = adminVoicesPanel(api, path, loadAudit);
   const usage = providerUsagePanel(api, { accountPath: path, workspaceId: account.workspace_id, refreshAudit: loadAudit });
-  container.replaceChildren(accountArea, panel('近 7 天助播', '', activity), grants.element, voices.element, usage.element,
+  const agentSettings = el('div', { class: 'surface-body stack' }, empty('正在读取智能体配置…'));
+  const agentSettingsError = errorArea();
+  const refreshAgentSettings = button('刷新智能体配置', loadAgentSettings, 'btn-small');
+  const agentSettingsPanel = panel('智能体配置', '只读查看商户当前的模型模式、供应商、应用和失败回退方式。',
+    el('div', { class: 'surface-body stack' }, agentSettingsError, agentSettings), refreshAgentSettings);
+  async function loadAgentSettings() {
+    refreshAgentSettings.disabled = true;
+    agentSettingsError.hidden = true;
+    agentSettings.replaceChildren(empty('正在读取智能体配置…'));
+    try {
+      const { data } = await api(`${path}/settings`);
+      agentSettings.replaceChildren(facts([
+        ['模型模式', data.reply_model_mode === 'assist' ? '辅助' : data.reply_model_mode === 'observe' ? '观察' : '关闭'],
+        ['智能体供应商', agentProviderLabels[data.agent_provider] || data.agent_provider || '未配置'],
+        ['百炼应用 ID', data.agent_app_id || '未绑定'],
+        ['失败回退', agentFallbackLabels[data.agent_fallback_mode] || data.agent_fallback_mode || '未配置'],
+        ['默认音色 ID', data.voice_profile_id || '未设置'],
+        ['配置版本', data.revision],
+        ['最近更新', datetime(data.updated_at)],
+      ]));
+    } catch (failure) {
+      agentSettings.replaceChildren();
+      agentSettingsError.textContent = message(failure);
+      agentSettingsError.hidden = false;
+    } finally {
+      refreshAgentSettings.disabled = false;
+    }
+  }
+  container.replaceChildren(accountArea, panel('近 7 天助播', '', activity), grants.element, voices.element, agentSettingsPanel, usage.element,
     panel('管理记录', '账号、设备、房间授权、音色和调用额度的操作审计。', audit));
-  await Promise.all([loadActivity(), grants.load(), voices.load(), usage.load(), loadAudit()]);
+  await Promise.all([loadActivity(), grants.load(), voices.load(), agentSettingsPanel.isConnected ? loadAgentSettings() : Promise.resolve(), usage.load(), loadAudit()]);
 }

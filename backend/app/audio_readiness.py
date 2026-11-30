@@ -95,15 +95,22 @@ def room_audio_readiness(room_id: str, request: Request, db: Session = Depends(g
         raise ApiError(404, "resource_not_found", "资源不存在")
     room, playback_allowed, voice, settings_revision = scope
     result = {"room_id": room.id, "as_of": iso(now), "status": "playback_not_authorized", "voice_label": None,
+              "voice_provider": None, "voice_model": None,
               "faq": {"published": 0, "prepared": 0}, "narration": {"published": 0, "prepared": 0},
               "preparation": None}
     if playback_allowed:
         result["status"] = "voice_unavailable"
         if voice is not None:
+            result.update(voice_label=voice.label, voice_provider=voice.provider, voice_model=voice.model)
+            if voice.provider != "minimax":
+                result["status"] = "voice_provider_unavailable"
+                result["preparation"] = {"status": "voice_provider_unavailable", "batch_limit": BATCH_LIMIT,
+                                         "settings_revision": settings_revision}
+                return success(request, result, headers={"Cache-Control": "private, no-store"})
             speech = MiniMaxTTS.from_env()
             fixture = preparation_fixture(request)
             profile = FIXTURE_PROFILE if fixture else speech.cache_profile
-            result.update(status="available", voice_label=voice.label, faq=faq_readiness(db, room, voice, profile),
+            result.update(status="available", faq=faq_readiness(db, room, voice, profile),
                           narration=narration_readiness(db, room, voice, profile))
             result["preparation"] = {"status": "available" if fixture or speech.configured else "tts_unconfigured",
                                      "batch_limit": BATCH_LIMIT, "settings_revision": settings_revision}

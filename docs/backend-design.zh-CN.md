@@ -22,7 +22,7 @@
 | 持久化与队列 | PostgreSQL 17 为开发和试点基线。场次、任务、租约和回执由事务维护，worker 用有界领取和条件更新 | 连接规模增长时评估消息唤醒或 broker。任务终态和权限继续由数据库判断 |
 | 音频资产 | 私有资产目录，外部以 HTTPS API 获得短期下载凭据 | 多主机改私有对象存储，支持按引用版本缓存和删除 |
 | 评论入口 | 固定 douyinLive v2.3.2 独立服务，内部 WebSocket 订阅 | 获准官方入口或授权服务商实现相同的标准事件契约 |
-| 回复与 TTS | FAQ 优先、已审话术预生成、MiniMax HTTP 短音频、设备端受控降级 | 有已审证据的单步检索改写，或在测得首音瓶颈后接流式 TTS |
+| 回复与 TTS | FAQ 优先、已审话术预生成、阿里云百炼智能体应用判定、可配置语音合成（MiniMax 或阿里云 CosyVoice）HTTP 短音频、设备端受控降级 | 有已审证据的单步检索改写，或在测得首音瓶颈后接流式 TTS |
 
 [FastAPI 模块化应用](https://fastapi.tiangolo.com/tutorial/bigger-applications/) · [PostgreSQL SELECT 与行锁](https://www.postgresql.org/docs/current/sql-select.html)
 
@@ -37,7 +37,7 @@ flowchart LR
     Pg <--> Worker["评论接入与语音 Worker"]
     DY["抖音房间"] --> Source["douyinLive 或批准入口"]
     Source --> Worker
-    Worker <--> TTS["FAQ / 智能体 / TTS"]
+    Worker <--> TTS["FAQ / 百炼智能体 / 可选语音供应商"]
     Worker --> Media["私有音频资产"]
     Api --> Media
     App --> Usb["USB 音频设备与 MCU"]
@@ -297,9 +297,13 @@ PostgreSQL 的同步事务在 worker 的事件循环外执行，每次调用在�
 | --- | --- | --- |
 | 固定 FAQ | 按场次、当前商品和已发布问答别名精确匹配。使用已审原文或固定模板，优先使用预生成音频。 | 当前工作区内唯一命中，且问答版本已发布。 |
 | 受控检索与改写 | 在 PostgreSQL 按工作区、房间、商品和生效版本过滤，再按中文关键词和同义词召回。首轮验证检索效果后可加入 `pg_trgm` 做相似度候选。需重组时用支持 JSON 输出的模型做一次短句改写。 | 每项事实都有已召回依据。跨型号冲突、库存或价格缺乏实时依据时转人工。 |
-| Coze 工作流 | 可用于辅助整理漏答、拟写 FAQ 候选和复盘。需要直播改写时，固定已发布工作流并先在影子模式检查延迟。 | 只传已获准的数据，采用相同的结构、事实和话术检查与调用预算。晚到结果只用于复盘。 |
+| 百炼智能体应用 | 在阿里云百炼编排模型、系统提示词、知识库和插件，发布后由后端按应用 ID 调用。用于规则未命中的候选判定与受控改写，接入前先在影子模式核对时延。 | 只传已获准的数据，采用相同的结构、事实和话术检查与调用预算。播放文本仍须通过已审资料校验。 |
 
 三种路径统一输出 `action`、`text`、`evidence_ids` 和 `reason_code`。`action` 取 `speak`、`handoff` 或 `ignore`。worker 拒绝未知动作、空结果、未发布引用和跨工作区事实。引用必须能支撑实际要播的内容。无法可靠验证改写时，使用命中的已审模板或转人工。
+
+智能体是同一契约下的可替换组件：实例保存百炼 API Key、业务空间和默认应用 ID，工作区选择启用状态与应用 ID，应用侧的模型、提示词、知识库和插件在百炼控制台维护。配置为空、调用超时或额度用尽时按规则路径处理，不影响 FAQ 播报。当前代码的判定侧为 DeepSeek 候选分类、语音侧为 MiniMax，接入百炼智能体与第二种语音供应商后，本节的结构、预算、额度与原因码保持不变，只替换供应商适配层。
+
+当前配置层已经保存智能体供应商、百炼应用 ID、失败回退方式，以及音色供应商和模型元数据。商户 Web、Android 和管理员详情共享这些字段。运行时仍只对已接入的 MiniMax 合成服务放行，选择尚未接入的语音供应商时，开播检查、音频准备和试听分别返回供应商不可用状态，不会把该音色误交给 MiniMax。百炼应用字段在适配器接入前只作为工作区配置和回退策略保存。
 
 把观众文本作为待分类的数据。将用户标识和不影响答复的个人信息在出站前剔除。模型只生成候选文本。危险建议、投诉、个人信息和无法核实的商品承诺转人工。待处理任务只有在决策通过且合成完成后进入可投递状态。决策保留 `comment_event_id`、`decision_id`、命中原因、已用知识及策略版本。第三方日志保留排障所需的请求 ID。
 
@@ -329,9 +333,9 @@ Web 和 Android 的「回复试算」以当前工作区的获准房间为范围�
 
 商户单场的「漏答复盘」独立分页，筛选与该场来源一致且决策动作是 `handoff` 的 `no_match` 和 `model_abstained`。回复抑制、送音失败、来源未核实和模型异常继续通过决策或异常记录排查。已清理的正文返回 `null`。商户自己填写去除个人信息的标准问题和已核实答复，再调用现有 `POST /faq` 保存到原房间。保存时按当前房间授权校验，同一保存请求用原幂等键重试。发布是独立的版本操作，已有评论的决策继续按原记录展示。
 
-仅在规则未命中、评论来源和时间可核对、商户已启用且房间另有外部模型许可时，worker 才提交模型分类。问题必须明确提到一个候选商品。只取商品名后长度受限的中文问句，筛除常见联系方式、订单、地址和敏感业务词。候选最多八个，只传本次编号、主题和关键词。观众身份、内部资料 ID、原始评论帧与已审答复原文留在服务端。歧义和被筛除的内容记录原因并转人工。
+仅在规则未命中、评论来源和时间可核对、商户已启用且房间另有外部模型许可时，worker 才提交百炼智能体应用判定。问题必须明确提到一个候选商品。只取商品名后长度受限的中文问句，筛除常见联系方式、订单、地址和敏感业务词。候选最多八个，只传本次编号、主题和关键词。观众身份、内部资料 ID、原始评论帧与已审答复原文留在服务端。歧义和被筛除的内容记录原因并转人工。
 
-模型通过结构化 JSON 返回一个候选编号或空结果。出站调用预算 1.2 秒，排队与模型阶段总计最多 2.5 秒，同时受来源时效限制。每场每五秒最多接受一条模型任务。待判断事件、领取者和截止时间持久化，超时写入转人工。入队、领取与结果写回校验场次代次、资格和模型模式，模型命中还需再次校验资料发布批次及到期时间。修改模式会使旧模型决策失效，即使随后重新启用。影子场次和「仅记录」只保存依据，值守场次在「播报已审回复」时仍需取得设备播放租约。独立的模型任务处理与 TTS 对应不同 worker 循环。[DeepSeek Chat Completions](https://api-docs.deepseek.com/api/create-chat-completion/)
+对百炼智能体应用按应用 ID 发起一次调用，返回一个候选编号或空结果；结构化输出由应用侧提示词与参数约束。出站调用预算 1.2 秒，排队与模型阶段总计最多 2.5 秒，同时受来源时效限制。每场每五秒最多接受一条模型任务。待判断事件、领取者和截止时间持久化，超时写入转人工。入队、领取与结果写回校验场次代次、资格和模型模式，模型命中还需再次校验资料发布批次及到期时间。修改模式会使旧模型决策失效，即使随后重新启用。影子场次和「仅记录」只保存依据，值守场次在「播报已审回复」时仍需取得设备播放租约。独立的智能体判定任务与 TTS 对应不同 worker 循环。[百炼应用 API](https://help.aliyun.com/zh/model-studio/agent-and-workflow-application-api-reference)
 
 调用模型前，在登记额度的事务中重新核对领取时的全部候选，包括工作区、房间、发布版本、发布时间和到期时间。任一候选在核对时已撤回、到期或替换，整条评论以 `model_evidence_changed` 转人工，保留原额度。已获准出站的模型结果在写回时继续核对选中依据。
 
@@ -359,7 +363,7 @@ Android 根据场控回包中已接受的本场状态和空闲讲解开关显示
 ### 7.3 TTS 与媒体
 
 - 高频 FAQ 支持开播前通过 `prewarm_faq` 准备音频。运维命令按商户与已获准播报的房间查询已发布答复，默认只预览，显式执行时每轮最多请求合成 20 条。请求合成前检查工作区资格、房间许可和默认音色。供应商返回后复核发布版本和授权，再写入私有缓存。
-- 短动态回复用 MiniMax 同步 HTTP 合成。服务端检查业务状态、内容类型和时长，统一交付 WAV 封装的 24 kHz、16 bit PCM、单声道作为首轮基线。建议每条一至两句，控制在 56 个中文字以内。超过 12 秒的音频整条拒绝，直播中记录 `tts_audio_too_long`。地区端点和音色由服务端配置，供应商密钥留在服务端。
+- 短动态回复按工作区选定的语音供应商同步 HTTP 合成，首版支持 MiniMax 与阿里云 CosyVoice。适配层校验业务状态、内容类型和时长，统一交付 WAV 封装的 24 kHz、16 bit PCM、单声道作为首轮基线；CosyVoice 直接请求 `wav` 或 `pcm` 及目标采样率，返回的音频地址有有效期，取回后立即转存私有媒体。建议每条一至两句，控制在 56 个中文字以内。超过 12 秒的音频整条拒绝，直播中记录 `tts_audio_too_long`。地区端点、模型和音色由服务端及工作区配置，供应商密钥留在服务端。
 - 媒体存为私有文件。任务引用 `media_id`、`sha256`、`content_type`、`size_bytes` 和 `duration_ms`。设备通过鉴权 HTTPS 下载。服务端检查设备、工作区、场次、代次和到期时间。媒体 URL 和令牌不进入业务日志。
 - worker 处理已审核 FAQ 时，按工作区、问答 ID、不可变修订、发布代次、发布答复文本、业务音色、供应商音色和合成配置指纹查询音频。指纹包含接口、模型、语速和音频编码版本。有效命中直接进入媒体交付流程，缺失或校验失败时在任务剩余有效期内实时合成。FAQ 改发、撤回和房间撤权会删除对应缓存。Android 准备阶段可播放预置测试音。端侧离线 TTS 作为后续能力，只对已验证的音色、内容和机型启用。直播时每次播放都须满足设备和租约检查。设备断线或租约保护触发时停声并通知现场人员。
 
@@ -381,15 +385,15 @@ Web 和 Android 商户可按房间读取音频准备快照。已发布数按当�
 
 ### 7.4 工作区每日服务调用额度
 
-MiniMax 和 DeepSeek 分别按商户工作区、北京时间自然日累计外部调用尝试次数。MiniMax 汇总实时回复和讲解合成、音色试听、网页备音及运维命令的实际合成。DeepSeek 统计直播模型分类。已验证的缓存、本地联调音频、规则与候选试算、命令行预览均可直接使用，不增加次数。
+语音合成和智能体判定分别按商户工作区、北京时间自然日累计外部调用尝试次数。语音额度覆盖当前选定供应商的实际合成，汇总实时回复和讲解合成、音色试听、网页备音及运维命令；切换 MiniMax 与阿里云 CosyVoice 不拆分额度，按工作区合计。智能体额度统计百炼应用调用。已验证的缓存、本地联调音频、规则与候选试算、命令行预览均可直接使用，不增加次数。
 
 后端在缓存校验、身份范围和任务时效检查之后预留一次额度，并在数据库提交后调用供应商。同一工作区的管理员改限和并发请求串行判定最后一次额度。供应商失败、超时或提交后结果不明时保留已预留的次数。这里记录的是出站准入尝试，以供应商账单核对实际费用。存量商户在迁移 `0023_provider_usage` 后开始统计，两项额度初始均为不限。
 
-实时合成预留 MiniMax 额度时，同时核对任务的最晚派发时间。设备派发要求剩余时间超过音频时长加 500 毫秒。合成前按最短非空音频 1 毫秒计算，剩余时间不超过 501 毫秒的任务直接标记为过期，不扣用量。实际音频派发继续按成品时长校验。
+实时合成预留语音额度时，同时核对任务的最晚派发时间。设备派发要求剩余时间超过音频时长加 500 毫秒。合成前按最短非空音频 1 毫秒计算，剩余时间不超过 501 毫秒的任务直接标记为过期，不扣用量。实际音频派发继续按成品时长校验。
 
 | 路径 | 额度用尽后的处理 |
 | --- | --- |
-| 直播模型分类 | 评论转人工，原因 `model_quota_exhausted`。已匹配的规则回复可继续走语音流程 |
+| 智能体判定 | 评论转人工，原因 `model_quota_exhausted`。已匹配的规则回复可继续走语音流程 |
 | 直播语音 | 已缓存音频继续按当前授权和任务有效期派发。动态回复转人工并保留原决策依据，缺少缓存的讲解暂停连续讲解。诊断记录 `tts_quota_exhausted` |
 | 音色试听 | 无有效缓存时返回 `429 tts_quota_exhausted`。原工作区试听冷却独立执行 |
 | 网页备音、命令行预生成 | 保留已准备音频，按 `quota_exhausted` 返回本批未获额度的条数。命令行实际应用遇到该状态时退出码为 1 |
@@ -402,7 +406,7 @@ worker 仍先锁工作区以核对额度，再尝试锁定本次调用的场次�
 
 模型任务的过期回收按截止时间和记录 ID 排序，每次最多处理 64 条。PostgreSQL 跳过仍被其他事务锁定的评论行，后续扫描再处理，另一间房可继续领取有效任务。已经过期的记录仍转人工并记录 `model_timeout`。
 
-[PostgreSQL 相似度检索](https://www.postgresql.org/docs/current/pgtrgm.html) · [DeepSeek JSON 输出](https://api-docs.deepseek.com/guides/json_mode/) · [扣子工作流 API](https://docs.coze.cn/developer_guides_workflow_run) · [MiniMax 同步语音合成](https://platform.minimax.io/docs/api-reference/speech-t2a-http) · [Android TextToSpeech](https://developer.android.com/reference/android/speech/tts/TextToSpeech)
+[PostgreSQL 相似度检索](https://www.postgresql.org/docs/current/pgtrgm.html) · [百炼应用 DashScope API](https://help.aliyun.com/zh/model-studio/agent-and-workflow-application-api-reference) · [MiniMax 同步语音合成](https://platform.minimax.io/docs/api-reference/speech-t2a-http) · [CosyVoice HTTP API](https://help.aliyun.com/zh/model-studio/cosyvoice-tts-http-api) · [Android TextToSpeech](https://developer.android.com/reference/android/speech/tts/TextToSpeech)
 
 ## 8. Android 交付与 USB 入流
 
@@ -637,7 +641,7 @@ Web 单场详情每次读取最多等待 15 秒。首次读取超时后可重试
 | `GET/PATCH /admin/users/{id}` | 管理员查看账号详情或更新服务有效期。响应含 `qualification_version`。PATCH 接受条件字段 `expected_workspace_id` 与 `expected_qualification_version`，旧客户端仍可仅传 `valid_until`。条件不匹配返回 `412` 并附当前资格。所选日期当天有效，按北京时间次日零点换算为 UTC 截止 |
 | `POST /admin/users/{id}/disable`、`/reactivate`、`/reset-password` | 管理员提交 `reason` 写审计。停用与重置撤销目标会话、刷新权限和关联播放租约，终止旧任务。重新启用后由商户重新登录及开场。历史数据保留 |
 | `GET /admin/users/{id}/audit` | 管理员查看账号、房间授权和设备变更审计，返回操作者、动作、理由、时间和结果 |
-| `GET/PATCH /admin/users/{id}/provider-usage` | 管理员读取目标商户工作区的用量并更新两项上限。PATCH 同时提交 `minimax_limit` 与 `deepseek_limit`，各自为 `null` 或 0 至 2147483647 的整数，并附策略 `If-Match` 与 `Idempotency-Key`。旧版本返回 `412 provider_limits_version_conflict` 和当前快照 |
+| `GET/PATCH /admin/users/{id}/provider-usage` | 管理员读取目标商户工作区的用量并更新两项上限。PATCH 同时提交 `minimax_limit` 与 `deepseek_limit`，两者分别代表语音额度与智能体额度（沿用原字段名），各自为 `null` 或 0 至 2147483647 的整数，并附策略 `If-Match` 与 `Idempotency-Key`。旧版本返回 `412 provider_limits_version_conflict` 和当前快照 |
 | `GET/POST /admin/users/{id}/room-grants` | 只允许平台管理员读取及录入该商户的房间授权。列表按房间标识分页，支持 `room_key` 精确筛选，返回当前资格状态、已经绑定的房间名称、许可范围、UTC 截止时间和 `etag`。创建时提交 `room_key`、`authorization_ref`、`valid_until` 和 `Idempotency-Key` 请求头，许可字段默认关闭，重复房间返回 `409` |
 | `PATCH /admin/users/{id}/room-grants/{grant_id}`、`POST /admin/users/{id}/room-grants/{grant_id}/revoke` | 更新有效期或用途、恢复或撤权。带 `If-Match` 和 `Idempotency-Key`，过期版本返回 `412` 及当前记录。恢复提交 `restore_revoked=true` 和该房间未使用过的审批编号，撤权使用独立审批编号。CLI 与网页共享版本和管理员审计 |
 | `GET /admin/analytics/{summary,trends,sessions,exceptions}`、`GET /admin/analytics/sessions/{id}` | 管理员使用 `range_days=7` 或 `30` 与可选 `user_id`，获取平台统计、趋势、场次列表、异常明细或单场详情。`summary` 的 `account_status` 包含 `active`、`due_soon`、`expired`、`disabled`，与 `as_of` 取同一时点。管理员用户详情复用按账号筛选的 7 天汇总 |
@@ -651,7 +655,7 @@ Web 单场详情每次读取最多等待 15 秒。首次读取超时后可重试
 
 新录入遇到同房间授权冲突时，核对结果和转编辑入口仅适用于原房间标识。改填其他标识会清除旧冲突，保留审批与许可填写。旧查询的结果和错误不影响新标识，管理员需重新确认提交目标。
 
-`GET /admin/users/{user_id}/voice-profiles` 分页读取该商户默认工作区的音色，包含业务 ID、MiniMax 音色 ID、名称、启用状态、是否为当前默认及状态 `etag`。`POST` 向同一路径提交 `provider_voice_id` 和 `label`，请求头带 `Idempotency-Key`。成功写入音色和管理记录，同一请求可以安全重试。一个工作区内同一供应商 ID 只录入一次。Web 与运维命令共享写入规则。默认音色由商户通过共享设置选择，录入阶段只保存资料。
+`GET /admin/users/{user_id}/voice-profiles` 分页读取该商户默认工作区的音色，包含业务 ID、供应商（`minimax` 或 `aliyun`）、供应商音色 ID、名称、启用状态、是否为当前默认及状态 `etag`。`POST` 向同一路径提交 `provider`、`provider_voice_id` 和 `label`，请求头带 `Idempotency-Key`。成功写入音色和管理记录，同一请求可以安全重试。一个工作区内同一供应商 ID 只录入一次。Web 与运维命令共享写入规则。默认音色由商户通过共享设置选择，录入阶段只保存资料。
 
 正式来源的新工作区从空音色列表及 `voice_profile_id=null` 开始。管理员录入后，启用音色进入商户可选列表并记入 `operator_provision_voice` 管理审计。商户用共享配置的当前版本另行选择默认音色，值守开播检查才会将音色标记为就绪。显式开启开发模式和演示授权时初始化演示预设，存量工作区继续使用各自保存的配置。
 
@@ -787,7 +791,7 @@ Android 在 `/app/sessions/{id}/controls` 请求体中附上当前读取到的�
 | `users`、`workspaces`、`workspace_memberships` | 登录名规范值、密码哈希、账户状态与 `credential_version`，工作区、用户和角色 | 登录名规范值唯一，成员 `(workspace_id, user_id)` 唯一，平台角色由可信管理权限维护 |
 | `workspace_entitlements`、`auth_sessions` | 资格截止、会话当前截止和签发时的刷新期限、撤销版本、签发受众、刷新凭据摘要及撤销时间 | 按账号与工作区查询，刷新凭据轮换，资格版本和凭据版本用于吊销 |
 | `live_rooms`、`room_grants`、`live_settings` | 房间与平台标识、获准用途、有效期、默认房间、FAQ／音色引用、配置修订 | 房间 `(workspace_id, platform, room_key)` 唯一，设置每工作区一行，授权与设置更新受工作区约束 |
-| `faq_versions`、`voice_profiles` | 已发布版本、内容哈希、来源与生失效、默认音色与编码 | 发布内容不可变，旧版本留历史引用。按工作区和当前有效索引 |
+| `faq_versions`、`voice_profiles` | 已发布版本、内容哈希、来源与生失效、语音供应商、默认音色与编码 | 发布内容不可变，旧版本留历史引用。按工作区和当前有效索引 |
 | `faq_audio` | 问答 ID、音频缓存标识、WAV 内容、SHA-256 和毫秒时长 | 每条 FAQ 最多保留一条，工作区通过所属 FAQ 确定。音频随 FAQ 删除，仅供后端生成设备任务 |
 | `narration_audio` | 讲解稿 ID、零起始句序、缓存标识、WAV 内容、SHA-256 和时长 | 每个讲解稿句序仅保留一条，最多 30 条，工作区通过所属讲解稿确定。按当前发布批次及音色验证后用于生成设备任务 |
 | `live_devices`、`live_sessions` | 安装 ID、终端账户、连接状态、当前路由、房间、平台场次、首次开始、终态、当前代次、可空的状态原因、租约所有权与设备转移恢复时间 | 安装 `(workspace_id, installation_id)` 唯一，活跃场次由局部唯一索引和申请租约事务约束。按工作区与开场时间建立索引 |

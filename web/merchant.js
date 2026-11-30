@@ -13,6 +13,9 @@ import { el, button, field, options, heading, panel, table, facts, empty, notice
 function saveButton(label) { return el('button', { type: 'submit', class: 'btn btn-primary' }, label); }
 
 const modelModes = [['off', '关闭'], ['observe', '观察（仅记录候选）'], ['assist', '辅助（可采用一条已审核资料）']];
+const agentProviders = [['none', '仅使用已审核回复'], ['bailian', '百炼智能体']];
+const agentFallbackModes = [['faq', '回退到已审核回复'], ['handoff', '转人工处理']];
+const voiceProviderLabels = { minimax: 'MiniMax', aliyun_cosyvoice: '阿里云 CosyVoice' };
 
 function roomAuthorization(room) {
   if (!room.authorized) return pill('expired', '授权不可用');
@@ -33,7 +36,15 @@ function roomAuthorization(room) {
 }
 
 function settingsValue(data, key) {
-  return data[key] ?? (key === 'reply_model_mode' ? 'off' : '');
+  if (data[key] != null) return data[key];
+  if (key === 'reply_model_mode') return 'off';
+  if (key === 'agent_provider') return 'none';
+  if (key === 'agent_fallback_mode') return 'faq';
+  return '';
+}
+
+function selectedOption(control, value) {
+  return control.options ? Array.from(control.options).find((option) => option.value === value && !option.disabled)?.text : value;
 }
 
 function voiceProfiles(response) {
@@ -215,10 +226,17 @@ export async function renderSettings(container, api, user, signal, { faqId, audi
   const settingVoice = el('select', { name: 'voice_profile_id' });
   const audition = voicePreview(api, settingVoice, signal);
   const modelMode = el('select', { name: 'reply_model_mode' }, options(modelModes, settingsValue(settings, 'reply_model_mode')));
+  const agentProvider = el('select', { name: 'agent_provider' }, options(agentProviders, settingsValue(settings, 'agent_provider')));
+  const agentAppId = el('input', { name: 'agent_app_id', value: settingsValue(settings, 'agent_app_id'), autocomplete: 'off', spellcheck: 'false', maxlength: '80', placeholder: '百炼应用 ID' });
+  const agentFallback = el('select', { name: 'agent_fallback_mode' }, options(agentFallbackModes, settingsValue(settings, 'agent_fallback_mode')));
   const settingsFields = new Map();
   const roomForm = saveSetting('默认直播间', '保存默认房间', settingRoom, 'default_room_id');
   const voiceForm = saveSetting('默认音色', '保存音色', settingVoice, 'voice_profile_id');
   const modelForm = saveSetting('模型模式', '保存模型模式', modelMode, 'reply_model_mode');
+  const agentProviderForm = saveSetting('智能体供应商', '保存供应商', agentProvider, 'agent_provider');
+  const agentAppIdForm = saveSetting('百炼应用 ID（启用前先保存）', '保存应用 ID', agentAppId, 'agent_app_id');
+  const agentFallbackForm = saveSetting('失败回退', '保存回退方式', agentFallback, 'agent_fallback_mode');
+  agentProvider.addEventListener('change', updateAgentVisibility, { signal });
   const chooseRoom = el('select', { 'aria-label': '按直播间筛选常用回复' });
   const replyPreview = button('回复试算', () =>
     showReplyPreview(api, rooms, chooseRoom.value || settings.default_room_id, signal), 'btn-small');
@@ -264,7 +282,7 @@ export async function renderSettings(container, api, user, signal, { faqId, audi
       if (key === 'voice_profile_id' && !syncDefaultVoice) continue;
       if (!changed) continue;
       const value = setting.draft ?? savedValue;
-      if (value && !Array.from(control.options).some((option) => option.value === value)) {
+      if (value && control.options && !Array.from(control.options).some((option) => option.value === value)) {
         control.append(el('option', { value, disabled: true }, '生效选项已变更，请刷新列表'));
       }
       control.value = value;
@@ -347,8 +365,15 @@ export async function renderSettings(container, api, user, signal, { faqId, audi
     audition.element.hidden = !available;
   }
 
+  function updateAgentVisibility() {
+    const enabled = agentProvider.value === 'bailian';
+    agentFallbackForm.hidden = !enabled;
+  }
+
   function refreshVoiceControl(selected = settings.voice_profile_id) {
-    settingVoice.replaceChildren(...options([['', '未设置'], ...(voices ?? []).map((voice) => [voice.id, voice.label])], selected ?? ''));
+    settingVoice.replaceChildren(...options([['', '未设置'], ...(voices ?? []).map((voice) => [
+      voice.id, `${voice.label}${voice.provider ? ` · ${voiceProviderLabels[voice.provider] || voice.provider}` : ''}`,
+    ])], selected ?? ''));
     audition.reset();
     updateVoiceVisibility();
   }
@@ -395,7 +420,7 @@ export async function renderSettings(container, api, user, signal, { faqId, audi
     settingsFields.set(key, setting);
     const form = el('form', { class: 'form' }, field(label, control), feedback, submit);
     const conflictMessage = () => {
-      const published = Array.from(control.options).find((option) => option.value === settingsValue(settings, key) && !option.disabled)?.text;
+      const published = selectedOption(control, settingsValue(settings, key));
       const current = published ? `当前${label}为「${published}」。` : `请刷新列表查看当前${label}。`;
       const next = setting.draft !== undefined ? '本次选择已保留。核对后可再次保存。' : '';
       return new Error(`配置已在另一端更新。${current}${next}`);
@@ -674,14 +699,15 @@ export async function renderSettings(container, api, user, signal, { faqId, audi
   updateVersion();
   refreshRoomControls();
   refreshVoiceControl();
+  updateAgentVisibility();
   const roomPanel = panel('授权直播间', '默认房间用于下一场。', el('div', { class: 'stack' },
     el('div', { class: 'surface-body stack' }, roomForm,
       roomFeedback, firstRoomStatus), roomList),
     el('div', { class: 'actions' }, roomRefresh, button('添加直播间', openRoomPicker, 'btn-small')));
   const voicePanel = panel('声音', '保存的音色用于随后生成的回复。', el('div', { class: 'surface-body stack' },
     voicePending, noVoices, voiceForm, voiceError, voiceFeedback, audition.element), voiceRefresh);
-  const modelPanel = panel('模型辅助', '模式仅在获准使用模型的直播间生效。',
-    el('div', { class: 'surface-body' }, modelForm));
+  const modelPanel = panel('模型与智能体', '先使用已审核回复。启用百炼智能体后，仅在规则未命中时请求智能体，并按回退策略处理失败。',
+    el('div', { class: 'surface-body stack' }, modelForm, agentProviderForm, agentAppIdForm, agentFallbackForm));
   const faqPanel = panel('常用回复', '按直播间保存草稿和发布固定问答。', el('div', { class: 'stack' },
     el('div', { class: 'surface-body' }, field('筛选直播间', chooseRoom)), faqArea),
     el('div', { class: 'actions' }, replyPreview, replyEvaluation, button('新增回复', () => faqEditor(), 'btn-small')));

@@ -5,6 +5,7 @@ const counts = new Intl.NumberFormat('zh-CN');
 const unavailable = {
   playback_not_authorized: '此直播间当前没有语音播报授权。',
   voice_unavailable: '工作区的默认音色未设置或不可用。',
+  voice_provider_unavailable: '当前默认音色供应商还没有接入合成服务，请切换已配置的音色。',
 };
 const contentNames = { faq: '常用回复', narration: '讲解短句' };
 const resultCounts = ['pending', 'stored', 'cached', 'stale', 'failed'];
@@ -19,6 +20,7 @@ function preparedCount(group, name, unit) {
 
 function preparationError(error) {
   if (error.name === 'TimeoutError') return '等待本批结果超时。可继续查询同一批结果。';
+  if (error.code === 'voice_provider_unavailable') return '当前音色供应商还没有接入合成服务，请切换已配置的音色后重试。';
   if (error.status === 403 || error.status === 409) return '播报授权或共享配置已变化，请重新确认。';
   if (error.status === 429) return '准备请求过于频繁或已有批次在处理，请稍后查询或重试本批。';
   if (error.code === 'audio_preparation_unconfigured') return '语音服务暂不可用，请等待服务恢复后重新确认。';
@@ -160,7 +162,8 @@ export function audioReadinessPanel(api, getRoom, refreshScope, signal, getSetti
         const error = requestSignal.reason ?? failure;
         if (!current() || error.name === 'AbortError') return;
         feedback.replaceChildren(notice(preparationError(error), 'inline-error'));
-        if ([403, 404, 405, 409].includes(error.status) || error.code === 'audio_preparation_unconfigured') {
+        if ([403, 404, 405, 409].includes(error.status) ||
+            ['audio_preparation_unconfigured', 'voice_provider_unavailable'].includes(error.code)) {
           attempts.delete(attemptKey);
           done = true;
           load(room.id);
@@ -201,8 +204,12 @@ export function audioReadinessPanel(api, getRoom, refreshScope, signal, getSetti
       snapshot = data;
       invalidateDialog?.();
       const fields = [['直播间', room.label || room.room_key]];
+      if (data.voice_label) {
+        const provider = data.voice_provider === 'aliyun_cosyvoice' ? '阿里云 CosyVoice' : data.voice_provider === 'minimax' ? 'MiniMax' : data.voice_provider;
+        fields.push(['默认音色', `${data.voice_label}${provider ? ` · ${provider}` : ''}${data.voice_model ? ` · ${data.voice_model}` : ''}`]);
+      }
       if (data.status === 'available') {
-        fields.push(['默认音色', data.voice_label], ['常用回复', preparedCount(data.faq, '常用回复', '条')],
+        fields.push(['常用回复', preparedCount(data.faq, '常用回复', '条')],
           ['讲解短句', preparedCount(data.narration, '讲解短句', '句')]);
       }
       fields.push(['快照时间', `${datetime(data.as_of)} · 北京时间`]);

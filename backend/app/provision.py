@@ -29,7 +29,7 @@ def parser_for_provisioning() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
     room = commands.add_parser("room-grant", help="录入或续期已获准的抖音房间")
     revoke = commands.add_parser("room-revoke", help="撤销指定工作区的抖音房间授权")
-    voice = commands.add_parser("voice", help="录入或更新工作区内的 MiniMax 音色")
+    voice = commands.add_parser("voice", help="录入或更新工作区内的获准音色")
     for command in (room, revoke, voice):
         command.add_argument("--workspace", required=True, help="工作区 UUID 或唯一的商户所有者登录名")
         command.add_argument("--actor", required=True, help="负责本次操作的平台管理员登录名")
@@ -48,8 +48,11 @@ def parser_for_provisioning() -> argparse.ArgumentParser:
     model.add_argument("--deny-model", dest="allow_model", action="store_const", const=False,
                        help="撤销此房间的外部模型用途")
     room.add_argument("--restore-revoked", action="store_true", help="凭新审批编号恢复已撤销记录")
-    voice.add_argument("--provider-voice-id", required=True, help="MiniMax 控制台已获准使用的音色 ID")
+    voice.add_argument("--provider-voice-id", required=True, help="供应商控制台中已获准使用的音色 ID")
     voice.add_argument("--label", required=True, help="商户端展示名称")
+    voice.add_argument("--provider", choices=("minimax", "aliyun_cosyvoice"), default="minimax",
+                       help="音色供应商标识")
+    voice.add_argument("--model", default=None, help="供应商模型标识")
     voice.add_argument("--enable", action="store_true", help="明确重新启用已关闭的音色")
     return parser
 
@@ -81,34 +84,45 @@ def resolve_scope(db: Session, actor_name: str, selector: str, *, lock: bool = T
 
 
 def record_voice_profile(db: Session, workspace_id: str, provider_voice_id: str, label: str, *,
+                         provider: str = "minimax", model: str | None = None,
                          update_existing: bool = False, enable: bool = False) -> tuple[VoiceProfile, dict]:
+    if provider not in {"minimax", "aliyun_cosyvoice"}:
+        raise ApiError(422, "invalid_voice_provider", "音色供应商无效")
     provider_id = provider_voice_id.strip()
     label = label.strip()
     if not provider_id or len(provider_id) > 100 or not provider_id.isprintable():
         raise ApiError(422, "invalid_provider_voice_id", "音色 ID 无效")
     if not label or len(label) > 100 or not label.isprintable():
         raise ApiError(422, "invalid_voice_label", "音色名称无效")
+    model = model.strip() if model is not None else None
+    if model is not None and (not model or len(model) > 80 or not model.isprintable()):
+        raise ApiError(422, "invalid_voice_model", "音色模型无效")
     voice = db.scalar(select(VoiceProfile).where(VoiceProfile.workspace_id == workspace_id,
                                                  VoiceProfile.provider_voice_id == provider_id))
     beforehand = None
     if voice is None:
-        voice = VoiceProfile(workspace_id=workspace_id, provider_voice_id=provider_id, label=label, enabled=True)
+        voice = VoiceProfile(workspace_id=workspace_id, provider_voice_id=provider_id, label=label,
+                             provider=provider, model=model, enabled=True)
         db.add(voice)
     else:
         if not update_existing:
             raise ApiError(409, "voice_profile_already_exists", "该工作区已录入这个音色 ID。")
         beforehand = {"enabled": voice.enabled}
         voice.label = label
+        voice.provider = provider
+        voice.model = model
         if enable and not voice.enabled:
             voice.enabled = True
             voice.availability_revision += 1
     db.flush()
-    return voice, {"record_id": voice.id, "voice_label": voice.label,
+    return voice, {"record_id": voice.id, "voice_label": voice.label, "provider": voice.provider,
+                   "model": voice.model,
                    "before": beforehand, "after": {"enabled": voice.enabled}}
 
 
 def provision_voice(db: Session, args: argparse.Namespace, workspace_id: str) -> tuple[str, dict]:
     voice, changes = record_voice_profile(db, workspace_id, args.provider_voice_id, args.label,
+                                          provider=args.provider, model=args.model,
                                           update_existing=True, enable=args.enable)
     return voice.id, changes
 

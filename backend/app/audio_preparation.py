@@ -83,6 +83,8 @@ def room_voice(db, actor, room_id, revision, *, lock=False):
     voice = db.get(VoiceProfile, settings.voice_profile_id) if settings.voice_profile_id else None
     if voice is None or not voice.enabled or voice.workspace_id != actor.workspace_id:
         raise ApiError(409, "audio_preparation_scope_changed", "默认音色不可用，请刷新后重新确认。")
+    if voice.provider != "minimax":
+        raise ApiError(409, "voice_provider_unavailable", "当前音色供应商尚未配置可用的合成服务。")
     return voice
 
 

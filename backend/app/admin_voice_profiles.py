@@ -1,4 +1,4 @@
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import Field, StrictBool
@@ -26,6 +26,8 @@ PRIVATE_HEADERS = {"Cache-Control": "private, no-store"}
 class ApprovedVoiceInput(Input):
     provider_voice_id: str = Field(min_length=1, max_length=100)
     label: str = Field(min_length=1, max_length=100)
+    provider: Literal["minimax", "aliyun_cosyvoice"] = "minimax"
+    model: str | None = Field(default=None, max_length=80)
 
 
 class VoiceAvailabilityInput(Input):
@@ -35,6 +37,7 @@ class VoiceAvailabilityInput(Input):
 
 def voice_data(voice: VoiceProfile, default_id: str | None) -> dict:
     return {"id": voice.id, "provider_voice_id": voice.provider_voice_id, "label": voice.label,
+            "provider": voice.provider, "model": voice.model,
             "enabled": voice.enabled, "is_default": voice.id == default_id,
             "etag": f'"voice-profile-{voice.id}-{voice.availability_revision}"'}
 
@@ -62,7 +65,8 @@ def create_voice_profile(user_id: str, payload: ApprovedVoiceInput, request: Req
     def mutate():
         if not lock_audited_workspace(db, workspace.id, admin.user_id, user.id):
             raise ApiError(404, "user_not_found", "未找到直播商户工作区")
-        voice, changes = record_voice_profile(db, workspace.id, payload.provider_voice_id, payload.label)
+        voice, changes = record_voice_profile(db, workspace.id, payload.provider_voice_id, payload.label,
+                                              provider=payload.provider, model=payload.model)
         audit(request, db, admin, user, workspace, "operator_provision_voice", changes)
         return 201, voice_data(voice, None), PRIVATE_HEADERS
 

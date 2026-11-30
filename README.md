@@ -47,7 +47,7 @@ API 就绪请求和 worker 心跳查询在后台进行。启动器按 `--startup
 
 多房间试点可在实例 `.env` 用 `ZBZS_REPLY_SYNTHESIS_CONCURRENCY` 设置每个 worker 的互动回复合成并发数，允许 1 至 8，默认 1。按语音服务的配额和现场负载选择，讲解合成另占一个位置。修改后重启对应 worker，再核对运行诊断的待发队列和起播回执。
 
-管理员可在「用户管理 → 商户详情 → 每日服务调用额度」分别设置 MiniMax 和 DeepSeek 的日上限，留空为不限，设为 0 时暂停对应供应商的新调用。商户 Web「直播配置」和 Android「我的 → 今日服务调用」可查看工作区尝试次数及北京时间重置时刻。网页备音和 `prewarm_faq`、`prewarm_narration` 会返回 `quota_exhausted` 表示本批因额度跳过的条数。[额度计数与超限处理](docs/backend-design.zh-CN.md#74-工作区每日服务调用额度)
+管理员可在「用户管理 → 商户详情 → 每日服务调用额度」分别设置语音合成与智能体调用的日上限，留空为不限，设为 0 时暂停对应调用的新请求。语音额度覆盖当前选定的供应商（MiniMax 或阿里云 CosyVoice），切换供应商不拆分额度。商户 Web「直播配置」和 Android「我的 → 今日服务调用」可查看工作区尝试次数及北京时间重置时刻。网页备音和 `prewarm_faq`、`prewarm_narration` 会返回 `quota_exhausted` 表示本批因额度跳过的条数。[额度计数与超限处理](docs/backend-design.zh-CN.md#74-工作区每日服务调用额度)
 
 ## 接入已授权的房间
 
