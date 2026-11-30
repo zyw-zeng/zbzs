@@ -4,7 +4,6 @@ from fastapi import APIRouter, Depends, Request
 from sqlalchemy import and_, case, select
 from sqlalchemy.orm import Session
 
-from .adapters.minimax import MiniMaxTTS
 from .audio_cache import audio_fingerprint
 from .audio_preparation import BATCH_LIMIT, FIXTURE_PROFILE, preparation_fixture
 from .contracts import ApiError, success
@@ -15,6 +14,7 @@ from .narration_audio import MAX_LINE_POSITION, NarrationAudio, NarrationAudioKe
 from .narration_models import NarrationScript, NarrationVersion
 from .narration_runtime import publication_key
 from .security import get_principal, require_merchant
+from .tts_router import SUPPORTED_PROVIDERS, TTSRouter
 
 
 router = APIRouter()
@@ -38,7 +38,8 @@ def faq_readiness(db: Session, room: Room, voice: VoiceProfile, profile: str) ->
             published += 1
             if row.cache_key is not None:
                 expected = FaqAudioKey(row.id, room.workspace_id, row.revision, row.publication_epoch,
-                                       voice.id, voice.provider_voice_id, row.answer, voice.availability_revision)
+                                       voice.id, voice.provider_voice_id, row.answer, voice.availability_revision,
+                                       voice.provider, voice.model)
                 prepared += row.cache_key == audio_fingerprint(expected, profile)
     return {"published": published, "prepared": prepared}
 
@@ -67,7 +68,8 @@ def narration_readiness(db: Session, room: Room, voice: VoiceProfile, profile: s
     for _, _, position, fingerprint in rows:
         if position is not None and 0 <= position <= MAX_LINE_POSITION and position < published:
             expected = NarrationAudioKey(version.script_id, room.workspace_id, publication, position,
-                                         voice.id, voice.provider_voice_id, version.lines[position], voice.availability_revision)
+                                         voice.id, voice.provider_voice_id, version.lines[position],
+                                         voice.availability_revision, voice.provider, voice.model)
             prepared += fingerprint == audio_fingerprint(expected, profile)
     return {"published": published, "prepared": prepared}
 
@@ -102,16 +104,17 @@ def room_audio_readiness(room_id: str, request: Request, db: Session = Depends(g
         result["status"] = "voice_unavailable"
         if voice is not None:
             result.update(voice_label=voice.label, voice_provider=voice.provider, voice_model=voice.model)
-            if voice.provider != "minimax":
+            speech = TTSRouter.from_env()
+            fixture = preparation_fixture(request)
+            if voice.provider not in SUPPORTED_PROVIDERS:
                 result["status"] = "voice_provider_unavailable"
                 result["preparation"] = {"status": "voice_provider_unavailable", "batch_limit": BATCH_LIMIT,
                                          "settings_revision": settings_revision}
                 return success(request, result, headers={"Cache-Control": "private, no-store"})
-            speech = MiniMaxTTS.from_env()
-            fixture = preparation_fixture(request)
             profile = FIXTURE_PROFILE if fixture else speech.cache_profile
             result.update(status="available", faq=faq_readiness(db, room, voice, profile),
                           narration=narration_readiness(db, room, voice, profile))
-            result["preparation"] = {"status": "available" if fixture or speech.configured else "tts_unconfigured",
+            result["preparation"] = {"status": "available" if fixture or speech.provider_configured(voice.provider)
+                                     else "tts_unconfigured",
                                      "batch_limit": BATCH_LIMIT, "settings_revision": settings_revision}
     return success(request, result, headers={"Cache-Control": "private, no-store"})

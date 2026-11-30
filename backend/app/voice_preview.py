@@ -11,7 +11,7 @@ from sqlalchemy import CheckConstraint, DateTime, ForeignKey, LargeBinary, Strin
 from sqlalchemy.orm import Mapped, Session, mapped_column
 from starlette.concurrency import run_in_threadpool
 
-from .adapters.minimax import AudioResult, MiniMaxTTS, TtsError
+from .adapters.minimax import AudioResult, TtsError
 from .audio_cache import audio_fingerprint, valid_audio, verified_audio
 from .contracts import ApiError, success
 from .db import Base, as_utc, new_id, reserve_sqlite_writer, utc_now
@@ -19,6 +19,7 @@ from .models import User, VoiceProfile, Workspace
 from .provider_usage import reserve_provider_call
 from .runtime import fixture_audio
 from .security import get_principal, require_merchant
+from .tts_router import TTSRouter, synthesize_voice
 
 
 router = APIRouter()
@@ -49,6 +50,8 @@ class PreviewAudioKey:
     provider_voice_id: str
     text: str = PREVIEW_TEXT
     voice_revision: int = 1
+    provider: str = "minimax"
+    model: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,7 +59,7 @@ class PreviewAttempt:
     key: PreviewAudioKey
     attempt_id: str
     cache_key: str
-    provider: MiniMaxTTS
+    provider: TTSRouter
 
 
 def scoped_voice(db: Session, request: Request, voice_id: str, *, lock_scope: bool) -> VoiceProfile:
@@ -72,8 +75,6 @@ def scoped_voice(db: Session, request: Request, voice_id: str, *, lock_scope: bo
     voice = db.scalar(query.with_for_update(read=True) if lock_scope else query)
     if voice is None:
         raise ApiError(404, "voice_profile_not_found", "未找到可用音色。")
-    if voice.provider != "minimax":
-        raise ApiError(503, "voice_provider_unavailable", "当前音色供应商尚未配置可用的试听服务。")
     return voice
 
 
@@ -85,9 +86,9 @@ def read_or_reserve(request: Request, voice_id: str, *, fixture: bool) -> AudioR
         if fixture:
             return AudioResult(fixture_audio(), 350)
 
-        provider = MiniMaxTTS.from_env()
+        provider = TTSRouter.from_env()
         key = PreviewAudioKey(voice.workspace_id, voice.id, voice.provider_voice_id,
-                              voice_revision=voice.availability_revision)
+                              voice_revision=voice.availability_revision, provider=voice.provider, model=voice.model)
         cache_key = audio_fingerprint(key, provider.cache_profile)
         if cache_key is not None:
             cached = db.execute(select(VoicePreview.wav, VoicePreview.duration_ms, VoicePreview.sha256).where(
@@ -97,7 +98,7 @@ def read_or_reserve(request: Request, voice_id: str, *, fixture: bool) -> AudioR
                 audio = verified_audio(*cached, MAX_PREVIEW_MS)
                 if audio is not None:
                     return audio
-        if not provider.configured or cache_key is None:
+        if not provider.provider_configured(voice.provider) or cache_key is None:
             raise ApiError(503, "voice_preview_unconfigured", "音色试听语音服务尚未配置。")
 
         now = utc_now()
@@ -129,8 +130,9 @@ def save_preview(request: Request, attempt: PreviewAttempt, audio: AudioResult, 
     with request.app.state.session_factory.begin() as db:
         reserve_sqlite_writer(db)
         voice = scoped_voice(db, request, attempt.key.voice_profile_id, lock_scope=True)
-        if (voice.workspace_id, voice.provider_voice_id, voice.availability_revision) != (
-            attempt.key.workspace_id, attempt.key.provider_voice_id, attempt.key.voice_revision,
+        if (voice.workspace_id, voice.provider, voice.model, voice.provider_voice_id, voice.availability_revision) != (
+            attempt.key.workspace_id, attempt.key.provider, attempt.key.model,
+            attempt.key.provider_voice_id, attempt.key.voice_revision,
         ):
             raise ApiError(404, "voice_profile_not_found", "未找到可用音色。")
         record = db.get(VoicePreview, voice.id)
@@ -157,7 +159,8 @@ async def preview_voice(voice_id: str, request: Request):
     result = await run_in_threadpool(read_or_reserve, request, voice_id, fixture=fixture)
     if isinstance(result, PreviewAttempt):
         try:
-            audio = await result.provider.synthesize(PREVIEW_TEXT, result.key.provider_voice_id)
+            audio = await synthesize_voice(result.provider, PREVIEW_TEXT, result.key.provider,
+                                           result.key.provider_voice_id, result.key.model)
         except TtsError as error:
             if error.code == "tts_unconfigured":
                 raise ApiError(503, "voice_preview_unconfigured", "音色试听语音服务尚未配置。") from None

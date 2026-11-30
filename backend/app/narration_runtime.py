@@ -59,11 +59,14 @@ def narration_current(db, row) -> bool:
 
 
 def default_voice_is_enabled(db, workspace_id: str) -> bool:
-    return db.scalar(select(VoiceProfile.id).join(WorkspaceSettings, and_(
+    return default_voice(db, workspace_id) is not None
+
+
+def default_voice(db, workspace_id: str) -> VoiceProfile | None:
+    return db.scalar(select(VoiceProfile).join(WorkspaceSettings, and_(
         WorkspaceSettings.voice_profile_id == VoiceProfile.id,
         WorkspaceSettings.workspace_id == VoiceProfile.workspace_id,
-    )).where(VoiceProfile.workspace_id == workspace_id, VoiceProfile.enabled.is_(True),
-             VoiceProfile.provider == "minimax")) is not None
+    )).where(VoiceProfile.workspace_id == workspace_id, VoiceProfile.enabled.is_(True)))
 
 
 def enabled_voice(db, workspace_id: str, voice_profile_id: str | None) -> VoiceProfile | None:
@@ -71,7 +74,7 @@ def enabled_voice(db, workspace_id: str, voice_profile_id: str | None) -> VoiceP
         return None
     return db.scalar(select(VoiceProfile).where(
         VoiceProfile.id == voice_profile_id, VoiceProfile.workspace_id == workspace_id,
-        VoiceProfile.enabled.is_(True), VoiceProfile.provider == "minimax",
+        VoiceProfile.enabled.is_(True),
     ).execution_options(populate_existing=True))
 
 

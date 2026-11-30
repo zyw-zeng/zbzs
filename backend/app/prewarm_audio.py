@@ -13,13 +13,14 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from .adapters.minimax import MiniMaxTTS, TtsError
+from .adapters.minimax import TtsError
 from .config import Settings
 from .db import create_engine_for, reserve_sqlite_writer
 from .models import Entitlement, Room, VoiceProfile, WorkspaceSettings, get_active_room_grant
 from .provider_usage import reserve_provider_call
 from .provision import ProvisionError, resolve_scope
 from .security import account_state
+from .tts_router import TTSRouter, synthesize_voice
 
 
 @dataclass(frozen=True)
@@ -56,7 +57,8 @@ def playback_scope(db, workspace_id, room_key, *, lock_entitlement=False):
                                               Room.platform == grant.platform, Room.room_key == room_key))
     if room_id is None:
         raise ProvisionError("工作区尚未添加目标房间。")
-    voice = db.execute(select(VoiceProfile.id, VoiceProfile.provider_voice_id, VoiceProfile.availability_revision).join(
+    voice = db.execute(select(VoiceProfile.id, VoiceProfile.provider_voice_id, VoiceProfile.availability_revision,
+                             VoiceProfile.provider, VoiceProfile.model).join(
         WorkspaceSettings, WorkspaceSettings.voice_profile_id == VoiceProfile.id,
     ).where(WorkspaceSettings.workspace_id == workspace_id, VoiceProfile.workspace_id == workspace_id,
             VoiceProfile.enabled.is_(True))).one_or_none()
@@ -122,7 +124,7 @@ async def apply_batch(engine, command, args, pending, tts, profile, counts):
             counts[status] += 1
             continue
         try:
-            audio = await tts.synthesize(key.text, key.provider_voice_id)
+            audio = await synthesize_voice(tts, key.text, key.provider, key.provider_voice_id, key.model)
         except (TtsError, TimeoutError):
             counts["failed"] += 1
             continue
@@ -144,13 +146,15 @@ def prewarm(command, argv, *, settings=None, tts=None) -> int:
         return 2
     counts = dict.fromkeys(("inspected", "cached", "pending", "stored", "stale", "failed", "quota_exhausted"), 0)
     try:
-        speech = tts if tts is not None else MiniMaxTTS.from_env()
+        speech = tts if tts is not None else TTSRouter.from_env()
         profile = speech.cache_profile
         engine = create_engine_for(settings or Settings.from_env())
         try:
             pending = plan_batch(engine, command, args, profile, counts)
             if args.apply and pending:
-                if not getattr(speech, "configured", True):
+                provider_ready = (speech.provider_configured(pending[0].provider)
+                                  if hasattr(speech, "provider_configured") else getattr(speech, "configured", True))
+                if not provider_ready:
                     raise ProvisionError("语音服务未配置。")
                 asyncio.run(apply_batch(engine, command, args, pending, speech, profile, counts))
         finally:

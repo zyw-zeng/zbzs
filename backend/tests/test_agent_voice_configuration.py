@@ -58,7 +58,7 @@ def test_admin_records_voice_provider_metadata_for_merchant(client):
                      "provider_voice_id": voice["provider_voice_id"], "model": voice["model"]}
 
 
-def test_unsupported_voice_provider_cannot_pass_attended_readiness(client):
+def test_configured_voice_provider_metadata_reaches_readiness_and_audio_state(client):
     admin = login(client, "test_admin", "Test-only-pass-123")["access_token"]
     _, _, owner = onboard(client, admin, "cosyvoice-readiness-owner")
     merchant = login(client, owner["username"], owner["initial_password"])["access_token"]
@@ -77,7 +77,8 @@ def test_unsupported_voice_provider_cannot_pass_attended_readiness(client):
     }))
     assert selected["voice_profile_id"] == voice["id"]
     readiness = data(call(client, "GET", f"/app/rooms/{room['id']}/start-readiness?mode=attended", android))
-    assert readiness["checks"]["voice"] == "missing"
+    assert readiness["checks"]["voice"] == "ready"
     audio = data(call(client, "GET", f"/rooms/{room['id']}/audio-readiness", merchant))
-    assert audio["status"] == "voice_provider_unavailable"
+    assert audio["status"] == "available"
     assert audio["voice_provider"] == "aliyun_cosyvoice"
+    assert audio["preparation"]["status"] == "tts_unconfigured"

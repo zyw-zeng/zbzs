@@ -36,6 +36,8 @@ class FaqAudioKey:
     provider_voice_id: str = field(repr=False)
     text: str = field(repr=False)
     voice_revision: int = 1
+    provider: str = "minimax"
+    model: str | None = None
 
 
 def _eligible_faq(key: FaqAudioKey, *columns):

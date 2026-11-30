@@ -12,7 +12,7 @@ from .authorization_window import MAX_PLANNED_MINUTES, AuthorizationWindow, auth
 from .contracts import ApiError, success
 from .db import get_read_snapshot, utc_now
 from .models import Installation, Room, get_active_room_grant
-from .narration_runtime import default_voice_is_enabled, published_script
+from .narration_runtime import default_voice, published_script
 from .runtime import stamp, stop_can_expire
 from .runtime_models import DeviceSignal, LiveSession, occupied
 from .security import Principal, get_principal, require_android, require_merchant
@@ -143,7 +143,7 @@ def room_start_readiness(room_id: str, mode: StartMode, request: Request, db: Re
             checks["timestamp"] = "configured" if source and source.timestamp_unit else "missing"
             checks["tts"] = "configured" if tts_configured else "not_configured"
     if attended and (not fixture or narration_enabled):
-        checks["voice"] = "ready" if default_voice_is_enabled(db, room.workspace_id) else "missing"
+        checks["voice"] = "ready" if default_voice(db, room.workspace_id) is not None else "missing"
     if attended and narration_enabled:
         scope = SimpleNamespace(workspace_id=room.workspace_id, room_id=room.id)
         checks["narration"] = "ready" if published_script(db, scope) is not None else "missing"

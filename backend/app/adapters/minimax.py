@@ -104,16 +104,17 @@ class MiniMaxTTS:
                    WAV_RENDERER, VOICE_SPEED, SAMPLE_RATE, SAMPLE_WIDTH, AUDIO_CHANNELS, MAX_FRAMES]
         return hashlib.sha256(json.dumps(profile, separators=(",", ":")).encode("utf-8")).hexdigest()
 
-    async def synthesize(self, text: str, provider_voice_id: str) -> AudioResult:
+    async def synthesize(self, text: str, provider_voice_id: str, model: str | None = None) -> AudioResult:
         """Send only caller-approved speech text and the selected provider voice ID."""
         if (not text.strip() or len(text) >= 10_000 or not provider_voice_id.strip()):
             raise TtsError("tts_invalid_input")
         endpoint = self._configured_endpoint()
-        if endpoint is None:
+        selected_model = self._model if model is None else model.strip()
+        if endpoint is None or not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", selected_model):
             raise TtsError("tts_unconfigured")
 
         payload = {
-            "model": self._model,
+            "model": selected_model,
             "text": text,
             "stream": False,
             "output_format": PROVIDER_OUTPUT_FORMAT,

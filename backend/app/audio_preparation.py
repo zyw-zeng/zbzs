@@ -13,7 +13,7 @@ from sqlalchemy import select
 from starlette.concurrency import run_in_threadpool
 
 from .accounts import Input
-from .adapters.minimax import AudioResult, MiniMaxTTS, TtsError
+from .adapters.minimax import AudioResult, TtsError
 from .audio_cache import valid_audio
 from .contracts import ApiError, success
 from .db import as_utc, iso, reserve_sqlite_writer, utc_now
@@ -26,6 +26,7 @@ from .prewarm_narration import COMMAND as NARRATION
 from .provider_usage import reserve_provider_call
 from .runtime import fixture_audio
 from .security import WEB, get_principal, require_merchant
+from .tts_router import TTSRouter, synthesize_voice
 
 
 router = APIRouter()
@@ -83,12 +84,10 @@ def room_voice(db, actor, room_id, revision, *, lock=False):
     voice = db.get(VoiceProfile, settings.voice_profile_id) if settings.voice_profile_id else None
     if voice is None or not voice.enabled or voice.workspace_id != actor.workspace_id:
         raise ApiError(409, "audio_preparation_scope_changed", "默认音色不可用，请刷新后重新确认。")
-    if voice.provider != "minimax":
-        raise ApiError(409, "voice_provider_unavailable", "当前音色供应商尚未配置可用的合成服务。")
     return voice
 
 
-def reserve_batch(request, room_id, data, command, profile, *, configured, fixture):
+def reserve_batch(request, room_id, data, command, profile, *, configured, provider_configured, fixture):
     with request.app.state.session_factory() as db:
         reserve_sqlite_writer(db)
         actor = merchant(db, request, lock=True)
@@ -104,6 +103,8 @@ def reserve_batch(request, room_id, data, command, profile, *, configured, fixtu
             voice = room_voice(db, actor, room_id, data.settings_revision, lock=True)
             if not configured:
                 raise ApiError(503, "audio_preparation_unconfigured", "语音合成服务尚未配置。")
+            if not fixture and not provider_configured(voice.provider):
+                raise ApiError(503, "voice_provider_unavailable", "当前音色供应商尚未配置可用的合成服务。")
             result = {"room_id": room_id, "kind": data.kind, "source": "fixture" if fixture else "provider",
                       "status": "completed", "pending": 0, "stored": 0, "cached": 0,
                       "stale": 0, "failed": 0, "quota_exhausted": 0}
@@ -180,11 +181,12 @@ async def prepare_audio(room_id: str, data: PreparationInput, request: Request):
     if "\0" in room_id:
         raise ApiError(404, "resource_not_found", "资源不存在")
     fixture = preparation_fixture(request)
-    speech = MiniMaxTTS.from_env()
+    speech = TTSRouter.from_env()
     profile = FIXTURE_PROFILE if fixture else speech.cache_profile
     command = COMMANDS[data.kind]
     response, batch = await run_in_threadpool(reserve_batch, request, room_id, data, command, profile,
-                                               configured=fixture or speech.configured, fixture=fixture)
+                                               configured=fixture or speech.configured,
+                                               provider_configured=speech.provider_configured, fixture=fixture)
     if batch is None:
         return response
     result = {k: v for k, v in batch.result.items() if k != "retry_after_seconds"}
@@ -197,7 +199,9 @@ async def prepare_audio(room_id: str, data: PreparationInput, request: Request):
                     result["stale"] += 1
                     continue
                 async with asyncio.timeout(remaining):
-                    audio = AudioResult(fixture_audio(), 350) if fixture else await speech.synthesize(key.text, key.provider_voice_id)
+                    audio = (AudioResult(fixture_audio(), 350) if fixture else
+                             await synthesize_voice(speech, key.text, key.provider,
+                                                    key.provider_voice_id, key.model))
             except (TtsError, TimeoutError):
                 status = "failed"
             else:

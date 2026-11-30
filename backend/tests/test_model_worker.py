@@ -105,6 +105,43 @@ def test_model_worker_http_observes_without_persisting_audio(real_source_client)
     assert data(send(client, "GET", scene.path + "/comments", scene.android))["items"][0]["reason_code"] == "model_observed"
 
 
+def test_model_worker_routes_enabled_bailian_workspace_to_app_selector(real_source_client, monkeypatch):
+    client = real_source_client
+    scene = model_scene(client, "assist", scene_mode="shadow")
+    settings = send(client, "GET", "/settings", scene.android)
+    data(send(client, "PATCH", "/settings", scene.android, {"agent_provider": "bailian", "agent_app_id": "app-test-001"},
+              etag=settings.headers["ETag"]))
+    worker.record_comment(scene.sessions, scene.subscription,
+                          candidate("bailian-route", utc_now(), "你好轻行椅附袋子吗"), model_available=True)
+    job = worker.claim_model_decision(scene.sessions)
+    assert job.provider == "bailian" and job.app_id == "app-test-001"
+    calls = []
+
+    class Router:
+        async def choose_for(self, provider, app_id, question, choices):
+            calls.append((provider, app_id, question, choices))
+            return 1
+
+    jobs = iter((job,))
+    monkeypatch.setattr(worker, "claim_model_decision", lambda _sessions: next(jobs, None))
+
+    async def run_router():
+        task = asyncio.create_task(worker.classify_comments(scene.sessions, Router()))
+        try:
+            async with asyncio.timeout(4):
+                while True:
+                    with scene.sessions() as db:
+                        if db.scalar(select(CommentEvent.reason_code)) == "model_observed":
+                            return
+                    await asyncio.sleep(0.02)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run_router())
+    assert calls and calls[0][0:2] == ("bailian", "app-test-001")
+
+
 def test_expired_model_sweep_is_bounded_and_keeps_fresh_jobs_available(real_source_client, monkeypatch):
     scene = model_scene(real_source_client, "assist")
     clock = utc_now()

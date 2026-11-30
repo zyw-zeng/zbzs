@@ -17,7 +17,8 @@ def published_keys(db, workspace_id, room_id, voice, *, target=None):
     with db.execute(query.execution_options(yield_per=20)) as rows:
         for row in rows:
             yield FaqAudioKey(row.id, workspace_id, row.revision, row.publication_epoch,
-                              voice.id, voice.provider_voice_id, row.answer, voice.availability_revision)
+                              voice.id, voice.provider_voice_id, row.answer, voice.availability_revision,
+                              voice.provider, voice.model)
 
 
 COMMAND = PrewarmCommand("prewarm_faq", "为授权房间预生成已发布的 FAQ 音频。", published_keys,

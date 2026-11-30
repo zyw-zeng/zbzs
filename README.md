@@ -43,7 +43,7 @@ if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 
 API 就绪请求和 worker 心跳查询在后台进行。启动器按 `--startup-timeout` 等待各进程就绪，同时检查子进程是否已退出。请求尚未完成时，就绪期限仍然有效。回收 worker 后最多等待 2 秒确认停止记录，数据库连接阻塞时按心跳到期更新诊断。另行执行的迁移有自己的运行时间。
 
-填写自定义 `ZBZS_MINIMAX_ENDPOINT` 时使用有效的 HTTPS 地址，并将 API 密钥单独填入 `ZBZS_MINIMAX_API_KEY`。启动检查报告错误时只显示变量名。开播检查中的语音服务配置表示地址、密钥和模型通过本地校验，供应商访问及音色权限通过试听确认。仅观察评论的试点可先留空语音凭据。
+填写自定义 `ZBZS_MINIMAX_ENDPOINT` 或 `ZBZS_COSYVOICE_ENDPOINT` 时使用有效的 HTTPS 地址，并将对应 API 密钥单独填入 `ZBZS_MINIMAX_API_KEY` 或 `ZBZS_COSYVOICE_API_KEY`。百炼智能体使用 `ZBZS_BAILIAN_API_KEY` 和可选的 `ZBZS_BAILIAN_ENDPOINT`，工作区应用 ID 在商户配置中保存。启动检查报告错误时只显示变量名。开播检查中的语音服务配置表示地址、密钥和模型通过本地校验，供应商访问及音色权限通过试听确认。仅观察评论的试点可先留空语音凭据。
 
 多房间试点可在实例 `.env` 用 `ZBZS_REPLY_SYNTHESIS_CONCURRENCY` 设置每个 worker 的互动回复合成并发数，允许 1 至 8，默认 1。按语音服务的配额和现场负载选择，讲解合成另占一个位置。修改后重启对应 worker，再核对运行诊断的待发队列和起播回执。
 
@@ -232,7 +232,7 @@ Remove-Variable localAdminPassword
 
 商户在 Web「直播配置」或 Android「回复」选择关闭、观察或辅助。房间批准外部模型用途后，用上述 `run provision room-grant` 命令加 `--allow-model` 录入权限。关闭模型用途时用 `--deny-model`。仅调整模型权限时沿用原有效期，并省略播放权限选项以保留当前播放范围。
 
-设置 `ZBZS_DEEPSEEK_API_KEY`，可用 `ZBZS_DEEPSEEK_MODEL` 选择模型。使用同一 `.env` 重启受控进程后优先在影子场次核对结果。FAQ 和关键词规则优先。模型选择已审候选条目，服务器按已发布原文和当前授权判断是否派发。观察结果显示在最近评论中。 [DeepSeek JSON 输出](https://api-docs.deepseek.com/guides/json_mode/)
+兼容模式可设置 `ZBZS_DEEPSEEK_API_KEY` 和 `ZBZS_DEEPSEEK_MODEL`。使用百炼时设置 `ZBZS_BAILIAN_API_KEY`，再在商户 Web 或 Android 保存智能体供应商和应用 ID。使用同一 `.env` 重启受控进程后优先在影子场次核对结果。FAQ 和关键词规则优先。模型选择已审候选条目，服务器按已发布原文和当前授权判断是否派发。观察结果显示在最近评论中。 [百炼应用 API](https://help.aliyun.com/zh/model-studio/agent-and-workflow-application-api-reference) · [DeepSeek JSON 输出](https://api-docs.deepseek.com/guides/json_mode/)
 
 ## 运行诊断与留存
 

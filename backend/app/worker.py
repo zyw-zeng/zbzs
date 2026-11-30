@@ -13,9 +13,9 @@ from sqlalchemy import and_, or_, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import aliased, sessionmaker
 
-from .adapters.deepseek import DeepSeekSelector, SelectorError
+from .adapters.deepseek import SelectorError
 from .adapters.douyinlive import COMMENT_MAX_AGE, CommentCandidate, DouyinLiveAdapter, RoomStatus, SourceUnavailable
-from .adapters.minimax import MiniMaxTTS, TtsError
+from .adapters.minimax import TtsError
 from .config import (
     DEFAULT_REPLY_SYNTHESIS_CONCURRENCY, MAX_REPLY_SYNTHESIS_CONCURRENCY, REPLY_SYNTHESIS_CONCURRENCY_ENV,
     Settings, parse_reply_synthesis_concurrency,
@@ -23,6 +23,7 @@ from .config import (
 from .db import as_utc, create_engine_for, utc_now
 from .faq_audio import FaqAudioKey, read_faq_audio
 from .models import Entitlement, Installation, RoomGrant, WorkspaceSettings
+from .model_router import ModelSelectorRouter
 from .narration_audio import NarrationAudioKey, read_narration_audio
 from .narration_runtime import MAX_NARRATION_MS, NARRATION_ORIGIN, current_task_content, disable_narration, enabled_voice
 from .provider_usage import lock_provider_workspace, reserve_provider_call
@@ -34,6 +35,7 @@ from .runtime import (controller_valid_until, device_route_ready, expire_active,
 from .runtime_contracts import playback_dispatch_deadline
 from .runtime_models import CommentEvent, LiveSession, PlaybackTask, occupied
 from .runtime_source_config import SourceConfig
+from .tts_router import TTSRouter, synthesize_voice
 from .worker_db import worker_db, worker_transaction
 from .worker_health import finalize_heartbeat, publish_heartbeats
 
@@ -284,6 +286,8 @@ class ModelJob:
     choices: list[dict]
     replies: dict[int, ReplyDecision]
     workspace_id: str
+    provider: str = "deepseek"
+    app_id: str | None = None
 
 
 def allowed_model_settings(db, row, event, now):
@@ -316,14 +320,16 @@ def claim_model_decision(sessions):
         if as_utc(event.model_deadline) <= now:
             finish_model_status(event, "model_timeout")
             return None
+        settings = allowed_model_settings(db, row, event, now)
         blocked, question, choices, replies = model_question(db, row, event.text, now)
         if blocked:
             finish_model_status(event, blocked)
             return None
         event.model_owner = id_value()
         event.decision = "model_running"
+        provider = "bailian" if settings.agent_provider == "bailian" else "deepseek"
         return ModelJob(row.id, event.id, event.model_owner, as_utc(event.model_deadline), question, choices, replies,
-                        row.workspace_id)
+                        row.workspace_id, provider, settings.agent_app_id)
 
 
 def lock_provider_record(db, model, record_id):
@@ -397,7 +403,7 @@ def finish_model_decision(sessions, job, *, candidate_id=None, error=None):
         if not current_product_evidence(db, row, reply.evidence, now):
             finish_model_status(event, "model_evidence_changed")
             return
-        evidence = {**reply.evidence, "selector": "deepseek", "selector_epoch": event.model_epoch}
+        evidence = {**reply.evidence, "selector": job.provider, "selector_epoch": event.model_epoch}
         if row.mode == "shadow" or settings.reply_model_mode == "observe":
             finish_model_status(event, "model_observed", state="shadow", action="ignore", evidence=evidence)
         else:
@@ -449,7 +455,10 @@ async def classify_comments(sessions, selector):
             if remaining <= 0:
                 raise TimeoutError
             async with asyncio.timeout(remaining):
-                choice = await selector.choose(job.question, job.choices)
+                if hasattr(selector, "choose_for"):
+                    choice = await selector.choose_for(job.provider, job.app_id, job.question, job.choices)
+                else:
+                    choice = await selector.choose(job.question, job.choices)
         except (SelectorError, TimeoutError) as exc:
             await worker_db(sessions, finish_model_decision, job,
                             error=exc.code if isinstance(exc, SelectorError) else "model_timeout")
@@ -558,6 +567,8 @@ class Generation:
     voice_revision: int = 1
     faq_audio_key: FaqAudioKey | None = None
     narration_audio_key: NarrationAudioKey | None = None
+    provider: str = "minimax"
+    model: str | None = None
 
 
 def _faq_audio_key(db, row, task, voice) -> FaqAudioKey | None:
@@ -577,7 +588,7 @@ def _faq_audio_key(db, row, task, voice) -> FaqAudioKey | None:
         return None
     return FaqAudioKey(faq_id=faq_id, workspace_id=row.workspace_id, revision=revision, publication_epoch=epoch,
                        voice_profile_id=voice.id, provider_voice_id=voice.provider_voice_id, text=task.answer,
-                       voice_revision=voice.availability_revision)
+                       voice_revision=voice.availability_revision, provider=voice.provider, model=voice.model)
 
 
 def _narration_audio_key(db, row, task, voice) -> NarrationAudioKey | None:
@@ -597,7 +608,8 @@ def _narration_audio_key(db, row, task, voice) -> NarrationAudioKey | None:
         return None
     return NarrationAudioKey(script_id=script_id, workspace_id=row.workspace_id, publication=publication,
                              position=position, voice_profile_id=voice.id, provider_voice_id=voice.provider_voice_id,
-                             text=task.answer, voice_revision=voice.availability_revision)
+                             text=task.answer, voice_revision=voice.availability_revision,
+                             provider=voice.provider, model=voice.model)
 
 
 def _generation_ready(now: datetime, kind: str | None):
@@ -664,7 +676,8 @@ def claim_generation(sessions, kind=None):
                           as_utc(task.generation_expires_at), task.kind, row.workspace_id,
                           voice_revision=voice.availability_revision,
                           faq_audio_key=_faq_audio_key(db, row, task, voice),
-                          narration_audio_key=_narration_audio_key(db, row, task, voice))
+                          narration_audio_key=_narration_audio_key(db, row, task, voice),
+                          provider=voice.provider, model=voice.model)
 
 
 def reserve_generation_attempt(sessions, generation):
@@ -777,8 +790,8 @@ async def synthesize(sessions, tts, media: Path, kind: str):
             continue
         narration_key = generation.narration_audio_key
         persistent_key = generation.faq_audio_key if kind == "reply" else narration_key
-        cache_key = (generation.workspace_id, generation.provider_voice_id, generation.voice_revision,
-                     generation.text, narration_key)
+        cache_key = (generation.workspace_id, generation.provider, generation.model,
+                     generation.provider_voice_id, generation.voice_revision, generation.text, narration_key)
         try:
             audio = cache.get(cache_key)
             if audio is None and cache_profile and persistent_key and generation.expires_at > utc_now():
@@ -802,7 +815,8 @@ async def synthesize(sessions, tts, media: Path, kind: str):
                 if remaining <= 0:
                     raise TimeoutError
                 async with asyncio.timeout(remaining):
-                    audio = await tts.synthesize(generation.text, generation.provider_voice_id)
+                    audio = await synthesize_voice(tts, generation.text, generation.provider,
+                                                   generation.provider_voice_id, generation.model)
             if kind == "narration" and audio.duration_ms <= MAX_NARRATION_MS:
                 cache[cache_key] = audio
                 cache.move_to_end(cache_key)
@@ -860,7 +874,11 @@ def main():
     adapter = DouyinLiveAdapter(source.http_url, source.ws_url, source.api_key, timestamp_unit=source.timestamp_unit,
                                 timestamp_field=source.timestamp_field)
     try:
-        asyncio.run(run_worker(sessionmaker(engine), adapter, MiniMaxTTS.from_env(), media_directory(), DeepSeekSelector.from_env(),
+        selector = ModelSelectorRouter.from_env()
+        if not selector.configured:
+            selector = None
+        speech = TTSRouter.from_env()
+        asyncio.run(run_worker(sessionmaker(engine), adapter, speech, media_directory(), selector,
                                identity=os.getenv("ZBZS_LAUNCH_WORKER_ID"), reply_concurrency=reply_concurrency))
     except KeyboardInterrupt:
         pass
