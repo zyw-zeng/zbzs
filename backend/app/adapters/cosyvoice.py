@@ -16,7 +16,7 @@ import httpx
 from .minimax import AudioResult, TtsError
 
 
-DEFAULT_ENDPOINT = "https://dashscope.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthesizer"
+DEFAULT_ENDPOINT = ""
 COSYVOICE_ENDPOINT_ENV = "ZBZS_COSYVOICE_ENDPOINT"
 DEFAULT_MODEL = "cosyvoice-v3-plus"
 SAMPLE_RATE = 24_000

@@ -43,7 +43,7 @@ if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 
 API 就绪请求和 worker 心跳查询在后台进行。启动器按 `--startup-timeout` 等待各进程就绪，同时检查子进程是否已退出。请求尚未完成时，就绪期限仍然有效。回收 worker 后最多等待 2 秒确认停止记录，数据库连接阻塞时按心跳到期更新诊断。另行执行的迁移有自己的运行时间。
 
-填写自定义 `ZBZS_MINIMAX_ENDPOINT` 或 `ZBZS_COSYVOICE_ENDPOINT` 时使用有效的 HTTPS 地址，并将对应 API 密钥单独填入 `ZBZS_MINIMAX_API_KEY` 或 `ZBZS_COSYVOICE_API_KEY`。百炼智能体使用 `ZBZS_BAILIAN_API_KEY` 和可选的 `ZBZS_BAILIAN_ENDPOINT`，工作区应用 ID 在商户配置中保存。启动检查报告错误时只显示变量名。开播检查中的语音服务配置表示地址、密钥和模型通过本地校验，供应商访问及音色权限通过试听确认。仅观察评论的试点可先留空语音凭据。
+填写自定义 `ZBZS_MINIMAX_ENDPOINT` 或阿里云 CosyVoice 的工作空间地域端点 `ZBZS_COSYVOICE_ENDPOINT` 时使用有效的 HTTPS 地址，并将对应 API 密钥单独填入 `ZBZS_MINIMAX_API_KEY` 或 `ZBZS_COSYVOICE_API_KEY`。百炼智能体使用 `ZBZS_BAILIAN_API_KEY` 和可选的 `ZBZS_BAILIAN_ENDPOINT`，工作区应用 ID 在商户配置中保存。启动检查报告错误时只显示变量名。开播检查中的语音服务配置表示地址、密钥和模型通过本地校验，供应商访问及音色权限通过试听确认。仅观察评论的试点可先留空语音凭据。
 
 多房间试点可在实例 `.env` 用 `ZBZS_REPLY_SYNTHESIS_CONCURRENCY` 设置每个 worker 的互动回复合成并发数，允许 1 至 8，默认 1。按语音服务的配额和现场负载选择，讲解合成另占一个位置。修改后重启对应 worker，再核对运行诊断的待发队列和起播回执。
 
