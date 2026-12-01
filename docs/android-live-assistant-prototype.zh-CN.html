@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>直播助手 · 多端原型</title>
-<meta name="description" content="管理员管理直播用户。直播用户在 Web 和 Android 同步配置授权直播间、常用回复和音色，并查看自有统计。">
+<meta name="description" content="管理员管理直播用户和能力配置。直播用户在 Web 和 Android 同步配置授权直播间、智能体、语音供应商、常用回复和统计，并在手机上操作助播。">
 <style>
   :root {
     color-scheme: light;
@@ -140,6 +140,13 @@
   .setup-notice.warn { border-color: #ecd6bc; background: #fff3e4; color: var(--caution); }
   .faq-question { border-left: 3px solid #86ae96; background: #eef6ef; color: #254f3d; padding: 7px 10px; border-radius: 0 6px 6px 0; }
   .allowed-room { display: grid; gap: 7px; padding: 10px; border: 1px solid var(--line); border-radius: 7px; background: #f5faf5; }
+  .capability-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; padding: 15px; }
+  .capability-grid label { display: grid; gap: 5px; color: var(--muted); }
+  .capability-grid input, .capability-grid select { width: 100%; min-height: 37px; padding: 7px 9px; border: 1px solid #c8d9cc; border-radius: 7px; background: #f8fbf8; color: var(--ink); }
+  .capability-grid .wide { grid-column: 1 / -1; }
+  .capability-status { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 9px 15px 13px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; }
+  .capability-status strong { color: var(--ink); }
+  .prototype-note { margin: 12px 0; padding: 10px 13px; border: 1px solid #d1e5d5; border-radius: 8px; background: #ebf6ee; color: #2a5a41; }
   #report-room { max-width: min(230px, 55vw); }
   #user-table .data-table { min-width: 640px; }
   @media (max-width: 880px) { .data-layout { grid-template-columns: minmax(0, 1fr); } }
@@ -157,6 +164,8 @@
     .data-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
     .data-metric { padding: 9px 10px; }
     .setup-grid { grid-template-columns: 1fr; }
+    .capability-grid { grid-template-columns: 1fr; }
+    .capability-grid .wide { grid-column: auto; }
   }
 </style>
 <style>
@@ -384,6 +393,18 @@
               <div class="setup-actions"><button class="web-btn primary" type="submit">保存音色</button></div>
             </form>
           </article>
+          <article class="panel" id="setup-capability-panel">
+            <header class="panel-label"><h2>智能体与合成供应商</h2><p>规则和已审核回复优先，智能体只处理规则未命中的问题。</p></header>
+            <form class="capability-grid" id="setup-capability-form">
+              <label>智能体供应商<select id="setup-agent-provider" name="agentProvider"><option value="none">仅使用已审核回复</option><option value="bailian">阿里云百炼</option></select></label>
+              <label>失败回退<select id="setup-agent-fallback" name="agentFallback"><option value="faq">回退已审核回复</option><option value="handoff">转人工处理</option></select></label>
+              <label class="wide">百炼应用 ID<input id="setup-agent-app" name="agentAppId" placeholder="启用百炼前先保存应用 ID" maxlength="100"></label>
+              <label>语音供应商<select id="setup-tts-provider" name="ttsProvider"><option value="minimax">MiniMax</option><option value="aliyun_cosyvoice">阿里云 CosyVoice</option></select></label>
+              <label>语音模型<input id="setup-tts-model" name="ttsModel" value="speech-2.8-turbo" maxlength="80"></label>
+              <div class="setup-actions wide"><button class="web-btn primary" type="submit">保存能力配置</button></div>
+            </form>
+            <p class="capability-status" id="setup-capability-status"><strong>当前状态</strong><span>使用已审核回复 · MiniMax · speech-2.8-turbo</span></p>
+          </article>
         </div>
         <div class="setup-column">
           <article class="panel">
@@ -577,6 +598,10 @@
           </select>
           <p data-android-field="voice-feedback" role="status">新回复使用所选音色。</p>
         </div>
+        <article class="android-speech" aria-labelledby="android-capability-title">
+          <div class="android-speech-head"><h2 id="android-capability-title">智能体与语音</h2><span>共享配置</span></div>
+          <p class="android-question" data-android-field="capability">已审核回复 · MiniMax · speech-2.8-turbo</p>
+        </article>
       </div>
     </section>
 
@@ -640,6 +665,7 @@
   const VOICES = ["clear", "steady", "natural"];
   const DEFAULT_SETUP = {
     room: "outdoor", rooms: ["outdoor", "new"], voice: "clear", version: 1, updatedBy: "", updatedAt: "",
+    capabilities: { agentProvider: "none", agentAppId: "", agentFallback: "faq", ttsProvider: "minimax", ttsModel: "speech-2.8-turbo" },
     replies: {
       outdoor: { question: "这顶帐篷可以住几个人？", answer: "这顶帐篷适合两人使用，收纳后可放进背包。" },
       new: { question: "新品什么时候发货？", answer: "发货时间请看商品页，付款前可以查看预计送达日期。" },
@@ -774,6 +800,15 @@
       if (!VOICES.includes(patch.voice)) return { ok: false, error: "请选择可用音色。" };
       next.voice = patch.voice;
     }
+    if (patch.capabilities !== undefined) {
+      const capabilities = { ...current.capabilities, ...patch.capabilities };
+      if (!["none", "bailian"].includes(capabilities.agentProvider)) return { ok: false, error: "请选择有效的智能体供应商。" };
+      if (!["faq", "handoff"].includes(capabilities.agentFallback)) return { ok: false, error: "请选择有效的失败回退方式。" };
+      if (!["minimax", "aliyun_cosyvoice"].includes(capabilities.ttsProvider)) return { ok: false, error: "请选择有效的语音供应商。" };
+      if (!String(capabilities.ttsModel || "").trim()) return { ok: false, error: "请填写语音模型。" };
+      if (capabilities.agentProvider === "bailian" && !String(capabilities.agentAppId || "").trim()) return { ok: false, error: "启用百炼前请填写应用 ID。" };
+      next.capabilities = capabilities;
+    }
     if (JSON.stringify(next) === JSON.stringify(current)) return { ok: true, setup: current };
     next.version++;
     next.updatedBy = source;
@@ -866,6 +901,19 @@
     get("#setup-preview-text").hidden = true;
   }
 
+  function renderCapabilities(setup) {
+    const caps = { ...DEFAULT_SETUP.capabilities, ...(setup.capabilities || {}) };
+    get("#setup-agent-provider").value = caps.agentProvider;
+    get("#setup-agent-fallback").value = caps.agentFallback;
+    get("#setup-agent-app").value = caps.agentAppId;
+    get("#setup-tts-provider").value = caps.ttsProvider;
+    get("#setup-tts-model").value = caps.ttsModel;
+    const provider = caps.agentProvider === "bailian" ? "阿里云百炼" : "已审核回复";
+    const voice = caps.ttsProvider === "aliyun_cosyvoice" ? "阿里云 CosyVoice" : "MiniMax";
+    const status = get("#setup-capability-status");
+    status.replaceChildren(make("strong", "当前状态"), make("span", provider + " · " + voice + " · " + caps.ttsModel));
+  }
+
   function renderMerchantSetup(setup = getSetup(webAccount), preserve = false) {
     if (!setup) return;
     const defaultRoom = get("#setup-room");
@@ -885,6 +933,7 @@
     faqRoom.value = selectedFaq;
     voice.value = pendingVoice;
     loadFaq(setup, selectedFaq, pendingAnswer);
+    renderCapabilities(setup);
     shownSetup = setup;
     fill("#setup-scope", webAccount.name + " · Web 和 Android 共享已保存的配置");
     fill("#setup-version", "配置版本 " + setup.version);
@@ -902,7 +951,11 @@
     if (!shownSetup) return false;
     const faq = shownSetup.replies[get("#setup-faq-room").value];
     return get("#setup-room").value !== shownSetup.room || get("#setup-voice").value !== shownSetup.voice ||
-      Boolean(faq && get("#setup-answer").value !== faq.answer);
+      Boolean(faq && get("#setup-answer").value !== faq.answer) ||
+      get("#setup-agent-provider").value !== (shownSetup.capabilities?.agentProvider || "none") ||
+      get("#setup-agent-app").value !== (shownSetup.capabilities?.agentAppId || "") ||
+      get("#setup-tts-provider").value !== (shownSetup.capabilities?.ttsProvider || "minimax") ||
+      get("#setup-tts-model").value !== (shownSetup.capabilities?.ttsModel || "speech-2.8-turbo");
   }
 
   function syncSetupView(setup = getSetup(webAccount)) {
@@ -1237,11 +1290,21 @@
 
   function showUser(user) {
     const stats = querySessions(7, user.username);
+    const setup = getSetup({ username: user.username, role: "merchant", revision: user.revision });
     const info = make("dl", undefined, "data-trail");
     info.append(...[
       ["登录账号", user.username], ["工作区", user.name], ["资格状态", USER_STATES[stateOf(user)]], ["服务有效期至", user.until],
       ["最近活动", user.lastActivity || "暂无"], ["近 7 天场次", stats.length], ["近 7 天已播答复", sumReplies(stats)]
     ].map(([k, v]) => pairRow(k, v)));
+    const capabilities = setup?.capabilities || DEFAULT_SETUP.capabilities;
+    const capabilityInfo = make("dl", undefined, "data-trail");
+    capabilityInfo.append(...[
+      ["智能体", capabilities.agentProvider === "bailian" ? "阿里云百炼 · " + (capabilities.agentAppId || "未绑定") : "已审核回复"],
+      ["失败回退", capabilities.agentFallback === "handoff" ? "转人工处理" : "回退已审核回复"],
+      ["语音供应商", (capabilities.ttsProvider === "aliyun_cosyvoice" ? "阿里云 CosyVoice" : "MiniMax") + " · " + capabilities.ttsModel],
+    ].map(([k, v]) => pairRow(k, v)));
+    const capabilityPanel = make("div", undefined, "manage-audit");
+    capabilityPanel.append(make("strong", "能力配置概览"), capabilityInfo);
     const audits = data.audits.filter(item => item.username === user.username).slice(0, 5);
     const history = make("details", undefined, "manage-audit");
     history.append(make("summary", "管理记录"));
@@ -1249,7 +1312,7 @@
       ? audits.map(item => make("p", item.action + " · " + item.actor + " · " + item.date + " " + item.time + (item.reason ? " · " + item.reason : "")))
       : [make("p", "暂无管理记录。")]));
     openManage(user.name, {
-      content: [info, history],
+      content: [info, capabilityPanel, history],
       controls: [
         button("数据分析", "analyse", user.username),
         button("修改有效期", "extend", user.username),
@@ -1358,6 +1421,16 @@
   get("#setup-voice-form").addEventListener("submit", event => {
     event.preventDefault();
     publishFromWeb({ voice: get("#setup-voice").value }, "音色已保存，新回复将使用该音色。");
+  });
+  get("#setup-capability-form").addEventListener("submit", event => {
+    event.preventDefault();
+    publishFromWeb({ capabilities: {
+      agentProvider: get("#setup-agent-provider").value,
+      agentAppId: get("#setup-agent-app").value.trim(),
+      agentFallback: get("#setup-agent-fallback").value,
+      ttsProvider: get("#setup-tts-provider").value,
+      ttsModel: get("#setup-tts-model").value.trim()
+    } }, "智能体和语音供应商配置已保存。");
   });
   get("#setup-faq-form").addEventListener("submit", event => {
     event.preventDefault();
@@ -1512,6 +1585,10 @@
         roomPicker.value = activeRoom;
         faqPicker.value = profile.faq;
         voice.value = setup.voice;
+        const capabilities = { agentProvider: 'none', agentAppId: '', agentFallback: 'faq', ttsProvider: 'minimax', ttsModel: 'speech-2.8-turbo', ...(setup.capabilities || {}) };
+        const agentLabel = capabilities.agentProvider === 'bailian' ? '阿里云百炼' : '已审核回复';
+        const ttsLabel = capabilities.ttsProvider === 'aliyun_cosyvoice' ? '阿里云 CosyVoice' : 'MiniMax';
+        fields.capability.textContent = agentLabel + ' · ' + ttsLabel + ' · ' + capabilities.ttsModel;
         const updatedAnswer = setup.replies[profile.faq].answer;
         const keepDraft = hasDraft && currentFaq === profile.faq && updatedAnswer === previousAnswer;
         faq.elements.answer.value = keepDraft ? draft : updatedAnswer;

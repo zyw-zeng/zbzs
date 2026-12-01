@@ -4,6 +4,18 @@
 
 [设计资料总览](docs/README.md) · [可点击原型](docs/android-live-assistant-prototype.zh-CN.html) · [历史方案与原型](docs/archive/README.md) · [后端详细设计](docs/backend-design.zh-CN.md)
 
+## 本机一键启动
+
+首次启动前完成 `backend/.venv` 安装。双击根目录 `start-local.bat`，或在 PowerShell 执行下面的命令。
+
+```powershell
+./start-local.ps1 -OpenBrowser
+```
+
+默认启动本机演示模式。API 地址为 `http://127.0.0.1:8010`，网页后台地址为 `http://127.0.0.1:3000`。演示管理员账号为 `demo_admin`，密码为 `Demo-admin-pass-123`。启动脚本会自动执行数据库迁移，并在退出时停止本次启动的 API 和网页服务。
+
+使用真实实例配置时，执行 `./start-local.ps1 -Mode env -EnvFile ./backend/.env -OpenBrowser`。调整端口可传 `-ApiPort` 和 `-WebPort`，只启动 API 可传 `-NoWeb`。真实模式需要先完成 `backend/.env`，演示模式不会连接 douyinLive 或外部供应商。
+
 ## 部署真实房间试点
 
 在 Windows PowerShell 中进入 `backend`，安装 Python 3.12 的运行依赖。准备 PostgreSQL 数据库及固定版本的[私网评论服务 douyinLive v2.3.2](docs/douyinlive-deployment.zh-CN.md)。通过 [Caddy HTTPS/WSS 网关](docs/https-deployment.zh-CN.md)向 Web 和 Android 提供访问。
