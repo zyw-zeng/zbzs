@@ -199,7 +199,7 @@
             <tr><th scope="row">光圈智播</th><td>自动回评、评论管理</td><td>正式事件接口、代开发和平台允许的评论交付方式。</td></tr>
             <tr><th scope="row">全能智播</th><td>AI 语音应答、控评互动</td><td>是否能向自有后端提供逐条事件，或仅支持成品内部使用。</td></tr>
             <tr><th scope="row">直播中控宝／蝉妈妈</th><td>关键词互动工具／直播维度企业数据 API</td><td>可作为备选咨询。逐条实时评论、延迟和数据出站待确认。</td></tr>
-            <tr><th scope="row">官方直播中控台</th><td>界面查看和回复实时评论</td><td>用作测试对照或人工回退。界面可见与后端可用分别验证。</td></tr>
+            <tr><th scope="row">官方直播中控台</th><td>界面查看和回复实时评论</td><td>用作测试对照或故障回退。界面可见与后端可用分别验证。</td></tr>
           </tbody>
         </table>
       </div>
@@ -247,7 +247,7 @@
         </table>
       </div>
       <p class="subnote">百炼智能体应用在控制台编排模型、系统提示词、知识库和插件，发布后由本系统按应用 ID 调用，多次调用可带会话 ID 承接上下文。CosyVoice 使用 HTTP 非实时接口，按文本、音色、编码格式和采样率合成，返回的音频地址有有效期，取回后转存为私有 WAV。</p>
-      <p class="note">智能体只在规则未命中时参与判定，输出仍按已审资料和话术校验后才允许播报。模型超时、额度用尽或应用未配置时回落 FAQ 规则并记录原因。语音失败时先用该音色已缓存的预生成音频，仍不可用则本条转人工或不播。</p>
+      <p class="note">智能体只在规则未命中时参与判定，输出仍按已审资料和话术校验后才允许播报。模型超时、额度用尽或应用未配置时回落 FAQ 规则并记录原因。语音失败时先用该音色已缓存的预生成音频，仍不可用则本条静默/兜底或不播。</p>
       <p class="note">账号到期、停用或重置密码时，服务端撤销会话并停止派发。在线终端收到状态后停声，失联终端按本地会话有效期停声。用户重新登录并确认开场后可恢复助播，旧任务失效。Android 也支持本机急停，真人麦由独立混音链路保留。首版由授权人员在抖音 App 独立结束直播。 <a href="https://source.android.com/docs/core/audio/usb">Android USB 音频</a></p>
     </section>
 
@@ -307,7 +307,7 @@
 <section id="business" aria-labelledby="business-title">
       <h2 id="business-title">部署与运营</h2>
       <div class="grid">
-        <article class="card"><h3>单点部署</h3><p>边缘主机运行 Datahub 和 douyinLive，采集服务仅开放本机或私网。现场准备回输硬件、监看终端和人工接管入口。</p></article>
+        <article class="card"><h3>单点部署</h3><p>边缘主机运行 Datahub 和 douyinLive，采集服务仅开放本机或私网。现场准备回输硬件、监看终端和远程停播入口。</p></article>
         <article class="card"><h3>多房间部署</h3><p>集中保存账号、知识、审计和配额。边缘进程维护评论源连接，按商户和房间校验终端会话。按工作区统计 TTS 和存储成本。</p></article>
         <article class="card"><h3>数据与发布</h3><p>控制评论字段、模型出站与留存期限。权限撤销停止接收和播报。上线前确认 AI 标识、直播画面、值守与停播要求。</p></article>
       </div>

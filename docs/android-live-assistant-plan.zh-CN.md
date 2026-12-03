@@ -2,6 +2,8 @@
 
 修订日期 2026-11-29 · 产品规划稿
 
+> 本文为早期产品路线与开发计划，含当时的备选方案与后续演进设想。当前实现以[后端详细设计](backend-design.zh-CN.md)与[实施计划与验收记录](implementation-roadmap.zh-CN.md)为准。
+
 [多端产品与交互设计](live-assistant-product-design.zh-CN.md) 描述平台管理后台、商户 Web 和 Android 助播端。平台管理员直接开通和维护商户的直播用户账号。商户用同一账号在 Web 或 Android 配置房间、FAQ 和 TTS 音色，在 Web 查看自己的报表，在 Android 完成 USB 自检与现场助播操作。架构、接口和音频交付见 [技术设计与开发路线](douyinlive-backend-development.zh-CN.md)。
 
 ## 1. 产品方向

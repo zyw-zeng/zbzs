@@ -1,0 +1,613 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>直播助手 · 架构图与交互流程</title>
+<meta name="description" content="抖音无人直播助手的系统架构图与关键交互流程，含分层架构、服务拓扑、核心数据流、开播准备、实时回复、异常停播等。">
+<style>
+  :root {
+    color-scheme: light;
+    --bg: #f2f6f3;
+    --ink: #182f29;
+    --muted: #50645b;
+    --line: #dae5de;
+    --surface: #fff;
+    --accent: #175a42;
+    --mint: #def2e4;
+    --soft: #eef7f0;
+    --caution: #824a14;
+    --sans: "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+  }
+  *, *::before, *::after { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html { scroll-behavior: smooth; scroll-padding-top: 74px; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.62 var(--sans); }
+  h1, h2, h3, p, dl, dd { margin: 0; }
+  a { color: var(--accent); text-underline-offset: .22em; }
+
+  /* ---------- 顶栏 ---------- */
+  .site-header {
+    position: sticky; top: 0; z-index: 20;
+    background: #fff; border-bottom: 1px solid var(--line);
+    backdrop-filter: saturate(1.2) blur(6px);
+  }
+  .header-wrap {
+    width: min(1180px, calc(100% - 40px)); margin-inline: auto;
+    min-height: 62px; display: flex; align-items: center; gap: 14px;
+  }
+  .brand { display: inline-flex; align-items: center; gap: 9px; color: var(--ink); font-weight: 760; text-decoration: none; white-space: nowrap; }
+  .brand-mark { width: 32px; height: 32px; flex: none; display: grid; place-items: center; border-radius: 8px; background: var(--ink); color: #b9edcd; font-size: 15px; }
+  .brand small { color: var(--muted); font-weight: 500; }
+  .nav { margin-left: auto; display: flex; align-items: center; gap: 4px; overflow-x: auto; scrollbar-width: none; }
+  .nav a { padding: 7px 11px; border-radius: 7px; color: var(--muted); text-decoration: none; font-size: 13px; white-space: nowrap; }
+  .nav a:hover { background: var(--soft); color: var(--ink); }
+
+  /* ---------- 布局 ---------- */
+  .wrap { width: min(1180px, calc(100% - 40px)); margin-inline: auto; }
+  .hero { padding: clamp(28px, 5vw, 52px) 0 18px; }
+  .hero h1 { font-size: clamp(28px, 4.4vw, 42px); font-weight: 760; letter-spacing: -.045em; line-height: 1.18; }
+  .hero p { margin-top: 12px; color: var(--muted); max-width: 46em; }
+  .hero .tag { display: inline-flex; gap: 6px; flex-wrap: wrap; margin-top: 14px; }
+  .chip { display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border-radius: 999px; font-size: 12px; background: var(--mint); color: var(--accent); }
+  .chip .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+
+  section { padding: 26px 0 8px; }
+  .sec-head { display: flex; align-items: baseline; gap: 12px; margin-bottom: 6px; }
+  .sec-head .no { flex: none; width: 30px; height: 30px; display: grid; place-items: center; border-radius: 8px; background: var(--ink); color: #b9edcd; font-weight: 760; font-size: 15px; }
+  .sec-head h2 { font-size: 23px; letter-spacing: -.02em; }
+  .sec-intro { color: var(--muted); max-width: 52em; margin: 4px 0 16px; }
+
+  /* ---------- 卡片与图 ---------- */
+  .card { background: #fff; border: 1px solid var(--line); border-radius: 13px; box-shadow: 0 12px 34px #1f47250c; overflow: hidden; }
+  .card + .card { margin-top: 14px; }
+  .card-head { padding: 14px 18px; border-bottom: 1px solid var(--line); display: flex; align-items: baseline; gap: 10px; }
+  .card-head h3 { font-size: 16.5px; }
+  .card-head .idx { flex: none; color: var(--accent); font-weight: 760; font-size: 13px; }
+  .card-head p { color: var(--muted); font-size: 12.5px; margin-left: auto; text-align: right; }
+  .diagram { padding: 20px 18px 22px; overflow-x: auto; }
+  .diagram .mermaid { display: flex; justify-content: center; min-width: 560px; }
+  .diagram.center .mermaid { justify-content: center; }
+
+  .legend { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 18px 16px; }
+  .legend span { display: inline-flex; align-items: center; gap: 7px; font-size: 12.5px; color: var(--muted); }
+  .legend i { width: 13px; height: 13px; border-radius: 4px; border: 1px solid; flex: none; }
+
+  /* ---------- 速查表 ---------- */
+  .grid { display: grid; gap: 14px; }
+  .kv { background: #fff; border: 1px solid var(--line); border-radius: 13px; padding: 16px 18px; }
+  .kv dt { font-weight: 720; color: var(--accent); margin-bottom: 5px; }
+  .kv dd { color: var(--muted); font-size: 13.5px; }
+  .grid-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .grid-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+
+  .tech-body { padding: 6px 18px 16px; overflow-x: auto; }
+  .tech-table { width: 100%; border-collapse: collapse; font-size: 13.5px; line-height: 1.5; }
+  .tech-table th, .tech-table td { border: 1px solid var(--line); padding: 7px 10px; text-align: left; vertical-align: top; }
+  .tech-table th { background: var(--soft); font-weight: 650; }
+  .tech-table td:first-child { white-space: nowrap; color: var(--accent); font-weight: 600; }
+  .tech-list { margin: 6px 0; padding-left: 20px; color: var(--muted); font-size: 13.5px; }
+  .tech-list li { margin: 7px 0; }
+  .tech-list strong { color: var(--ink); }
+
+  footer { margin: 40px 0 0; padding: 22px 0 40px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12.5px; }
+  footer .wrap { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+
+  @media (max-width: 760px) {
+    .nav { display: none; }
+    .grid-2, .grid-3 { grid-template-columns: 1fr; }
+    .card-head p { display: none; }
+  }
+  @media print {
+    .site-header { position: static; }
+    .card { break-inside: avoid; box-shadow: none; }
+  }
+</style>
+</head>
+<body>
+
+<header class="site-header">
+  <div class="header-wrap">
+    <a class="brand" href="#top"><span class="brand-mark">◈</span><span>直播助手<small>· 架构与交互</small></span></a>
+    <nav class="nav">
+      <a href="#arch">架构图</a>
+      <a href="#flow">交互流程</a>
+      <a href="#ref">状态速查</a>
+      <a href="#tech">技术选型</a>
+    </nav>
+  </div>
+</header>
+
+<div class="wrap" id="top">
+  <div class="hero">
+    <h1>抖音无人直播助手 · 架构图与交互流程</h1>
+    <p>系统让一场抖音直播由机器承担日常讲解与弹幕应答：读取获准评论 → 匹配已审核知识 → 语音合成 → 经 Android + USB 设备回送到直播间。本页用图说明系统如何分层、一条评论如何变成观众听到的语音，以及如何开播、停播与复盘。</p>
+    <div class="tag">
+      <span class="chip"><i class="dot"></i>3 类客户端</span>
+      <span class="chip"><i class="dot"></i>3 类后端组件</span>
+      <span class="chip"><i class="dot"></i>2 类存储</span>
+      <span class="chip"><i class="dot"></i>3 组外部服务</span>
+      <span class="chip"><i class="dot"></i>1 套 USB 硬件</span>
+    </div>
+  </div>
+
+  <!-- ================= 架构图 ================= -->
+  <section id="arch">
+    <div class="sec-head"><span class="no">一</span><h2>系统架构图</h2></div>
+    <p class="sec-intro">按「客户端 → 服务 → 存储 → 外部服务 → 终端硬件」五层划分。API 与 worker 分离运行，PostgreSQL 是唯一共享状态。</p>
+
+    <div class="card">
+      <div class="card-head"><span class="idx">1.1</span><h3>分层架构总览</h3><p>五层 · 颜色区分职责</p></div>
+      <div class="diagram">
+        <pre class="mermaid">
+flowchart TB
+    subgraph Clients["客户端层（三类账号入口）"]
+        Admin["管理员 Web<br/>平台管理员：开户 · 续期 · 停用 · 授权 · 分析"]:::client
+        Web["商户 Web<br/>直播用户：配置 · 统计 · 复盘"]:::client
+        App["Android 助播端<br/>直播用户：开播 · USB · 急停 · 停播"]:::client
+    end
+
+    subgraph Backend["服务层（FastAPI · Python 3.12）"]
+        Api["HTTP / WSS API<br/>会话 · 账号 · 设置 · 统计 · 媒体 · 设备通道"]:::backend
+        Worker["业务 Worker<br/>评论接入 · 回复决策 · TTS · 排队"]:::backend
+        Ops["运维进程<br/>启动器 · 告警投递 · 清理 · 备份"]:::backend
+    end
+
+    subgraph Data["数据层"]
+        Pg["PostgreSQL 17<br/>账号 · 场次 · 任务 · 租约 · 回执 · 统计"]:::data
+        Media["私有媒体资产<br/>WAV 语音（预生成 + 实时合成）"]:::data
+    end
+
+    subgraph External["外部服务（凭据留在服务端）"]
+        Source["douyinLive v2.3.2<br/>评论采集服务（私网）"]:::external
+        Bailian["阿里云百炼工作流<br/>候选判定（可替换）"]:::external
+        TTS["MiniMax / 阿里云 CosyVoice<br/>语音合成（可配置）"]:::external
+    end
+
+    subgraph Field["终端"]
+        Usb["USB 音频设备 + MCU<br/>UAC 扬声器/麦克风 · CDC 帧"]:::field
+        Dy["抖音 App<br/>开播 / 采音（获准开播端）"]:::field
+        Viewer["观众"]:::field
+    end
+
+    Admin --> Api
+    Web --> Api
+    App <-->|HTTP / WSS| Api
+    Api <-->|事务 · 行锁| Pg
+    Worker <-->|领取任务| Pg
+    Ops -->|迁移 · 只读 · 清理| Pg
+    Api -->|短期下载凭据| Media
+    Worker -->|写入 · 指纹缓存| Media
+    Dy -->|弹幕| Source
+    Source -->|WebSocket 订阅| Worker
+    Worker -->|候选判定| Bailian
+    Worker -->|短音频合成| TTS
+    App -->|UAC 播放 / CDC| Usb
+    Usb -->|UAC 麦克风回送| Dy
+    Dy --> Viewer
+    Api -.->|通知 · 设备命令| App
+
+    classDef client fill:#eef7f0,stroke:#175a42,color:#182f29;
+    classDef backend fill:#def2e4,stroke:#1b7a58,color:#143f30;
+    classDef data fill:#eaf2fb,stroke:#2c5f8a,color:#1d3a52;
+    classDef external fill:#fbf1e4,stroke:#b97a2a,color:#5f4013;
+    classDef field fill:#f6ebf7,stroke:#8a4d94,color:#4a2450;
+        </pre>
+      </div>
+      <div class="legend">
+        <span><i style="background:#eef7f0;border-color:#175a42"></i>客户端层</span>
+        <span><i style="background:#def2e4;border-color:#1b7a58"></i>服务层</span>
+        <span><i style="background:#eaf2fb;border-color:#2c5f8a"></i>数据层</span>
+        <span><i style="background:#fbf1e4;border-color:#b97a2a"></i>外部服务</span>
+        <span><i style="background:#f6ebf7;border-color:#8a4d94"></i>终端</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><span class="idx">1.2</span><h3>服务拓扑与边界</h3><p>API 与 worker 经 PostgreSQL 解耦</p></div>
+      <div class="diagram">
+        <pre class="mermaid">
+flowchart LR
+    Admin["管理员 Web"] --> Api["HTTP / WSS API"]
+    User["商户 Web"] --> Api
+    App["Android 助播端"] <--> Api
+    Api <--> Pg["PostgreSQL"]
+    Pg <--> Worker["评论接入与语音 Worker"]
+    DY["抖音房间"] --> Source["douyinLive 或批准入口"]
+    Source --> Worker
+    Worker <--> TTS["FAQ / 百炼工作流 / 可选语音供应商"]
+    Worker --> Media["私有音频资产"]
+    Api --> Media
+    App --> Usb["USB 音频设备与 MCU"]
+    Usb --> DY
+        </pre>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><span class="idx">1.3</span><h3>核心数据流</h3><p>一条评论如何变成观众听到的语音</p></div>
+      <div class="diagram">
+        <pre class="mermaid">
+flowchart LR
+    A["获准评论入口<br/>douyinLive"] --> B["统一事件契约<br/>去重 · 新鲜性校验"]
+    B --> C["知识匹配与安全审查<br/>FAQ → 商品资料 → 百炼工作流"]
+    C --> D["讲解调度<br/>段间让位 · 优先级排队"]
+    D --> E["TTS 合成<br/>MiniMax / CosyVoice"]
+    E --> F["播报队列<br/>任务 · 租约"]
+    F --> G["Android 助播端"]
+    G --> H["USB 设备 + MCU"]
+    H --> I["UAC 麦克风回送"]
+    I --> J["抖音采音"]
+    J --> K["观众听到回复"]
+
+    classDef step fill:#eef7f0,stroke:#175a42,color:#182f29;
+    class A,B,C,D,E,F,G,H,I,J,K step;
+        </pre>
+      </div>
+      <div class="legend">
+        <span><i style="background:#eef7f0;border-color:#175a42"></i>从左到右 = 评论入站 → 语音回送</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= 交互流程 ================= -->
+  <section id="flow">
+    <div class="sec-head"><span class="no">二</span><h2>关键交互流程</h2></div>
+    <p class="sec-intro">五段流程覆盖从开户到复盘的产品闭环，重点是可自动播报的「实时回复」链路与异常处置。</p>
+
+    <div class="card">
+      <div class="card-head"><span class="idx">2.1</span><h3>最小闭环 · 管理员开户与房间授权</h3><p>产品第一步</p></div>
+      <div class="diagram">
+        <pre class="mermaid">
+sequenceDiagram
+    autonumber
+    actor M as 平台管理员
+    participant AW as 管理员 Web
+    participant API as API
+    participant PG as PostgreSQL
+
+    M->>AW: 创建用户（账号 / 工作区 / 有效期）
+    AW->>API: POST /admin/users
+    API->>PG: 单事务开户（users / workspaces / 成员 / 资格 / 审计）
+    API-->>AW: 一次性展示初始密码（no-store）
+    AW-->>M: 交付账号与初始密码
+
+    M->>AW: 录入房间授权（审批编号 / 有效期 / 播报与模型许可）
+    AW->>API: POST /admin/users/{id}/room-grants
+    API->>PG: 校验并写入授权记录
+    API-->>AW: 授权生效，商户可见获准房间
+        </pre>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><span class="idx">2.2</span><h3>开播准备流程</h3><p>从登录到点击开始助播</p></div>
+      <div class="diagram">
+        <pre class="mermaid">
+sequenceDiagram
+    autonumber
+    actor U as 直播用户
+    participant C as 商户 Web / Android
+    participant API as API
+    participant PG as PostgreSQL
+    participant SRC as douyinLive
+    participant TTS as 语音供应商
+
+    U->>C: 登录（账号 + 密码）
+    C->>API: POST /auth/login
+    API-->>C: 访问令牌（aud = web / android）
+
+    U->>C: 添加获准房间并设为默认
+    C->>API: POST /rooms（prefer_as_default）
+    API->>PG: 校验授权窗口（账号 ∩ 房间最早截止）
+
+    U->>C: 发布常用回复 FAQ / 商品资料 / 讲解稿
+    C->>API: POST /faq + publish（If-Match）
+    API->>PG: 写入不可变 faq_versions，切换生效版本
+
+    U->>C: 选择并试听默认音色
+    C->>API: POST /voice-profiles/{id}/preview
+    API->>TTS: 固定短句合成（首次计用量）
+    API-->>C: 返回试听 WAV
+
+    Note over C,API: Android 侧：登记安装实例，取得设备令牌
+    C->>API: POST /app/installations
+    API-->>C: 设备身份 + 短期令牌
+
+    U->>C: Android：USB 回送自检 + 检查弹幕接入
+    C->>API: GET start-readiness + POST source-check
+    API->>SRC: 短时 WebSocket，等待 ROOM_ONLINE
+    SRC-->>API: 收到同场评论样本
+    API-->>C: 观察结果（fresh_comment）
+
+    U->>C: 创建场次 → 开始助播
+    C->>API: POST /app/sessions → controls(start)
+    API->>PG: 事务内取得运行槽，签发播放租约
+    API-->>C: 202（异步核对授权 / 场次 / 评论源 / 设备）
+    Note over SRC: 授权人员在抖音 App 开播
+        </pre>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><span class="idx">2.3</span><h3>实时弹幕 → 自动回复 → 观众听到</h3><p>核心链路</p></div>
+      <div class="diagram">
+        <pre class="mermaid">
+sequenceDiagram
+    autonumber
+    actor V as 观众
+    participant DY as 抖音直播间
+    participant SRC as douyinLive
+    participant W as Worker
+    participant PG as PostgreSQL
+    participant BA as 百炼工作流
+    participant TTS as 语音供应商
+    participant API as API / WSS
+    participant APP as Android
+    participant USB as USB 设备 + MCU
+
+    V->>DY: 发评论「这款可以折叠吗？」
+    DY->>SRC: WebcastChatMessage
+    SRC->>W: WebSocket 下发评论帧
+
+    W->>PG: 同事务写 comment_events + playback_tasks（去重 / 新鲜性 / 代次）
+    W->>PG: FOR UPDATE SKIP LOCKED 领取任务
+
+    alt 命中已发布 FAQ
+        W->>W: 精确匹配 → 使用已审原文
+    else 规则未命中且获准模型
+        W->>BA: 传候选主题，请求判定（预算 1.2s / 全程 2.5s）
+        BA-->>W: 返回候选编号或空
+    else 投诉 / 隐私 / 安全
+        W->>PG: 写 ignore（静默）
+    end
+
+    alt 有有效缓存音频
+        W->>PG: 命中缓存，直接派发
+    else 无缓存
+        W->>TTS: HTTP 短音频合成（24kHz / 16bit / 单声道）
+        TTS-->>W: 返回音频 → 转存私有媒体
+        W->>PG: 登记 media_assets
+    end
+
+    W->>PG: 任务 ready · 签发租约
+    API->>APP: WSS 下发 play（task_id / lease / 期限）
+    APP->>API: 下载私有音频（校验租约 + USB 就绪）
+    APP->>USB: UAC 扬声器播放（写静音确认路由）
+    USB->>USB: 固件转 AUDIO_OUTPUT=1 → MCU
+    MCU-->>USB: AUDIO_INPUT=2 回送
+    USB-->>DY: UAC 麦克风回送（抖音采音）
+    DY-->>V: 观众听到语音回复
+
+    APP->>API: playback_ack（accepted → playing → completed）
+    API->>PG: 回执幂等写入（同任务/设备/ack_seq 唯一）
+        </pre>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><span class="idx">2.4</span><h3>异常停声与远程停播</h3><p>故障自动停播</p></div>
+      <div class="diagram">
+        <pre class="mermaid">
+sequenceDiagram
+    autonumber
+    actor O as 管理员
+    participant APP as Android
+    participant API as API
+    participant PG as PostgreSQL
+
+    alt 本机急停 / 远程停播
+        O->>APP: 点「本机急停 / 远程停播」
+        APP->>APP: 立即清缓冲、停止送音
+        APP->>API: POST controls(pause | takeover)
+        API->>PG: 撤销租约、作废任务、generation+1
+        API-->>APP: 确认（同代次）
+    else 设备掉线 / USB 拔出 / 授权失效
+        APP->>API: route_status(usb_ready=false) / 心跳中断
+        API->>PG: 按租约与心跳判定，暂停场次、取消任务
+        API->>APP: cancel / sync（零剩余租期）
+        APP->>APP: 本机停声（按本地单调时钟截止）
+    end
+
+    Note over O,PG: 恢复前：核对原房间 / 模式 / 设备状态
+    O->>APP: 点「恢复助播」（复用开播检查）
+    APP->>API: POST controls(resume, expected_generation)
+    API->>PG: 重新核对平台场次 / 授权 / 设备 / 回送验证
+    API-->>APP: 新代次租约，恢复送音
+        </pre>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><span class="idx">2.5</span><h3>复盘漏答 · 补充常用回复</h3><p>运营闭环</p></div>
+      <div class="diagram">
+        <pre class="mermaid">
+flowchart LR
+    A["数据统计<br/>→ 单场明细"] --> B["漏答复盘<br/>回看未命中 / 模型未选中评论"]
+    B --> C["填写标准问题<br/>+ 已核实答复（去个人信息）"]
+    C --> D["保存为草稿<br/>（原房间）"]
+    D --> E["Web / Android 继续编辑"]
+    E --> F["发布<br/>新评论匹配新版本"]
+
+    classDef step fill:#eef7f0,stroke:#175a42,color:#182f29;
+    class A,B,C,D,E,F step;
+        </pre>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><span class="idx">2.6</span><h3>日常讲解循环 · 线 2（商品知识库生成话术 + 缓存播放）</h3><p>无人直播主线</p></div>
+      <div class="diagram">
+        <pre class="mermaid">
+flowchart LR
+    A["商品事实<br/>商品名 / 卖点 / 事实描述"] --> B["AI 补全核实 → 用户确认知识库"]
+    B --> C["大模型生成 1~50 条完整话术<br/>逐条确认（不限字数）"]
+    C --> D["TTS 切段合成<br/>缓存（知识库版本 + 音色 + 文本）"]
+    D --> E["随机抽一条整条话术"]
+    E --> F["段间让位播放"]
+    F -->|完成回执| G["轮间等待"]
+    G --> E
+    F -->|弹幕命中| H["插播回复"]
+    H --> F
+    F -->|关闭讲解 / 暂停 / 停播| I["停止"]
+
+    classDef step fill:#eef7f0,stroke:#175a42,color:#182f29;
+    class A,B,C,D,E,F,G,H step;
+        </pre>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= 状态速查 ================= -->
+  <section id="ref">
+    <div class="sec-head"><span class="no">三</span><h2>关键状态与权限速查</h2></div>
+    <p class="sec-intro">理解流程所需的核心概念，详细契约见后端详细设计。</p>
+    <div class="grid grid-3">
+      <div class="kv"><dt>场次状态机</dt><dd>ready → starting → active → paused / stopping → ended / interrupted / failed；状态变更与 generation 递增在同一事务。</dd></div>
+      <div class="kv"><dt>授权窗口</dt><dd>账号资格与房间授权的最早截止时刻；返回 account_valid_until / room_valid_until / effective_valid_until + limiting_factor。</dd></div>
+      <div class="kv"><dt>角色 / 受众</dt><dd>管理员 Web（platform_admin）、商户 Web（merchant + live_web）、Android（merchant + live_android）、设备（live_device）。</dd></div>
+      <div class="kv"><dt>决策动作</dt><dd>speak（自动播报）/ fallback（兜底话术）/ ignore（静默）；决策必须可追溯已审引用。</dd></div>
+      <div class="kv"><dt>排队优先级</dt><dd>本机急停 &gt; 互动回复 &gt; 已审讲解；单设备单路播放，同场 8 秒窗口合并重复问题。</dd></div>
+      <div class="kv"><dt>时限预算</dt><dd>互动回复自 received_at 起 12 秒截止；预缓存 FAQ 入站到首音 P95 ≤ 3 秒，本机急停 ≤ 2 秒。</dd></div>
+      <div class="kv"><dt>数据隔离</dt><dd>商户仅查本工作区；跨工作区返回 404；越权动作 403；管理员只看运营元数据，不回传观众标识或原始话术。</dd></div>
+      <div class="kv"><dt>USB 方向</dt><dd>播出：Android → UAC 扬声器 → MCU（AUDIO_OUTPUT=1）；回送：MCU → UAC 麦克风 → 抖音（AUDIO_INPUT=2）。</dd></div>
+      <div class="kv"><dt>回执链路</dt><dd>accepted → playing → completed（/ stopped / failed / expired）；同任务/设备/ack_seq 幂等，完成回执按 task_id 去重。</dd></div>
+    </div>
+  </section>
+
+  <!-- ================= 技术选型 ================= -->
+  <section id="tech">
+    <div class="sec-head"><span class="no">四</span><h2>技术选型</h2></div>
+    <p class="sec-intro">各层当前技术选型，详细设计与接口见后端详细设计。</p>
+
+    <div class="card">
+      <div class="card-head"><span class="idx">4.1</span><h3>后端与数据存储</h3><p>Python · FastAPI · PostgreSQL</p></div>
+      <div class="tech-body"><table class="tech-table">
+        <tr><th>层</th><th>选型</th><th>说明</th></tr>
+        <tr><td>语言 / 运行时</td><td>Python 3.12</td><td>—</td></tr>
+        <tr><td>Web 框架</td><td>FastAPI</td><td>HTTP 与 WSS 统一入口</td></tr>
+        <tr><td>数据校验</td><td>Pydantic</td><td>请求 / 响应 DTO</td></tr>
+        <tr><td>ORM</td><td>SQLAlchemy 2（同步）</td><td>每个调用单元独立会话</td></tr>
+        <tr><td>数据库迁移</td><td>Alembic</td><td>版本化迁移</td></tr>
+        <tr><td>进程模型</td><td>API 与 worker 分离</td><td>API：会话/账号/统计/媒体/设备；worker：评论/决策/TTS/排队</td></tr>
+        <tr><td>主数据库</td><td>PostgreSQL 17</td><td>生产与试点基线</td></tr>
+        <tr><td>本地联调</td><td>SQLite</td><td>单机演示、单房间联调</td></tr>
+        <tr><td>音频资产</td><td>私有媒体目录</td><td>WAV；HTTPS 短期凭据访问</td></tr>
+      </table></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><span class="idx">4.2</span><h3>评论源、决策与语音</h3><p>douyinLive · 百炼工作流 · MiniMax/CosyVoice</p></div>
+      <div class="tech-body"><table class="tech-table">
+        <tr><th>层</th><th>选型</th><th>说明</th></tr>
+        <tr><td>采集服务</td><td>douyinLive v2.3.2</td><td>Go 独立服务，私网运行</td></tr>
+        <tr><td>接入方式</td><td>WebSocket 订阅 + HTTP 核对</td><td>每房间一条 WS；HTTP 每 30 秒复核平台场次</td></tr>
+        <tr><td>决策编排</td><td>阿里云百炼工作流</td><td>候选选择：LLM 单步严格 JSON</td></tr>
+        <tr><td>兼容模型</td><td>DeepSeek JSON 模式</td><td>—</td></tr>
+        <tr><td>检索</td><td>PostgreSQL 关键词 / 同义词召回</td><td>FAQ 精确匹配 + 商品资料召回</td></tr>
+        <tr><td>TTS 供应商</td><td>MiniMax / 阿里云 CosyVoice</td><td>按工作区选择</td></tr>
+        <tr><td>TTS 模型</td><td>speech-2.8-turbo / cosyvoice-v3-plus</td><td>—</td></tr>
+        <tr><td>TTS 输出</td><td>WAV 24kHz / 16bit / 单声道</td><td>超 12 秒整条拒绝</td></tr>
+      </table></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><span class="idx">4.3</span><h3>前端与 Android</h3><p>原生 ES modules · Kotlin + Compose</p></div>
+      <div class="tech-body"><table class="tech-table">
+        <tr><th>层</th><th>选型</th><th>说明</th></tr>
+        <tr><td>Web 技术栈</td><td>原生 ES modules + CSS 设计系统</td><td>无需构建</td></tr>
+        <tr><td>Web 路由</td><td>Hash 路由</td><td>—</td></tr>
+        <tr><td>Web 认证</td><td>JWT（Bearer）</td><td>—</td></tr>
+        <tr><td>Android 语言 / UI</td><td>Kotlin + Jetpack Compose</td><td>—</td></tr>
+        <tr><td>音频输出</td><td>AudioTrack + AudioManager</td><td>UAC 播放、路由核对</td></tr>
+        <tr><td>音频回录</td><td>AudioRecord</td><td>USB 麦克风回送验证</td></tr>
+        <tr><td>后台送音</td><td>媒体播放前台服务</td><td>前台服务持有单路音轨</td></tr>
+        <tr><td>通道</td><td>设备 WSS + HTTPS 下载</td><td>心跳、租约、任务、回执</td></tr>
+      </table></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><span class="idx">4.4</span><h3>部署与硬件</h3><p>Caddy · Docker · UAC/CDC</p></div>
+      <div class="tech-body"><table class="tech-table">
+        <tr><th>层</th><th>选型</th><th>说明</th></tr>
+        <tr><td>网关</td><td>Caddy</td><td>同域 HTTPS / WSS 反向代理</td></tr>
+        <tr><td>容器</td><td>Docker（douyinLive）</td><td>固定镜像摘要</td></tr>
+        <tr><td>启动器</td><td>app.launch</td><td>迁移 / API / worker 统一管理</td></tr>
+        <tr><td>备份</td><td>PostgreSQL 归档 + 私有 WAV</td><td>停写窗口备份与恢复</td></tr>
+        <tr><td>USB 音频</td><td>UAC 扬声器 / 麦克风</td><td>双向音频</td></tr>
+        <tr><td>USB 控制</td><td>CDC 串口</td><td>1 字节类型 + 4 字节小端长度 + 裸 PCM</td></tr>
+      </table></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><span class="idx">4.5</span><h3>选型要点</h3><p>为什么这样选</p></div>
+      <div class="tech-body">
+        <ul class="tech-list">
+          <li><strong>PostgreSQL 而非仅 SQLite</strong>：多商户、多房间、并发 worker、事务行锁与可靠回执都需要 PostgreSQL；SQLite 只用于本地演示。</li>
+          <li><strong>百炼工作流而非智能体</strong>：回复是「从已审候选里选一个」的选择题，不是开放式生成；工作流确定性、可校验、可追溯。</li>
+          <li><strong>知识库主存自建</strong>：已审 + 不可变版本 + 到期 + 多商户隔离 + 可追溯，只有自建库能给到；百炼只承担决策薄层。</li>
+          <li><strong>TTS 双供应商</strong>：MiniMax 与 CosyVoice 按工作区选择，凭据留服务端，音频按指纹缓存。</li>
+          <li><strong>原生前端、无需构建</strong>：复用 ES modules 与 CSS 设计系统，双击即可打开。</li>
+          <li><strong>私有媒体目录</strong>：音频是敏感资产，走私有目录 + 短期 HTTPS 凭据。</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+</div>
+
+<footer>
+  <div class="wrap">
+    <span>直播助手 · 架构图与交互流程</span>
+    <span>图基于 <a href="architecture-and-interaction.zh-CN.md">Markdown 版</a> · 技术细节见 <a href="backend-design.zh-CN.md">后端详细设计</a></span>
+  </div>
+</footer>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.min.js"></script>
+<script>
+  (function () {
+    var ready = function () {
+      if (window.mermaid) {
+        mermaid.initialize({
+          startOnLoad: true,
+          theme: 'base',
+          securityLevel: 'loose',
+          fontFamily: '"Microsoft YaHei","PingFang SC",system-ui,sans-serif',
+          flowchart: { curve: 'basis', padding: 12, nodeSpacing: 42, rankSpacing: 46 },
+          sequence: { actorMargin: 56, mirrorActors: false, boxMargin: 8, messageMargin: 26 },
+          themeVariables: {
+            primaryColor: '#ffffff',
+            primaryTextColor: '#182f29',
+            primaryBorderColor: '#175a42',
+            lineColor: '#50645b',
+            secondaryColor: '#eef7f0',
+            tertiaryColor: '#def2e4',
+            noteBkgColor: '#fcf1de',
+            noteTextColor: '#5f4013',
+            noteBorderColor: '#b97a2a',
+            actorBkg: '#eef7f0',
+            actorBorder: '#175a42',
+            actorTextColor: '#182f29',
+            signalColor: '#50645b',
+            signalTextColor: '#182f29',
+            labelBoxBkgColor: '#eef7f0',
+            labelBoxBorderColor: '#175a42',
+            activationBkgColor: '#def2e4',
+            activationBorderColor: '#175a42'
+          }
+        });
+        window.dispatchEvent(new Event('resize'));
+      } else {
+        document.querySelectorAll('.diagram').forEach(function (d) {
+          d.innerHTML = '<p style="color:#9e3830;padding:10px">图渲染脚本未能加载（需联网）。<a href="architecture-and-interaction.zh-CN.md">查看 Markdown 版</a>。</p>';
+        });
+      }
+    };
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', ready);
+    } else {
+      ready();
+    }
+  })();
+</script>
+</body>
+</html>
