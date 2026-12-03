@@ -9,7 +9,7 @@ from .audio_preparation import BATCH_LIMIT, FIXTURE_PROFILE, preparation_fixture
 from .contracts import ApiError, success
 from .db import get_read_snapshot, iso, utc_now
 from .faq_audio import FaqAudio, FaqAudioKey
-from .models import Faq, FaqVersion, Room, RoomGrant, VoiceProfile, WorkspaceSettings, active_room_grant_filter
+from .models import Faq, FaqVersion, Room, RoomGrant, VoicePool, VoiceProfile, WorkspaceSettings, active_room_grant_filter
 from .narration_audio import MAX_LINE_POSITION, NarrationAudio, NarrationAudioKey
 from .narration_models import NarrationScript, NarrationVersion
 from .narration_runtime import publication_key
@@ -79,7 +79,7 @@ def room_audio_readiness(room_id: str, request: Request, db: Session = Depends(g
     now = utc_now()
     principal = require_merchant(get_principal(request, db))
     query = (
-        select(Room, RoomGrant.allow_playback, VoiceProfile, WorkspaceSettings.revision)
+        select(Room, RoomGrant.allow_playback, VoiceProfile, WorkspaceSettings.revision, WorkspaceSettings.voice_profile_id)
         .select_from(Room)
         .outerjoin(RoomGrant, and_(
             RoomGrant.workspace_id == Room.workspace_id, RoomGrant.platform == Room.platform,
@@ -95,11 +95,13 @@ def room_audio_readiness(room_id: str, request: Request, db: Session = Depends(g
     scope = db.execute(query).one_or_none()
     if scope is None:
         raise ApiError(404, "resource_not_found", "资源不存在")
-    room, playback_allowed, voice, settings_revision = scope
+    room, playback_allowed, voice, settings_revision, voice_profile_id = scope
     result = {"room_id": room.id, "as_of": iso(now), "status": "playback_not_authorized", "voice_label": None,
               "voice_provider": None, "voice_model": None,
               "faq": {"published": 0, "prepared": 0}, "narration": {"published": 0, "prepared": 0},
               "preparation": None}
+    if voice is None and voice_profile_id:
+        voice = db.get(VoicePool, voice_profile_id)
     if playback_allowed:
         result["status"] = "voice_unavailable"
         if voice is not None:

@@ -14,7 +14,7 @@ from app.main import create_app
 from app.models import AuditEvent, AuthSession
 from app.runtime_models import DeviceSignal, LiveSession, PlaybackTask
 from test_runtime import PREFIX, data, login, send
-from test_worker import PLATFORM_SESSION_ID, candidate, provision, real_source_client
+from test_worker import PLATFORM_SESSION_ID, candidate, grant_room, provision, real_source_client
 
 
 @pytest.fixture
@@ -63,10 +63,7 @@ def test_transfer_releases_destination_after_previous_stop_deadline(real_source_
         owner = db.get(LiveSession, original_id).user_id
     admin = login(client, "platform-admin", "local-worker-admin-only", "web")
     second_key = "106000138"
-    data(send(client, "POST", f"/admin/users/{owner}/room-grants", admin, {
-        "room_key": second_key, "authorization_ref": "LOCAL-TRANSFER-WINDOW", "valid_until": "2099-12-31",
-        "allow_playback": True,
-    }), 201)
+    grant_room(client, owner, second_key)
     room = data(send(client, "POST", "/rooms", android, {"room_key": second_key, "label": "已停止的直播间"}), 201)["id"]
     backup_id, backup_token = register(client, android, "备用设备")
     previous = data(send(client, "POST", "/app/sessions", android,

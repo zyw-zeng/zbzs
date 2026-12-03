@@ -1,13 +1,14 @@
+import json
 import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from unicodedata import category, normalize
 
 from sqlalchemy import and_, func, select
 
 from .db import as_utc, iso
 from .knowledge_models import ProductFact, ProductFactVersion
-from .models import Faq, FaqVersion, WorkspaceSettings, get_active_room_grant
+from .models import Faq, FallbackReply, FaqVersion, WorkspaceSettings, get_active_room_grant
 from .runtime_models import CommentEvent
 
 
@@ -76,16 +77,29 @@ def published_facts(db, row):
 
 
 def fact_reply(fact, published_at, reason: str) -> ReplyDecision:
-    return ReplyDecision("speak", reason, fact.answer, {
+    return ReplyDecision("speak", reason, fact.fact, {
         "type": "product_fact", "id": fact.fact_id, "revision": fact.revision,
-        "product": fact.product, "topic": fact.topic, "published_at": iso(published_at),
+        "product": fact.product, "published_at": iso(published_at),
     }, as_utc(fact.expires_at) if fact.expires_at else None)
+
+
+FALLBACK_COOLDOWN_SECONDS = 60
+
+
+def fallback_reply(db, row, reason: str, now: datetime) -> ReplyDecision:
+    fallback = db.get(FallbackReply, row.workspace_id)
+    if fallback is not None and fallback.published and fallback.text.strip():
+        if (fallback.fallback_used_at is not None
+                and as_utc(fallback.fallback_used_at) > now - timedelta(seconds=FALLBACK_COOLDOWN_SECONDS)):
+            return ReplyDecision("fallback", reason)
+        return ReplyDecision("speak", reason, fallback.text, {"type": "fallback"})
+    return ReplyDecision("fallback", reason)
 
 
 def determine_reply(db, row, text: str, now: datetime) -> ReplyDecision:
     reason = protected_comment_reason(text)
     if reason:
-        return ReplyDecision("handoff", reason)
+        return ReplyDecision("ignore", reason)
     faqs = db.execute(select(FaqVersion, Faq.publication_epoch).join(Faq, and_(
         Faq.id == FaqVersion.faq_id, Faq.published_revision == FaqVersion.revision,
         Faq.workspace_id == FaqVersion.workspace_id, Faq.room_id == FaqVersion.room_id,
@@ -94,7 +108,7 @@ def determine_reply(db, row, text: str, now: datetime) -> ReplyDecision:
         func.lower(FaqVersion.question) == text.casefold(),
     ).limit(2)).all()
     if len(faqs) > 1:
-        return ReplyDecision("handoff", "ambiguous_faq")
+        return fallback_reply(db, row, "ambiguous_faq", now)
     if faqs:
         faq, epoch = faqs[0]
         return ReplyDecision("speak", "faq_match", faq.answer,
@@ -108,18 +122,15 @@ def determine_reply(db, row, text: str, now: datetime) -> ReplyDecision:
         if not product or product not in question:
             continue
         named_products.add(product)
-        rest = question.replace(product, " ")
-        terms = [searchable(term) for term in fact.keywords]
-        if any(term and term in rest for term in terms):
-            matches.append((fact, published_at))
+        matches.append((fact, published_at))
     if not matches:
-        return ReplyDecision("handoff", "no_match")
+        return fallback_reply(db, row, "no_match", now)
     valid = [(fact, published_at) for fact, published_at in matches
              if fact.expires_at is None or as_utc(fact.expires_at) > now]
     if not valid:
-        return ReplyDecision("handoff", "fact_expired")
+        return fallback_reply(db, row, "fact_expired", now)
     if len(named_products) > 1 or len(valid) > 1:
-        return ReplyDecision("handoff", "ambiguous_fact")
+        return fallback_reply(db, row, "ambiguous_fact", now)
     fact, published_at = valid[0]
     return fact_reply(fact, published_at, "product_fact_match")
 
@@ -143,22 +154,44 @@ def model_question(db, row, text: str, now: datetime):
     question = compact.split(product, 1)[1]
     if not re.fullmatch(r"[\u3400-\u9fff]{2,80}", question) or MODEL_PRIVATE_TEXT.search(question):
         return "model_sensitive_input", "", [], {}
-    by_topic = {}
-    for fact, published_at in matches:
-        if fact.expires_at is None or as_utc(fact.expires_at) > now:
-            by_topic.setdefault(searchable(fact.topic), []).append((fact, published_at))
-    viable = [matches[0] for topic, matches in by_topic.items() if topic and len(matches) == 1]
-    viable.sort(key=lambda pair: (-len(set(question) & set(pair[0].topic + "".join(pair[0].keywords))), pair[0].fact_id))
+    viable = [(fact, published_at) for fact, published_at in matches
+              if fact.expires_at is None or as_utc(fact.expires_at) > now]
+    if len(viable) != 1:
+        return "no_match", "", [], {}
     choices, replies = [], {}
     for fact, published_at in viable:
-        if MODEL_PRIVATE_TEXT.search(fact.topic) or any(MODEL_PRIVATE_TEXT.search(term) for term in fact.keywords):
+        if MODEL_PRIVATE_TEXT.search(fact.fact):
             continue
         candidate = len(choices) + 1
-        choices.append({"id": candidate, "topic": fact.topic, "keywords": list(fact.keywords)})
+        choices.append({"id": candidate, "topic": fact.product, "keywords": []})
         replies[candidate] = fact_reply(fact, published_at, "model_selected")
         if len(choices) == 8:
             break
     return (None if choices else "no_match"), question, choices, replies
+
+
+def reply_context(db, row, text: str, now: datetime):
+    """生成式回复上下文：返回 (blocked_reason, question, knowledge_text, recent_texts)。"""
+    reason = protected_comment_reason(text)
+    if reason:
+        return reason, "", "", []
+    cleaned = normalize("NFKC", text)
+    if MODEL_PRIVATE_TEXT.search(cleaned):
+        return "model_sensitive_input", "", "", []
+    parts = []
+    for fact in db.scalars(select(ProductFact).where(
+        ProductFact.workspace_id == row.workspace_id, ProductFact.room_id == row.room_id,
+        ProductFact.published_revision.is_not(None),
+    )):
+        if fact.expires_at is not None and as_utc(fact.expires_at) <= now:
+            continue
+        parts.append(f"【{fact.product}】{fact.fact}")
+        if fact.knowledge:
+            parts.append(f"{fact.product} 知识库：{json.dumps(fact.knowledge, ensure_ascii=False)}")
+    recent = list(db.scalars(select(CommentEvent.text).where(
+        CommentEvent.session_id == row.id,
+    ).order_by(CommentEvent.received_at.desc()).limit(20)))
+    return None, cleaned, "\n".join(parts), recent
 
 
 def is_evidence_current(db, row, comment_id, now: datetime) -> bool:

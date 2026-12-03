@@ -12,7 +12,7 @@ from test_runtime import data, login, send
 from test_worker import real_source_client
 
 
-OUTCOMES = ("played", "pending", "unplayed", "protected", "unmatched", "handoff", "ignored")
+OUTCOMES = ("played", "pending", "unplayed", "protected", "unmatched", "fallback", "ignored")
 
 
 def bucket(source, **counts):
@@ -64,7 +64,7 @@ def test_comment_outcomes_share_a_scoped_cutoff_and_classify_each_event_once(rea
         # Two different events, one with duplicate receipts and a former delivery device.
         completed = reply(db, live, before, device=original_device, status="stopped")
         complete_event = db.get(CommentEvent, completed.comment_id)
-        complete_event.reply_action, complete_event.reason_code = "handoff", "comment_safety"
+        complete_event.reply_action, complete_event.reason_code = "fallback", "comment_safety"
         receipt(db, completed, original_device, 800, status="completed")
         receipt(db, completed, original_device, 1000, status="completed", seq=2)
         legacy = reply(db, live, before)
@@ -74,9 +74,9 @@ def test_comment_outcomes_share_a_scoped_cutoff_and_classify_each_event_once(rea
         protected_task = reply(db, live, before, status="ready")
         protected_task.generation = live.generation
         protected = db.get(CommentEvent, protected_task.comment_id)
-        protected.reply_action, protected.reason_code = "handoff", "comment_complaint"
+        protected.reply_action, protected.reason_code = "fallback", "comment_complaint"
         add_event(db, live, before, reason="comment_private_data")
-        add_event(db, live, before, action="handoff", reason="comment_safety")
+        add_event(db, live, before, action="fallback", reason="comment_safety")
 
         current_model = add_event(db, live, before, decision="model_running", action="ignore")
         current_model.model_deadline = cutoff + timedelta(seconds=1)
@@ -84,14 +84,14 @@ def test_comment_outcomes_share_a_scoped_cutoff_and_classify_each_event_once(rea
         pending_task = reply(db, live, before, device=original_device, status="accepted")
         pending_task.generation = live.generation
         awaiting = db.get(CommentEvent, pending_task.comment_id)
-        awaiting.reply_action, awaiting.reason_code = "handoff", "no_match"
+        awaiting.reply_action, awaiting.reason_code = "fallback", "no_match"
         receipt(db, pending_task, device, 700, status="completed")
 
-        add_event(db, live, before, action="handoff", reason="no_match", text="")
-        add_event(db, live, before, action="handoff", reason="model_abstained")
+        add_event(db, live, before, action="fallback", reason="no_match", text="")
+        add_event(db, live, before, action="fallback", reason="model_abstained")
         quota = reply(db, live, before, status="failed")
         quota_event = db.get(CommentEvent, quota.comment_id)
-        quota_event.reply_action, quota_event.reason_code = "handoff", "tts_quota_exhausted"
+        quota_event.reply_action, quota_event.reason_code = "fallback", "tts_quota_exhausted"
 
         late_task = reply(db, live, before, device=original_device)
         receipt(db, late_task, original_device, 1001, status="completed")
@@ -110,16 +110,16 @@ def test_comment_outcomes_share_a_scoped_cutoff_and_classify_each_event_once(rea
         future_task.created_at = cutoff + timedelta(seconds=1)
         reply(db, live, before, kind="narration")
 
-        add_event(db, live, cutoff + timedelta(milliseconds=1), action="handoff", reason="comment_safety")
-        add_event(db, live, before, source="fixture", action="handoff", reason="comment_safety")
+        add_event(db, live, cutoff + timedelta(milliseconds=1), action="fallback", reason="comment_safety")
+        add_event(db, live, before, source="fixture", action="fallback", reason="comment_safety")
         add_event(db, live, before, source="internal_narration")
         add_event(db, demo, before, action="ignore")
         closed_task = reply(db, recent, before, status="queued")
         closed_task.generation = recent.generation
         for scene in (shadow, archive, future, other_room, other):
-            add_event(db, scene, before, action="handoff", reason="comment_complaint")
+            add_event(db, scene, before, action="fallback", reason="comment_complaint")
 
-    live_expected = bucket("douyinlive", played=2, pending=2, unplayed=4, protected=3, unmatched=2, handoff=1, ignored=4)
+    live_expected = bucket("douyinlive", played=2, pending=2, unplayed=4, protected=3, unmatched=2, fallback=1, ignored=4)
     real_total = {**live_expected, "received": live_expected["received"] + 1, "unplayed": 5}
     expected = {"items": [real_total, bucket("fixture", ignored=1)]}
 

@@ -32,6 +32,21 @@ class NarrationAudio(Base):
     duration_ms: Mapped[int]
 
 
+class NarrationLineAudio(Base):
+    """讲解话术行的私有音频缓存（商品资料发布时合成）。"""
+
+    __tablename__ = "narration_line_audio"
+    __table_args__ = (
+        CheckConstraint(f"duration_ms BETWEEN 1 AND {MAX_NARRATION_MS}", name="ck_narration_line_audio_duration"),
+    )
+
+    line_id: Mapped[str] = mapped_column(ForeignKey("narration_lines.id", ondelete="CASCADE"), primary_key=True)
+    cache_key: Mapped[str] = mapped_column(String(64))
+    wav: Mapped[bytes] = mapped_column(LargeBinary)
+    sha256: Mapped[str] = mapped_column(String(64))
+    duration_ms: Mapped[int]
+
+
 @dataclass(frozen=True, slots=True)
 class NarrationAudioKey:
     script_id: str

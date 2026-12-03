@@ -585,7 +585,7 @@ def merchant_comment_review(session_id: str, request: Request, db: Snapshot,
     as_of = datetime.now(UTC)
     query = select(CommentEvent.id, CommentEvent.text, CommentEvent.received_at, CommentEvent.reason_code).where(
         CommentEvent.session_id == session_id, CommentEvent.source == scene.source,
-        CommentEvent.reply_action == "handoff", CommentEvent.reason_code.in_(("no_match", "model_abstained")),
+        CommentEvent.reply_action == "fallback", CommentEvent.reason_code.in_(("no_match", "model_abstained")),
     )
     if cursor is not None:
         as_of, before, before_id = decode_report_cursor(cursor, scope, signing_key, **cursor_format)

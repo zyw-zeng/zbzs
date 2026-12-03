@@ -196,3 +196,93 @@ class IdempotencyRecord(Base):
     status: Mapped[int]
     result: Mapped[dict] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class Model(Base):
+    """全局大模型（管理员维护，商户按需绑定）。生成式回复 + 话术生成。"""
+
+    __tablename__ = "models"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    name: Mapped[str] = mapped_column(String(100))
+    provider: Mapped[str] = mapped_column(String(24), default="bailian", server_default="bailian")
+    model: Mapped[str] = mapped_column(String(100), unique=True)
+    enabled: Mapped[bool] = mapped_column(default=True)
+    revision: Mapped[int] = mapped_column(default=1)
+
+
+class WorkspaceModel(Base):
+    """工作区到全局大模型的绑定（每个工作区最多绑定一条）。"""
+
+    __tablename__ = "workspace_models"
+
+    workspace_id: Mapped[str] = mapped_column(ForeignKey("workspaces.id"), primary_key=True)
+    model_id: Mapped[str] = mapped_column(ForeignKey("models.id"))
+
+
+class VoicePool(Base):
+    """全局音色池，供管理员维护、商户按需分配。"""
+
+    __tablename__ = "voice_pool"
+    __table_args__ = (UniqueConstraint("provider_voice_id"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    provider: Mapped[str] = mapped_column(String(24), default="minimax", server_default="minimax")
+    provider_voice_id: Mapped[str] = mapped_column(String(100))
+    label: Mapped[str] = mapped_column(String(100))
+    model: Mapped[str | None] = mapped_column(String(80))
+    enabled: Mapped[bool] = mapped_column(default=True)
+    availability_revision: Mapped[int] = mapped_column(default=1)
+
+
+class WorkspaceVoiceAssignment(Base):
+    """工作区到全局音色池的分配（勾选可用音色）。"""
+
+    __tablename__ = "workspace_voice_assignments"
+    __table_args__ = (UniqueConstraint("workspace_id", "voice_pool_id"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    workspace_id: Mapped[str] = mapped_column(ForeignKey("workspaces.id"), index=True)
+    voice_pool_id: Mapped[str] = mapped_column(ForeignKey("voice_pool.id"))
+
+
+class FallbackReply(Base):
+    """工作区级兜底话术：决策为 fallback 时播报的预审通用话术。"""
+
+    __tablename__ = "fallback_replies"
+
+    workspace_id: Mapped[str] = mapped_column(ForeignKey("workspaces.id"), primary_key=True)
+    text: Mapped[str] = mapped_column(Text, default="")
+    published: Mapped[bool] = mapped_column(default=False)
+    revision: Mapped[int] = mapped_column(default=1)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    fallback_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class NarrationLine(Base):
+    """商品发布后生成的完整直播话术（1~50 条，逐条确认，不限字数）。"""
+
+    __tablename__ = "narration_lines"
+    __table_args__ = (UniqueConstraint("workspace_id", "fact_id", "position"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    workspace_id: Mapped[str] = mapped_column(ForeignKey("workspaces.id"), index=True)
+    fact_id: Mapped[str] = mapped_column(ForeignKey("product_facts.id"), index=True)
+    position: Mapped[int] = mapped_column()
+    text: Mapped[str] = mapped_column(Text)
+    angle: Mapped[str | None] = mapped_column(String(80))
+    status: Mapped[str] = mapped_column(String(16), default="draft", server_default="draft")
+    enabled: Mapped[bool] = mapped_column(default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class ProviderConfig(Base):
+    """TTS 供应商的 API Key / 端点 / 模型配置，可在管理端随时更换。"""
+
+    __tablename__ = "provider_configs"
+
+    provider: Mapped[str] = mapped_column(String(24), primary_key=True)
+    api_key: Mapped[str] = mapped_column(Text, default="")
+    endpoint: Mapped[str] = mapped_column(String(300), default="")
+    model: Mapped[str] = mapped_column(String(80), default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)

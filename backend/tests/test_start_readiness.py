@@ -12,7 +12,7 @@ from app.runtime_models import DeviceSignal, LiveSession, RuntimeWorker
 from test_audio_readiness import open_room
 from test_operations import admin_token
 from test_runtime import data, send
-from test_worker import PLATFORM_SESSION_ID, ROOM_KEY, real_source_client
+from test_worker import PLATFORM_SESSION_ID, ROOM_KEY, grant_room, real_source_client
 
 
 def register_device(client, android):
@@ -85,9 +85,7 @@ def test_start_readiness_reports_live_slots_without_leaking_another_scene(real_s
     owner, _, android, room = open_room(client, admin, "slot-owner")
     _, _, other, same_platform_room = open_room(client, admin, "slot-other")
     second_key = str(int(ROOM_KEY) + 1)
-    data(send(client, "POST", f"/admin/users/{owner['id']}/room-grants", admin, {
-        "room_key": second_key, "authorization_ref": "isolated-approval", "valid_until": "2099-12-31",
-    }), 201)
+    grant_room(client, owner["id"], second_key, allow_playback=False)
     different_room = data(send(client, "POST", "/rooms", android, {
         "room_key": second_key, "label": "另一间获准直播间",
     }), 201)["id"]

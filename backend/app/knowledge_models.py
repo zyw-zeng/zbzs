@@ -10,16 +10,16 @@ class ProductFact(Base):
     __tablename__ = "product_facts"
     __table_args__ = (
         Index("ix_product_facts_workspace_room_id", "workspace_id", "room_id", "id"),
-        CheckConstraint("length(answer) BETWEEN 1 AND 56", name="ck_product_facts_answer_length"),
+        CheckConstraint("length(fact) BETWEEN 1 AND 200", name="ck_product_facts_fact_length"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     workspace_id: Mapped[str] = mapped_column(ForeignKey("workspaces.id"))
     room_id: Mapped[str] = mapped_column(ForeignKey("live_rooms.id"))
     product: Mapped[str] = mapped_column(String(80))
-    topic: Mapped[str] = mapped_column(String(80))
-    keywords: Mapped[list[str]] = mapped_column(JSON)
-    answer: Mapped[str] = mapped_column(String(56))
+    fact: Mapped[str] = mapped_column(String(200))
+    knowledge: Mapped[dict | None] = mapped_column(JSON)
+    knowledge_status: Mapped[str] = mapped_column(String(16), default="none", server_default="none")
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     draft_revision: Mapped[int] = mapped_column(default=1)
     published_revision: Mapped[int | None]
@@ -32,7 +32,7 @@ class ProductFactVersion(Base):
     __tablename__ = "product_fact_versions"
     __table_args__ = (
         UniqueConstraint("fact_id", "revision"),
-        CheckConstraint("length(answer) BETWEEN 1 AND 56", name="ck_product_fact_versions_answer_length"),
+        CheckConstraint("length(fact) BETWEEN 1 AND 200", name="ck_product_fact_versions_fact_length"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
@@ -41,8 +41,6 @@ class ProductFactVersion(Base):
     workspace_id: Mapped[str] = mapped_column(ForeignKey("workspaces.id"))
     room_id: Mapped[str] = mapped_column(ForeignKey("live_rooms.id"))
     product: Mapped[str] = mapped_column(String(80))
-    topic: Mapped[str] = mapped_column(String(80))
-    keywords: Mapped[list[str]] = mapped_column(JSON)
-    answer: Mapped[str] = mapped_column(String(56))
+    fact: Mapped[str] = mapped_column(String(200))
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     published_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)

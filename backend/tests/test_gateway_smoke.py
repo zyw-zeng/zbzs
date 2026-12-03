@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 import socket
 import ssl
 import subprocess
@@ -63,9 +64,15 @@ def await_value(child, read, log_path):
 
 
 def exercise_web_cache(client):
-    for path in ("/", "/app.js", "/reports.js", "/styles.css"):
+    root = client.get("/")
+    assert root.status_code == 200
+    paths = ["/"]
+    for match in re.findall(r'(?:src|href)="(/[^"]+\.(?:js|css))"', root.text):
+        if match not in paths:
+            paths.append(match)
+    for path in paths:
         asset = client.get(path)
-        assert asset.status_code == 200
+        assert asset.status_code == 200, path
         assert asset.headers.get("Cache-Control") == "no-cache", path
         etag = asset.headers["ETag"]
         modified = asset.headers["Last-Modified"]

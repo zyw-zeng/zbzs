@@ -13,7 +13,7 @@ from .config import Settings
 from .contracts import ApiError
 from .db import create_engine_for, new_id, reserve_sqlite_writer
 from .models import AuditEvent, Membership, User, VoiceProfile
-from .room_grants import GrantChange, lock_audited_workspace, provision_room, revoke_room
+from .room_grants import lock_audited_workspace
 from .security import normalize_username
 
 
@@ -27,30 +27,12 @@ def parser_for_provisioning() -> argparse.ArgumentParser:
         description="从受信任的运维环境录入已确认获准的直播资源。数据库由 ZBZS_DATABASE_URL 指定。",
     )
     commands = parser.add_subparsers(dest="command", required=True)
-    room = commands.add_parser("room-grant", help="录入或续期已获准的抖音房间")
-    revoke = commands.add_parser("room-revoke", help="撤销指定工作区的抖音房间授权")
     voice = commands.add_parser("voice", help="录入或更新工作区内的获准音色")
-    for command in (room, revoke, voice):
-        command.add_argument("--workspace", required=True, help="工作区 UUID 或唯一的商户所有者登录名")
-        command.add_argument("--actor", required=True, help="负责本次操作的平台管理员登录名")
-    for command in (room, revoke):
-        command.add_argument("--room-key", required=True, help="抖音网页房间标识")
-        command.add_argument("--authorization-ref", required=True, help="已核实的非密审批编号，随操作入审计")
-    room.add_argument("--valid-until", required=True, help="按北京时间包含该日的有效期，格式 YYYY-MM-DD")
-    playback = room.add_mutually_exclusive_group()
-    playback.add_argument("--allow-playback", dest="playback", action="store_const", const=True,
-                          help="审批明确允许直播出声")
-    playback.add_argument("--shadow-only", dest="playback", action="store_const", const=False,
-                          help="限制为影子模式")
-    model = room.add_mutually_exclusive_group()
-    model.add_argument("--allow-model", dest="allow_model", action="store_const", const=True,
-                       help="审批明确允许将筛选后的问题及主题交给外部模型")
-    model.add_argument("--deny-model", dest="allow_model", action="store_const", const=False,
-                       help="撤销此房间的外部模型用途")
-    room.add_argument("--restore-revoked", action="store_true", help="凭新审批编号恢复已撤销记录")
+    voice.add_argument("--workspace", required=True, help="工作区 UUID 或唯一的商户所有者登录名")
+    voice.add_argument("--actor", required=True, help="负责本次操作的平台管理员登录名")
     voice.add_argument("--provider-voice-id", required=True, help="供应商控制台中已获准使用的音色 ID")
     voice.add_argument("--label", required=True, help="商户端展示名称")
-    voice.add_argument("--provider", choices=("minimax", "aliyun_cosyvoice"), default="minimax",
+    voice.add_argument("--provider", choices=("minimax", "aliyun_cosyvoice", "qwen_tts"), default="minimax",
                        help="音色供应商标识")
     voice.add_argument("--model", default=None, help="供应商模型标识")
     voice.add_argument("--enable", action="store_true", help="明确重新启用已关闭的音色")
@@ -86,7 +68,7 @@ def resolve_scope(db: Session, actor_name: str, selector: str, *, lock: bool = T
 def record_voice_profile(db: Session, workspace_id: str, provider_voice_id: str, label: str, *,
                          provider: str = "minimax", model: str | None = None,
                          update_existing: bool = False, enable: bool = False) -> tuple[VoiceProfile, dict]:
-    if provider not in {"minimax", "aliyun_cosyvoice"}:
+    if provider not in {"minimax", "aliyun_cosyvoice", "qwen_tts"}:
         raise ApiError(422, "invalid_voice_provider", "音色供应商无效")
     provider_id = provider_voice_id.strip()
     label = label.strip()
@@ -137,23 +119,11 @@ def main(argv: list[str] | None = None, *, settings: Settings | None = None) -> 
         try:
             with Session(engine) as db, db.begin():
                 reserve_sqlite_writer(db)
-                is_voice = args.command == "voice"
-                actor_id, workspace_id, owner_id = resolve_scope(db, args.actor, args.workspace, lock=is_voice)
+                actor_id, workspace_id, owner_id = resolve_scope(db, args.actor, args.workspace, lock=True)
                 request_id = new_id()
-                if is_voice:
-                    record_id, changes = provision_voice(db, args, workspace_id)
-                    db.add(AuditEvent(actor_id=actor_id, target_id=owner_id, workspace_id=workspace_id,
-                                      action="operator_provision_voice", request_id=request_id, changes=changes))
-                else:
-                    if args.command == "room-grant":
-                        mutate = provision_room
-                        change = GrantChange(args.room_key, args.authorization_ref, valid_until=args.valid_until,
-                                             playback=args.playback, allow_model=args.allow_model,
-                                             restore_revoked=args.restore_revoked)
-                    else:
-                        mutate = revoke_room
-                        change = GrantChange(args.room_key, args.authorization_ref)
-                    record_id = mutate(db, change, workspace_id, actor_id=actor_id, owner_id=owner_id, request_id=request_id).id
+                record_id, changes = provision_voice(db, args, workspace_id)
+                db.add(AuditEvent(actor_id=actor_id, target_id=owner_id, workspace_id=workspace_id,
+                                  action="operator_provision_voice", request_id=request_id, changes=changes))
         finally:
             engine.dispose()
     except (ApiError, ProvisionError) as error:

@@ -54,6 +54,20 @@ def onboard(client, admin, name):
     return body, headers, response.json()["data"]
 
 
+def grant_room(client, owner_id, room_key, *, allow_playback=True, allow_model=False,
+               valid_until="2099-12-31", reference="test-grant"):
+    """直接通过内部 provision_room 为商户授权直播间（替代已移除的管理端 room-grants 接口）。"""
+    from app.models import User
+    from app.room_grants import GrantChange, owner_workspace_id, provision_room
+    with client.app.state.session_factory.begin() as db:
+        workspace_id = owner_workspace_id(db, owner_id)
+        actor_id = db.scalar(select(User.id).where(User.role == "platform_admin").limit(1))
+        change = GrantChange(room_key, reference, valid_until=valid_until,
+                             playback=allow_playback, allow_model=allow_model)
+        return provision_room(db, change, workspace_id, actor_id=actor_id, owner_id=owner_id,
+                              request_id="test-grant")
+
+
 def test_account_password_is_returned_once_and_reset_invalidates_all_sessions(client):
     admin = login(client, "test_admin", "Test-only-pass-123")["access_token"]
     body, headers, user = onboard(client, admin, "shop_a")

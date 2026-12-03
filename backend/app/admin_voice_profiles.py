@@ -26,7 +26,7 @@ PRIVATE_HEADERS = {"Cache-Control": "private, no-store"}
 class ApprovedVoiceInput(Input):
     provider_voice_id: str = Field(min_length=1, max_length=100)
     label: str = Field(min_length=1, max_length=100)
-    provider: Literal["minimax", "aliyun_cosyvoice"] = "minimax"
+    provider: Literal["minimax", "aliyun_cosyvoice", "qwen_tts"] = "minimax"
     model: str | None = Field(default=None, max_length=80)
 
 

@@ -85,7 +85,7 @@ def test_retention_dry_run_then_apply_keeps_unrelated_and_live_data(scope, capsy
         pending = comment(db, ids["session"], "pending model", decision="model_pending")
         running = comment(db, ids["session"], "running model", decision="model_running")
         internal = comment(db, ids["session"], "internal narration row", source=NARRATION_ORIGIN)
-        old_unanswered = comment(db, ids["session"], "old unanswered", decision="handoff")
+        old_unanswered = comment(db, ids["session"], "old unanswered", decision="fallback")
         old_at_boundary = comment(db, ids["session"], "boundary", at=NOW - timedelta(days=1))
         db.flush()
         terminal = task(db, ids["session"], terminal_comment)

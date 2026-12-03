@@ -18,7 +18,7 @@ from test_audio_readiness import open_room
 from test_operations import admin_token
 from test_playback_latency import add_devices, add_scene, reply
 from test_runtime import data, login, send
-from test_worker import real_source_client, sample_audio
+from test_worker import grant_room, real_source_client, sample_audio
 
 
 def add_reply(db, scene, now, text, *, current=True):
@@ -43,10 +43,7 @@ def parallel_rooms(real_source_client, monkeypatch, request):
         }), 201)
         second_android = login(client, second["username"], second["initial_password"], "android")
     second_key = "105000002"
-    data(send(client, "POST", f"/admin/users/{second['id']}/room-grants", admin, {
-        "room_key": second_key, "authorization_ref": "PARALLEL-LOCAL-TEST", "valid_until": "2099-12-31",
-        "allow_playback": True,
-    }), 201)
+    grant_room(client, second["id"], second_key)
     second_room = data(send(client, "POST", "/rooms", second_android, {
         "room_key": second_key, "label": "第二直播间",
     }), 201)["id"]

@@ -12,7 +12,7 @@ from .authorization_window import authorization_window
 from .contracts import ApiError, success
 from .db import as_utc, get_db, iso, utc_now
 from .faq_audio import FaqAudio
-from .models import (AuditEvent, Faq, FaqVersion, Installation, Room, RoomGrant, VoiceProfile, Workspace, WorkspaceSettings,
+from .models import (AuditEvent, Faq, FallbackReply, FaqVersion, Installation, Model, Room, RoomGrant, VoicePool, VoiceProfile, Workspace, WorkspaceSettings, WorkspaceVoiceAssignment, WorkspaceModel,
                      active_room_grant_filter, get_active_room_grant)
 from .mutations import idempotent, invalidate_live, require_etag
 from .runtime import lock_installation
@@ -35,9 +35,6 @@ class SettingsInput(Input):
     default_room_id: str | None = Field(default=None, min_length=1, max_length=36)
     voice_profile_id: str | None = Field(default=None, min_length=1, max_length=36)
     reply_model_mode: Literal["off", "observe", "assist"] = "off"
-    agent_provider: Literal["none", "bailian"] = "none"
-    agent_app_id: str | None = Field(default=None, max_length=100)
-    agent_fallback_mode: Literal["faq", "handoff"] = "faq"
 
 
 class FaqInput(Input):
@@ -153,8 +150,18 @@ def add_room(payload: RoomInput, request: Request, principal: Principal = Depend
 
 @router.get("/voice-profiles")
 def list_voices(request: Request, principal: Principal = Depends(require_merchant), db: Session = Depends(get_db)):
-    voices = db.scalars(select(VoiceProfile).where(VoiceProfile.workspace_id == principal.workspace_id,
-                                                 VoiceProfile.enabled.is_(True)).order_by(VoiceProfile.label))
+    workspace_id = principal.workspace_id
+    assigned_ids = db.scalars(select(WorkspaceVoiceAssignment.voice_pool_id)
+                              .where(WorkspaceVoiceAssignment.workspace_id == workspace_id)).all()
+    if assigned_ids:
+        voices = db.scalars(select(VoicePool).where(VoicePool.id.in_(assigned_ids), VoicePool.enabled.is_(True))
+                            .order_by(VoicePool.label)).all()
+        return success(request, {"items": [{"id": v.id, "label": v.label, "provider": v.provider,
+                                            "provider_voice_id": v.provider_voice_id, "model": v.model}
+                                           for v in voices], "next_cursor": None})
+    # 兼容：尚未分配全局音色时回退到旧 per-workspace 音色
+    voices = db.scalars(select(VoiceProfile).where(VoiceProfile.workspace_id == workspace_id,
+                                                   VoiceProfile.enabled.is_(True)).order_by(VoiceProfile.label))
     return success(request, {"items": [{"id": voice.id, "label": voice.label, "provider": voice.provider,
                                          "provider_voice_id": voice.provider_voice_id, "model": voice.model}
                                         for voice in voices], "next_cursor": None})
@@ -179,10 +186,22 @@ def get_shared(db: Session, workspace_id: str, *, lock: bool = False) -> Workspa
     return settings
 
 
+def bound_model(db: Session, workspace_id: str) -> dict | None:
+    binding = db.get(WorkspaceModel, workspace_id)
+    if binding is None:
+        return None
+    model = db.get(Model, binding.model_id)
+    if model is None:
+        return None
+    return {"id": model.id, "name": model.name, "provider": model.provider, "model": model.model}
+
+
 @router.get("/settings")
 def get_settings(request: Request, principal: Principal = Depends(require_merchant), db: Session = Depends(get_db)):
     current = get_shared(db, principal.workspace_id)
-    return success(request, settings_data(current), headers={"ETag": settings_tag(current), **REDACT_HEADERS})
+    data = settings_data(current)
+    data["bound_model"] = bound_model(db, principal.workspace_id)
+    return success(request, data, headers={"ETag": settings_tag(current), **REDACT_HEADERS})
 
 
 @router.patch("/settings")
@@ -196,25 +215,26 @@ def edit_settings(payload: SettingsInput, request: Request, principal: Principal
     if updates.get("default_room_id"):
         authorized_room(db, updates["default_room_id"], principal.workspace_id)
     if updates.get("voice_profile_id"):
-        voice = owned_row(db, VoiceProfile, updates["voice_profile_id"], principal.workspace_id)
-        if not voice.enabled:
-            raise ApiError(422, "voice_unavailable", "当前音色不可用")
-    effective_agent_provider = updates.get("agent_provider", current.agent_provider)
-    effective_agent_app_id = updates.get("agent_app_id", current.agent_app_id)
-    if effective_agent_provider == "bailian" and not (effective_agent_app_id or "").strip():
-        raise ApiError(422, "agent_app_required", "启用百炼智能体时必须填写应用 ID")
-    if "agent_app_id" in updates and updates["agent_app_id"] is not None and not updates["agent_app_id"].strip():
-        raise ApiError(422, "agent_app_invalid", "智能体应用 ID 不能为空白")
-    if "agent_app_id" in updates and updates["agent_app_id"] is not None:
-        updates["agent_app_id"] = updates["agent_app_id"].strip()
-    agent_fields = {"agent_provider", "agent_app_id", "agent_fallback_mode", "reply_model_mode"}
-    if any(field in updates and updates[field] != getattr(current, field) for field in agent_fields):
+        vid = updates["voice_profile_id"]
+        pool_voice = db.get(VoicePool, vid)
+        if pool_voice is not None:
+            assigned = db.scalar(select(WorkspaceVoiceAssignment.id).where(
+                WorkspaceVoiceAssignment.workspace_id == principal.workspace_id,
+                WorkspaceVoiceAssignment.voice_pool_id == vid))
+            if not pool_voice.enabled or assigned is None:
+                raise ApiError(422, "voice_unavailable", "当前音色不可用")
+        else:
+            voice = owned_row(db, VoiceProfile, vid, principal.workspace_id)
+            if not voice.enabled:
+                raise ApiError(422, "voice_unavailable", "当前音色不可用")
+    if updates.get("reply_model_mode") and updates["reply_model_mode"] != current.reply_model_mode:
         current.reply_model_epoch += 1
     for field, value in updates.items():
         setattr(current, field, value)
     current.revision += 1
     current.updated_at = utc_now()
     result, tag = settings_data(current), settings_tag(current)
+    result["bound_model"] = bound_model(db, principal.workspace_id)
     db.commit()
     return success(request, result, headers={"ETag": tag, **REDACT_HEADERS})
 
@@ -423,3 +443,36 @@ def revoke_installation(installation_id: str, payload: ReasonInput, request: Req
     response = idempotent(request, db, principal, f"merchant.revoke_installation.{installation_id}", payload.model_dump(), mutate)
     response.headers.update(REDACT_HEADERS)
     return response
+
+
+class FallbackInput(Input):
+    text: str = Field(max_length=200)
+    publish: bool = False
+
+
+def fallback_data(reply: FallbackReply | None) -> dict:
+    if reply is None:
+        return {"text": "", "published": False, "revision": 0}
+    return {"text": reply.text, "published": reply.published, "revision": reply.revision}
+
+
+@router.get("/fallback")
+def get_fallback(request: Request, principal: Principal = Depends(require_merchant), db: Session = Depends(get_db)):
+    reply = db.get(FallbackReply, principal.workspace_id)
+    return success(request, fallback_data(reply), headers=REDACT_HEADERS)
+
+
+@router.put("/fallback")
+def put_fallback(payload: FallbackInput, request: Request, principal: Principal = Depends(require_merchant),
+                 db: Session = Depends(get_db)):
+    reply = db.get(FallbackReply, principal.workspace_id)
+    if reply is None:
+        reply = FallbackReply(workspace_id=principal.workspace_id, text=payload.text, published=payload.publish)
+        db.add(reply)
+    else:
+        reply.text = payload.text
+        reply.published = payload.publish
+        reply.revision += 1
+        reply.updated_at = utc_now()
+    db.commit()
+    return success(request, fallback_data(reply), headers=REDACT_HEADERS)

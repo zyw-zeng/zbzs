@@ -123,7 +123,7 @@ def test_restore_preparation_fences_old_access_and_preserves_business_history(re
         old_task = db.get(PlaybackTask, task)
         assert old_task.status == "stopped" and old_task.generation_worker is old_task.generation_expires_at is None
         old_event = db.get(CommentEvent, event_id)
-        assert (old_event.decision, old_event.reason_code, old_event.text) == ("handoff", "model_cancelled", "验收评论")
+        assert (old_event.decision, old_event.reason_code, old_event.text) == ("fallback", "model_cancelled", "验收评论")
         assert old_event.model_owner is old_event.model_deadline is None
         assert db.get(DeviceSignal, device["id"]) is None
         assert as_utc(db.get(RuntimeWorker, "old-worker").stopped_at) == applied_at

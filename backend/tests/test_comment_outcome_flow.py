@@ -19,7 +19,7 @@ def test_comment_outcomes_follow_device_completion_and_failure_on_existing_surfa
     def assert_outcomes(**updates):
         expected = {
             "source": "douyinlive", "received": 5, "played": 0, "pending": 2,
-            "unplayed": 0, "protected": 1, "unmatched": 1, "handoff": 0, "ignored": 1,
+            "unplayed": 0, "protected": 1, "unmatched": 1, "fallback": 0, "ignored": 1,
             **updates,
         }
         diagnostics = data(send(client, "GET", path + "/diagnostics", android))

@@ -71,6 +71,15 @@ class CosyVoiceTTS:
             http_transport=http_transport,
         )
 
+    def reconfigure(self, api_key: str | None = None, endpoint: str | None = None, model: str | None = None) -> None:
+        """就地更新 Key / 端点 / 模型，供管理端随时更换配置。"""
+        if api_key is not None:
+            self._api_key = api_key
+        if endpoint is not None:
+            self._endpoint = endpoint
+        if model is not None:
+            self._model = model
+
     @property
     def configured(self) -> bool:
         return self._configured_endpoint() is not None
@@ -116,7 +125,9 @@ class CosyVoiceTTS:
                             "Accept": "application/json",
                     }) as response:
                         if not response.is_success:
-                            raise TtsError("tts_http_error")
+                            error_body = await response.aread()
+                            detail = error_body.decode("utf-8", "ignore")[:500] if error_body else ""
+                            raise TtsError("tts_http_error", f"HTTP {response.status_code}: {detail}")
                         response_body = bytearray()
                         async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
                             if len(response_body) + len(chunk) > MAX_RESPONSE_BYTES:
@@ -141,6 +152,39 @@ class CosyVoiceTTS:
 
         return _decode_wav(result)
 
+    async def list_voices(self) -> list[dict]:
+        """CosyVoice v3 系统音色列表（cosyvoice-v3-flash / v3-plus）。
+
+        来源：百炼文档「CosyVoice 音色列表」。v3.5 系列不支持系统音色，
+        复刻/设计音色需在百炼控制台开通后使用。
+        """
+        if self._configured_endpoint() is None:
+            raise TtsError("tts_unconfigured")
+        voices = [
+            ("longanyang", "龙安洋"), ("longanhuan_v3", "龙安欢 V3"), ("longanhuan", "龙安欢"),
+            ("longhuhu_v3", "龙呼呼"), ("longpaopao_v3", "龙泡泡"), ("longjielidou_v3", "龙杰力豆"),
+            ("longxian_v3", "龙仙"), ("longling_v3", "龙铃"), ("longshanshan_v3", "龙闪闪"),
+            ("longniuniu_v3", "龙牛牛"), ("longjiaxin_v3", "龙嘉欣"), ("longjiayi_v3", "龙嘉怡"),
+            ("longanyue_v3", "龙安粤"), ("longlaotie_v3", "龙老铁"), ("longshange_v3", "龙陕哥"),
+            ("longanmin_v3", "龙安闽"), ("loongkyong_v3", "韩语女声"), ("loongriko_v3", "Riko（日语）"),
+            ("loongtomoka_v3", "日语女声"), ("loongabby_v3", "美式英文女"), ("loongandy_v3", "美式英文男"),
+            ("loongannie_v3", "美式英文女"), ("loongava_v3", "美式英文女"), ("loongbeth_v3", "美式英文女"),
+            ("loongbetty_v3", "美式英文女"), ("loongcally_v3", "美式英文女"), ("loongcindy_v3", "美式英文女"),
+            ("loongdavid_v3", "美式英文男"), ("loongdonna_v3", "美式英文女"), ("loongemily_v3", "英式英文女"),
+            ("loongeric_v3", "英式英文男"), ("loongluna_v3", "英式英文女"), ("loongluca_v3", "英式英文男"),
+            ("loongtomoya_v3", "日语男声"), ("loongyuuna_v3", "Yuuna（日语）"), ("loongyuuma_v3", "Yuuma（日语）"),
+            ("loongjihun_v3", "Jihun（韩语）"), ("loongindah_v3", "印尼女声"), ("longfei_v3", "龙飞"),
+            ("longyingxiao_v3", "龙应笑"), ("longyingxun_v3", "龙应询"), ("longyingjing_v3", "龙应静"),
+            ("longyingling_v3", "龙应聆"), ("longyingtao_v3", "龙应桃"), ("longxiaochun_v3", "龙小淳"),
+            ("longxiaoxia_v3", "龙小夏"), ("longyumi_v3", "YUMI"), ("longanyun_v3", "龙安昀"),
+            ("longanwen_v3", "龙安温"), ("longanli_v3", "龙安莉"), ("longanlang_v3", "龙安朗"),
+            ("longyingmu_v3", "龙应沐"), ("longantai_v3", "龙安台"), ("longhua_v3", "龙华"),
+            ("longcheng_v3", "龙橙"), ("longze_v3", "龙泽"), ("longzhe_v3", "龙哲"),
+            ("longyan_v3", "龙颜"), ("longxing_v3", "龙星"), ("longtian_v3", "龙天"),
+            ("longwan_v3", "龙婉"), ("longqiang_v3", "龙嫱"), ("longfeifei_v3", "龙菲菲"),
+        ]
+        return [{"voice_id": voice_id, "name": name} for voice_id, name in voices]
+
 
 def _audio_url(body: bytes) -> str:
     try:
@@ -150,7 +194,10 @@ def _audio_url(body: bytes) -> str:
     if not isinstance(payload, dict):
         raise TtsError("tts_invalid_response")
     output = payload.get("output")
-    if not isinstance(output, dict) or output.get("finish_reason") != "stop":
+    if not isinstance(output, dict):
+        raise TtsError("tts_invalid_response")
+    finish = output.get("finish_reason")
+    if finish is not None and finish != "stop":
         raise TtsError("tts_invalid_response")
     audio = output.get("audio")
     url = audio.get("url") if isinstance(audio, dict) else None
@@ -172,26 +219,45 @@ def _audio_download_endpoint(value: str) -> httpx.URL | None:
 
 
 def _decode_wav(body: bytearray) -> AudioResult:
-    try:
-        source = io.BytesIO(body)
-        with wave.open(source, "rb") as input_wav:
-            if (input_wav.getnchannels(), input_wav.getsampwidth(), input_wav.getframerate(),
-                    input_wav.getcomptype()) != (AUDIO_CHANNELS, SAMPLE_WIDTH, SAMPLE_RATE, "NONE"):
+    """解析 PCM WAV。
+
+    兼容 DashScope OSS 返回的流式占位头：``data`` 块大小可能被写成
+    ``0x7fffffff``，导致 ``wave`` 模块算出的帧数巨大，这里手动解析并取实际字节。
+    """
+    data = bytes(body)
+    if len(data) < 44 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+        raise TtsError("tts_invalid_audio")
+
+    pos = 12
+    channels = sampwidth = framerate = 0
+    pcm: bytes | None = None
+    while pos + 8 <= len(data):
+        chunk_id = data[pos:pos + 4]
+        size = int.from_bytes(data[pos + 4:pos + 8], "little")
+        if chunk_id == b"fmt ":
+            fmt = data[pos + 8:pos + 8 + size]
+            if len(fmt) < 16 or int.from_bytes(fmt[0:2], "little") != 1:  # 仅接受 PCM
                 raise TtsError("tts_invalid_audio")
-            frames = input_wav.getnframes()
-            if not 0 < frames <= MAX_FRAMES:
-                raise TtsError("tts_audio_too_long" if frames > MAX_FRAMES else "tts_invalid_audio")
-            pcm = input_wav.readframes(frames)
-            if len(pcm) != frames * SAMPLE_WIDTH * AUDIO_CHANNELS:
-                raise TtsError("tts_invalid_audio")
-    except TtsError:
-        raise
-    except (EOFError, OSError, wave.Error):
-        raise TtsError("tts_invalid_audio") from None
+            channels = int.from_bytes(fmt[2:4], "little")
+            framerate = int.from_bytes(fmt[4:8], "little")
+            sampwidth = int.from_bytes(fmt[14:16], "little") // 8
+        elif chunk_id == b"data":
+            # data 块大小可能是流式占位，直接取到文件末尾的实际字节
+            pcm = data[pos + 8:]
+            break
+        pos += 8 + size
+        if pos % 2:
+            pos += 1
+
+    if pcm is None or (channels, sampwidth, framerate) != (AUDIO_CHANNELS, SAMPLE_WIDTH, SAMPLE_RATE):
+        raise TtsError("tts_invalid_audio")
+    frames = len(pcm) // (sampwidth * channels)
+    if not 0 < frames <= MAX_FRAMES:
+        raise TtsError("tts_audio_too_long" if frames > MAX_FRAMES else "tts_invalid_audio")
 
     rendered = io.BytesIO()
     with wave.open(rendered, "wb") as output:
         output.setparams((AUDIO_CHANNELS, SAMPLE_WIDTH, SAMPLE_RATE, 0, "NONE", "not compressed"))
-        output.writeframes(pcm)
+        output.writeframes(pcm[:frames * sampwidth * channels])
     duration_ms = (frames * 1000 + SAMPLE_RATE - 1) // SAMPLE_RATE
     return AudioResult(rendered.getvalue(), duration_ms)

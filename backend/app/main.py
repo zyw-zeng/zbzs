@@ -8,8 +8,12 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 
 from .accounts import bootstrap_admin, router as account_router
-from .admin_room_grants import router as admin_room_grants_router
 from .admin_voice_profiles import router as admin_voice_profiles_router
+from .admin_voices import router as admin_voices_router
+from .admin_voices import assignment_router as admin_voices_assignment_router
+from .admin_models import router as admin_models_router
+from .admin_models import assignment_router as admin_models_assignment_router
+from .admin_provider_config import router as admin_provider_config_router
 from .audio_preparation import router as audio_preparation_router
 from .audio_readiness import router as audio_readiness_router
 from .config import Settings
@@ -19,6 +23,8 @@ from .knowledge import router as knowledge_router
 from .merchant import router as merchant_router
 from .narration import router as narration_router
 from .provider_usage import router as provider_usage_router
+from .tts_router import load_overrides
+from .realtime import router as realtime_router
 from .reply_preview import router as reply_preview_router
 from .schema import current_revision, upgrade_database
 from .voice_preview import router as voice_preview_router
@@ -45,6 +51,8 @@ def create_app(settings: Settings | None = None, runtime_router=None) -> FastAPI
         if settings.bootstrap_admin_username:
             with sessions() as db:
                 bootstrap_admin(db, settings.bootstrap_admin_username, settings.bootstrap_admin_password)
+        with sessions() as db:
+            load_overrides(db)
         try:
             yield
         finally:
@@ -72,9 +80,14 @@ def create_app(settings: Settings | None = None, runtime_router=None) -> FastAPI
         return success(request, {"status": "ready"}, headers=headers)
 
     # Match the room grant collection before the generic account action route.
-    app.include_router(admin_room_grants_router, prefix=PREFIX)
     app.include_router(admin_voice_profiles_router, prefix=PREFIX)
+    app.include_router(admin_voices_router, prefix=PREFIX)
+    app.include_router(admin_voices_assignment_router, prefix=PREFIX)
+    app.include_router(admin_models_router, prefix=PREFIX)
+    app.include_router(admin_models_assignment_router, prefix=PREFIX)
+    app.include_router(admin_provider_config_router, prefix=PREFIX)
     app.include_router(provider_usage_router, prefix=PREFIX)
+    app.include_router(realtime_router, prefix=PREFIX)
     app.include_router(account_router, prefix=PREFIX)
     app.include_router(merchant_router, prefix=PREFIX)
     app.include_router(voice_preview_router, prefix=PREFIX)

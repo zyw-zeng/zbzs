@@ -2,12 +2,13 @@ from fastapi.testclient import TestClient
 
 from app.adapters.douyinlive import DouyinLiveAdapter
 from app.adapters.minimax import MiniMaxTTS
+from app.tts_router import TTSRouter
 from app.config import Settings
 from app.db import utc_now
 from app.main import create_app
 from app.models import Entitlement, Membership, VoiceProfile, Workspace
 from app.schema import upgrade_database
-from test_foundation import call, client, login, onboard
+from test_foundation import call, client, grant_room, login, onboard
 from test_runtime import data
 
 
@@ -47,9 +48,7 @@ def test_production_onboarding_requires_approved_default_voice(tmp_path, monkeyp
         settings = call(production, "GET", "/settings", web)
         assert data(settings)["voice_profile_id"] is None
         room_key = "100900001"
-        data(call(production, "POST", f"{admin_path}/room-grants", admin, {"Idempotency-Key": "approved-room"},
-                  json={"room_key": room_key, "authorization_ref": "approved-room-1",
-                        "valid_until": "2099-12-31", "allow_playback": True}), 201)
+        grant_room(production, owner["id"], room_key)
         room = data(call(production, "POST", "/rooms", web, {"Idempotency-Key": "join-approved-room"},
                          json={"room_key": room_key, "label": "试点房间"}), 201)
         readiness = f"/app/rooms/{room['id']}/start-readiness?mode=attended"
@@ -86,7 +85,7 @@ def test_admin_records_approved_voice_without_changing_default(client, monkeypat
     def unexpected_supplier_call(*_args):
         raise AssertionError("recording an approved voice must not use the supplier")
 
-    monkeypatch.setattr(MiniMaxTTS, "from_env", unexpected_supplier_call)
+    monkeypatch.setattr(TTSRouter, "from_env", unexpected_supplier_call)
     payload = {"provider_voice_id": "approved-synthetic-voice", "label": "已核准的音色"}
     headers = {"Idempotency-Key": "approve-voice"}
     assert call(client, "GET", path).status_code == 401

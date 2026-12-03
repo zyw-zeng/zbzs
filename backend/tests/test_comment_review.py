@@ -30,7 +30,7 @@ def test_merchant_comment_review_pages_older_retained_misses_for_one_session(rea
 
     monkeypatch.setattr(runtime_reports, "datetime", ReportClock)
 
-    def comment(db, scene_id, received_at, *, source="fixture", reason="no_match", action="handoff", text="review comment",
+    def comment(db, scene_id, received_at, *, source="fixture", reason="no_match", action="fallback", text="review comment",
                 event_id=None):
         record_id = event_id or str(uuid4())
         db.add(CommentEvent(id=record_id, session_id=scene_id, source=source, received_at=received_at,

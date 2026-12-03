@@ -5,14 +5,15 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import and_, select, update
 
 from .db import as_utc, iso, new_id, utc_now
-from .models import VoiceProfile, WorkspaceSettings
+from .models import NarrationLine, VoicePool, VoiceProfile, WorkspaceSettings
+from .narration_generation import random_narration_line, split_segments
 from .narration_models import NarrationScript, NarrationVersion
 from .reply_decisions import is_evidence_current
 from .runtime_models import CommentEvent, PlaybackTask
 
 
 NARRATION_ORIGIN = "internal_narration"
-MAX_NARRATION_MS = 4200
+MAX_NARRATION_MS = 12000
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 
@@ -69,9 +70,14 @@ def default_voice(db, workspace_id: str) -> VoiceProfile | None:
     )).where(VoiceProfile.workspace_id == workspace_id, VoiceProfile.enabled.is_(True)))
 
 
-def enabled_voice(db, workspace_id: str, voice_profile_id: str | None) -> VoiceProfile | None:
+def enabled_voice(db, workspace_id: str, voice_profile_id: str | None) -> VoiceProfile | VoicePool | None:
     if voice_profile_id is None:
         return None
+    # 全局音色池优先
+    pool = db.get(VoicePool, voice_profile_id)
+    if pool is not None and pool.enabled:
+        return pool
+    # 回退到旧 per-workspace 音色
     return db.scalar(select(VoiceProfile).where(
         VoiceProfile.id == voice_profile_id, VoiceProfile.workspace_id == workspace_id,
         VoiceProfile.enabled.is_(True),
@@ -90,8 +96,7 @@ def current_task_content(db, row, task, now) -> bool:
         return False
     origin = db.get(CommentEvent, task.comment_id)
     return bool(origin and origin.source == NARRATION_ORIGIN and origin.evidence
-                and origin.evidence.get("publication") == row.narration_publication
-                and narration_current(db, row))
+                and origin.evidence.get("line_id"))
 
 
 def _sentence_expires_at(now: datetime, window: dict[str, str] | None) -> datetime | None:
@@ -119,16 +124,13 @@ def _sentence_expires_at(now: datetime, window: dict[str, str] | None) -> dateti
     return min(deadline, as_utc(datetime.combine(closing_day, end, tzinfo=SHANGHAI)))
 
 
+NARRATION_INTERVAL_SECONDS = 15
+
+
 def prepare_sentence(db, row, now, media, fixture_audio, *, busy):
     if not row.narration_enabled or row.mode != "attended":
         return None
-    publication = published_script(db, row)
-    if not publication or publication_key(publication) != row.narration_publication:
-        disable_narration(db, row)
-        return None
-    version = publication[0]
-    expires_at = _sentence_expires_at(now, version.playback_window)
-    if expires_at is None:
+    if row.narration_next_at is not None and as_utc(row.narration_next_at) > now:
         return None
     existing = db.scalar(select(PlaybackTask.id).where(
         PlaybackTask.session_id == row.id, PlaybackTask.generation == row.generation,
@@ -137,29 +139,39 @@ def prepare_sentence(db, row, now, media, fixture_audio, *, busy):
     ).limit(1))
     if existing:
         return None
-    if row.narration_position >= len(version.lines):
-        if busy:
-            return None
-        if row.narration_next_at is None:
-            row.narration_next_at = now + timedelta(seconds=version.interval_seconds)
-        if as_utc(row.narration_next_at) > now:
-            return None
-        row.narration_position = 0
-        row.narration_next_at = None
-
     settings = db.get(WorkspaceSettings, row.workspace_id)
     voice = enabled_voice(db, row.workspace_id, settings.voice_profile_id) if settings else None
     if voice is None:
         disable_narration(db, row)
         return None
+    # 选择当前要播的话术行与段序
+    segment_index = row.narration_segment or 0
+    line = None
+    if segment_index > 0 and row.narration_publication:
+        current = db.scalar(select(NarrationLine).where(
+            NarrationLine.id == row.narration_publication, NarrationLine.workspace_id == row.workspace_id,
+            NarrationLine.enabled.is_(True),
+        ))
+        if current is not None and segment_index < len(split_segments(current.text)):
+            line = current
+        else:
+            segment_index = 0
+    if line is None:
+        line = random_narration_line(db, row.workspace_id, exclude_id=row.narration_publication)
+        segment_index = 0
+    if line is None:
+        disable_narration(db, row)
+        return None
+    segments = split_segments(line.text)
+    text = segments[segment_index] if segment_index < len(segments) else line.text
+    row.narration_publication = line.id
+    row.narration_segment = segment_index
+    expires_at = now + timedelta(seconds=20)
     origin = CommentEvent(id=new_id(), session_id=row.id, source=NARRATION_ORIGIN, received_at=now,
-                          text="", decision="internal", evidence={"script_id": version.script_id,
-                          "publication": row.narration_publication,
-                          "position": row.narration_position, "line_count": len(version.lines),
-                          "interval_seconds": version.interval_seconds})
+                          text="", decision="internal", evidence={"line_id": line.id, "segment": segment_index})
     task = PlaybackTask(id=new_id(), session_id=row.id, comment_id=origin.id, generation=row.generation,
                         delivery_device_id=row.device_id,
-                        kind="narration", status="queued", answer=version.lines[row.narration_position],
+                        kind="narration", status="queued", answer=text,
                         faq_revision=0, config_revision=settings.revision, voice_profile_id=voice.id,
                         expires_at=expires_at, created_at=now,
                         audio_sha256="", audio_size=0, duration_ms=0)
@@ -175,8 +187,15 @@ def prepare_sentence(db, row, now, media, fixture_audio, *, busy):
 
 
 def finish_sentence(db, row, task, now) -> None:
-    if task.kind == "narration":
-        origin = db.get(CommentEvent, task.comment_id)
-        meta = origin.evidence if origin else None
-        if meta and meta["publication"] == row.narration_publication and meta["position"] + 1 == meta["line_count"]:
-            row.narration_next_at = now + timedelta(seconds=meta["interval_seconds"])
+    if task.kind != "narration":
+        return
+    line = db.get(NarrationLine, row.narration_publication)
+    segments = split_segments(line.text) if line else [""]
+    next_index = (row.narration_segment or 0) + 1
+    if next_index < len(segments):
+        # 段间不等待，立即准备下一段（弹幕回复可在段间插播）
+        row.narration_segment = next_index
+        row.narration_next_at = now
+    else:
+        row.narration_segment = 0
+        row.narration_next_at = now + timedelta(seconds=NARRATION_INTERVAL_SECONDS)

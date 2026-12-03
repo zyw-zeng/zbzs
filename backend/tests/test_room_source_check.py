@@ -13,7 +13,7 @@ from app.models import RoomGrant
 from app.runtime_models import CommentEvent, LiveSession, PlaybackTask
 from test_audio_readiness import open_room
 from test_runtime import PREFIX, data, login, send
-from test_worker import PLATFORM_SESSION_ID, ROOM_KEY, real_source_client
+from test_worker import PLATFORM_SESSION_ID, ROOM_KEY, grant_room, real_source_client
 
 
 def test_source_check_verifies_recent_comment_without_creating_live_work(real_source_client, monkeypatch):
@@ -144,9 +144,7 @@ def test_source_check_releases_subscription_and_slot_when_client_disconnects(rea
     admin = login(client, "platform-admin", "local-worker-admin-only", "web")
     owner, web, _, room_id = open_room(client, admin, "source-check-disconnected")
     next_key = str(int(ROOM_KEY) + 1)
-    data(send(client, "POST", f"/admin/users/{owner['id']}/room-grants", admin, {
-        "room_key": next_key, "authorization_ref": "isolated-approval", "valid_until": "2099-12-31",
-    }), 201)
+    grant_room(client, owner["id"], next_key, allow_playback=False)
     next_room = data(send(client, "POST", "/rooms", web, {"room_key": next_key, "label": "另一间获准直播间"}), 201)
     path, next_path = (f"/rooms/{key}/source-check" for key in (room_id, next_room["id"]))
     entered, release, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()

@@ -28,9 +28,21 @@ class FakeCosyVoice:
         return AudioResult(b"cosyvoice", 1)
 
 
+class FakeQwen:
+    configured = True
+    cache_profile = "c" * 64
+
+    def __init__(self):
+        self.calls = []
+
+    async def synthesize(self, text, voice_id, model=None):
+        self.calls.append((text, voice_id, model))
+        return AudioResult(b"qwen", 1)
+
+
 def test_router_selects_profile_provider_and_model():
     minimax, cosyvoice = FakeMiniMax(), FakeCosyVoice()
-    router = TTSRouter(minimax, cosyvoice)
+    router = TTSRouter(minimax, cosyvoice, FakeQwen())
 
     assert asyncio.run(router.synthesize_voice("你好", "minimax", "female")) == AudioResult(b"minimax", 1)
     assert asyncio.run(router.synthesize_voice("你好", "aliyun_cosyvoice", "long", "cosyvoice-v3")) == AudioResult(b"cosyvoice", 1)
@@ -44,7 +56,7 @@ def test_legacy_two_argument_fake_remains_supported():
 
 
 def test_unknown_provider_is_rejected():
-    router = TTSRouter(FakeMiniMax(), FakeCosyVoice())
+    router = TTSRouter(FakeMiniMax(), FakeCosyVoice(), FakeQwen())
     try:
         asyncio.run(router.synthesize_voice("你好", "unknown", "voice"))
     except TtsError as error:

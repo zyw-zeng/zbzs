@@ -3,13 +3,54 @@
 import hashlib
 import json
 
+from sqlalchemy import select
+
 from .adapters.cosyvoice import CosyVoiceTTS
 from .adapters.minimax import AudioResult, MiniMaxTTS, TtsError
+from .adapters.qwen_tts import QwenTTS
+from .db import utc_now
+from .models import ProviderConfig
 
 
 MINIMAX = "minimax"
 COSYVOICE = "aliyun_cosyvoice"
-SUPPORTED_PROVIDERS = (MINIMAX, COSYVOICE)
+QWEN_TTS = "qwen_tts"
+SUPPORTED_PROVIDERS = (MINIMAX, COSYVOICE, QWEN_TTS)
+
+
+# 管理端可随时更换的供应商配置（数据库覆盖，优先级高于环境变量）。
+_overrides: dict[str, dict] = {}
+
+
+def load_overrides(db) -> None:
+    """从数据库加载供应商配置覆盖（启动时调用）。"""
+    global _overrides
+    _overrides = {
+        row.provider: {"api_key": row.api_key, "endpoint": row.endpoint, "model": row.model}
+        for row in db.scalars(select(ProviderConfig))
+    }
+
+
+def save_override(db, provider: str, api_key: str, endpoint: str, model: str) -> None:
+    """保存供应商配置并更新运行中的覆盖。"""
+    global _overrides
+    row = db.get(ProviderConfig, provider)
+    if row is None:
+        row = ProviderConfig(provider=provider, api_key=api_key, endpoint=endpoint, model=model)
+        db.add(row)
+    else:
+        row.api_key = api_key
+        row.endpoint = endpoint
+        row.model = model
+        row.updated_at = utc_now()
+    db.flush()
+    _overrides[provider] = {"api_key": api_key, "endpoint": endpoint, "model": model}
+
+
+def _apply_overrides(tts: "TTSRouter") -> None:
+    for provider, cfg in _overrides.items():
+        tts.reconfigure(provider, api_key=cfg.get("api_key") or None,
+                        endpoint=cfg.get("endpoint") or None, model=cfg.get("model") or None)
 
 
 class TTSRouter:
@@ -20,13 +61,16 @@ class TTSRouter:
     ``synthesize_voice`` with the provider and optional model from the profile.
     """
 
-    def __init__(self, minimax: MiniMaxTTS, cosyvoice: CosyVoiceTTS):
-        self._providers = {MINIMAX: minimax, COSYVOICE: cosyvoice}
+    def __init__(self, minimax: MiniMaxTTS, cosyvoice: CosyVoiceTTS, qwen: QwenTTS):
+        self._providers = {MINIMAX: minimax, COSYVOICE: cosyvoice, QWEN_TTS: qwen}
 
     @classmethod
     def from_env(cls, *, http_transport=None) -> "TTSRouter":
+        """构造供应商适配器：环境变量作为兜底，数据库配置优先覆盖。"""
         options = {} if http_transport is None else {"http_transport": http_transport}
-        return cls(MiniMaxTTS.from_env(**options), CosyVoiceTTS.from_env(**options))
+        router = cls(MiniMaxTTS.from_env(**options), CosyVoiceTTS.from_env(**options), QwenTTS.from_env(**options))
+        _apply_overrides(router)
+        return router
 
     @property
     def configured(self) -> bool:
@@ -34,10 +78,9 @@ class TTSRouter:
 
     @property
     def cache_profile(self) -> str:
-        if not self._providers[COSYVOICE].configured:
+        # 保持与旧行为一致：未启用 CosyVoice/Qwen 时直接返回 MiniMax 的 cache_profile。
+        if not self._providers[COSYVOICE].configured and not self._providers[QWEN_TTS].configured:
             return self._providers[MINIMAX].cache_profile
-        if not self._providers[MINIMAX].configured:
-            return self._providers[COSYVOICE].cache_profile
         profiles = [self._providers[name].cache_profile if self._providers[name].configured else ""
                     for name in SUPPORTED_PROVIDERS]
         return hashlib.sha256(json.dumps(["tts-router-v1", *profiles], separators=(",", ":")).encode()).hexdigest()
@@ -54,12 +97,30 @@ class TTSRouter:
     def provider_configured(self, provider: str) -> bool:
         return provider in self._providers and self._providers[provider].configured
 
+    def reconfigure(self, provider: str, api_key: str | None = None,
+                    endpoint: str | None = None, model: str | None = None) -> None:
+        selected = self._providers.get(provider)
+        if selected is None:
+            raise KeyError(provider)
+        selected.reconfigure(api_key=api_key, endpoint=endpoint, model=model)
+
+    def provider_config(self, provider: str) -> dict:
+        selected = self._providers.get(provider)
+        if selected is None:
+            return {}
+        return {"provider": provider, "configured": selected.configured,
+                "endpoint": getattr(selected, "_endpoint", ""),
+                "model": getattr(selected, "_model", "")}
+
+    def providers(self) -> tuple[str, ...]:
+        return SUPPORTED_PROVIDERS
+
     async def synthesize_voice(self, text: str, provider: str, provider_voice_id: str,
                                model: str | None = None) -> AudioResult:
         selected = self._providers.get(provider)
         if selected is None:
             raise TtsError("tts_provider_unavailable")
-        if provider == COSYVOICE:
+        if provider in (COSYVOICE, QWEN_TTS):
             return await selected.synthesize(text, provider_voice_id, model=model)
         if model:
             return await selected.synthesize(text, provider_voice_id, model=model)
@@ -68,6 +129,12 @@ class TTSRouter:
     async def synthesize(self, text: str, provider_voice_id: str) -> AudioResult:
         """Retain the original MiniMax-only call contract."""
         return await self.synthesize_voice(text, MINIMAX, provider_voice_id)
+
+    async def list_voices(self, provider: str) -> list[dict]:
+        selected = self._providers.get(provider)
+        if selected is None:
+            raise TtsError("tts_provider_unavailable")
+        return await selected.list_voices()
 
 
 async def synthesize_voice(tts, text: str, provider: str, provider_voice_id: str,

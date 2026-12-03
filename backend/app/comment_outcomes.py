@@ -10,7 +10,7 @@ from .runtime_contracts import OPEN_TASKS
 from .runtime_models import CommentEvent, LiveSession, PlaybackTask
 
 
-OUTCOMES = ("played", "pending", "unplayed", "protected", "unmatched", "handoff", "ignored")
+OUTCOMES = ("played", "pending", "unplayed", "protected", "unmatched", "fallback", "ignored")
 PROTECTED_REASONS = ("comment_complaint", "comment_private_data", "comment_safety")
 UNMATCHED_REASONS = ("no_match", "model_abstained")
 
@@ -26,13 +26,13 @@ def comment_outcomes(db: Session, scenes, as_of: datetime, *, source: str | None
         and_(PlaybackTask.status.in_(OPEN_TASKS), PlaybackTask.expires_at > as_of,
              PlaybackTask.generation == LiveSession.generation),
     ))
-    handoff = CommentEvent.reply_action == "handoff"
+    fallback = CommentEvent.reply_action == "fallback"
     bucket = case(
         (has_device_completion(as_of), "played"),
         (CommentEvent.reason_code.in_(PROTECTED_REASONS), "protected"),
         (waiting, "pending"),
-        (and_(handoff, CommentEvent.reason_code.in_(UNMATCHED_REASONS)), "unmatched"),
-        (handoff, "handoff"),
+        (and_(fallback, CommentEvent.reason_code.in_(UNMATCHED_REASONS)), "unmatched"),
+        (fallback, "fallback"),
         (PlaybackTask.id.is_not(None), "unplayed"),
         else_="ignored",
     )

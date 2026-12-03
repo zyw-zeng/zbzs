@@ -36,8 +36,9 @@ class AudioResult:
 
 
 class TtsError(Exception):
-    def __init__(self, code: str):
+    def __init__(self, code: str, detail: str = ""):
         self.code = code
+        self.detail = detail
         super().__init__(code)
 
 
@@ -83,6 +84,15 @@ class MiniMaxTTS:
             http_transport=http_transport,
         )
 
+    def reconfigure(self, api_key: str | None = None, endpoint: str | None = None, model: str | None = None) -> None:
+        """就地更新 Key / 端点 / 模型，供管理端随时更换配置。"""
+        if api_key is not None:
+            self._api_key = api_key
+        if endpoint is not None:
+            self._endpoint = endpoint
+        if model is not None:
+            self._model = model
+
     @property
     def configured(self) -> bool:
         return self._configured_endpoint() is not None
@@ -112,7 +122,6 @@ class MiniMaxTTS:
         selected_model = self._model if model is None else model.strip()
         if endpoint is None or not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", selected_model):
             raise TtsError("tts_unconfigured")
-
         payload = {
             "model": selected_model,
             "text": text,
@@ -142,6 +151,36 @@ class MiniMaxTTS:
             raise TtsError("tts_transport_error") from None
 
         return _decode_audio(result)
+
+    async def list_voices(self) -> list[dict]:
+        """获取账号可用的音色（系统 + 复刻 + 生成），供管理端自动拉取。"""
+        if self._configured_endpoint() is None:
+            raise TtsError("tts_unconfigured")
+        url = "https://api.minimax.cn/v1/get_voice"
+        try:
+            async with asyncio.timeout(self._timeout):
+                async with httpx.AsyncClient(timeout=self._timeout, transport=self._transport,
+                                             trust_env=False) as client:
+                    response = await client.post(url, json={"voice_type": "all"}, headers={
+                        "Authorization": f"Bearer {self._api_key}", "Accept": "application/json"})
+                    if not response.is_success:
+                        raise TtsError("tts_http_error")
+                    data = response.json()
+        except (TimeoutError, httpx.TimeoutException):
+            raise TtsError("tts_timeout") from None
+        except (httpx.HTTPError, ValueError):
+            raise TtsError("tts_transport_error") from None
+
+        voices: list[dict] = []
+        if isinstance(data, dict):
+            for group in ("system_voice", "voice_cloning", "voice_generation"):
+                for item in data.get(group) or []:
+                    if isinstance(item, dict) and item.get("voice_id"):
+                        voices.append({"voice_id": item["voice_id"],
+                                       "name": item.get("voice_name") or item["voice_id"]})
+        if not voices:
+            raise TtsError("tts_invalid_response")
+        return voices
 
 
 def _decode_audio(body: bytearray) -> AudioResult:

@@ -181,7 +181,7 @@ def invalidate(db: Session, row: LiveSession, next_status: str, *, reason: str, 
     ).values(status="stopped"))
     db.execute(update(CommentEvent).where(
         CommentEvent.session_id == row.id, CommentEvent.decision.in_(("model_pending", "model_running")),
-    ).values(decision="handoff", reply_action="handoff", reason_code="model_cancelled"))
+    ).values(decision="fallback", reply_action="fallback", reason_code="model_cancelled"))
 
 
 def pause_for_disabled_voice(db: Session, workspace_id: str, voice_id: str, *, was_default: bool) -> None:
@@ -605,7 +605,7 @@ def fixture_comment(session_id: str, payload: CommentText, request: Request, db:
     if not text:
         raise ApiError(422, "empty_comment", "评论正文不能为空。")
     reply = determine_reply(db, row, text, now)
-    decision = "shadow" if row.mode == "shadow" else "queued" if reply.answer else "handoff"
+    decision = "shadow" if row.mode == "shadow" else "queued" if reply.answer else "fallback"
     event = CommentEvent(id=id_value(), session_id=row.id, text=text, source="fixture", received_at=now, decision=decision)
     if decision == "shadow" and reply.answer:
         ReplyDecision("ignore", "shadow_mode", evidence=reply.evidence).record(event)
@@ -716,7 +716,9 @@ def configure_runtime(app: FastAPI) -> None:
     app.include_router(pipeline_router, prefix="/api/v1/live")
     app.include_router(start_readiness_router, prefix="/api/v1/live")
     app.include_router(room_source_check_router, prefix="/api/v1/live")
-    web = Path(__file__).resolve().parents[2] / "web"
+    web = Path(__file__).resolve().parents[2] / "web-vue" / "dist"
+    if not (web / "index.html").is_file():
+        web = Path(__file__).resolve().parents[2] / "web"
     if (web / "index.html").is_file():
         app.mount("/", WebStaticFiles(directory=web, html=True), name="web")
 

@@ -36,6 +36,7 @@ class LiveSession(Base):
     narration_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     narration_position: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"))
     narration_publication: Mapped[str | None] = mapped_column(String(120))
+    narration_segment: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"))
     narration_next_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 

@@ -11,7 +11,7 @@ from .accounts import service_cutoff
 from .contracts import ApiError
 from .db import iso, utc_now
 from .faq_audio import FaqAudio
-from .models import AuditEvent, Faq, Room, RoomGrant, User, Workspace
+from .models import AuditEvent, Faq, Membership, Room, RoomGrant, User, Workspace
 from .narration_audio import NarrationAudio
 from .narration_models import NarrationScript
 from .runtime import invalidate_live_access
@@ -19,6 +19,16 @@ from .runtime import invalidate_live_access
 
 PROVISION_ROOM_ACTION = "operator_provision_room"
 REVOKE_ROOM_ACTION = "operator_revoke_room"
+
+
+def owner_workspace_id(db: Session, user_id: str) -> str:
+    """Resolve a merchant account's single owning workspace."""
+    workspaces = list(db.scalars(select(Membership.workspace_id).join(
+        User, User.id == Membership.user_id,
+    ).where(User.id == user_id, User.role == "merchant", Membership.role == "owner").limit(2)))
+    if len(workspaces) != 1:
+        raise ApiError(404, "user_not_found", "未找到此商户的唯一所有者工作区")
+    return workspaces[0]
 
 
 @dataclass(frozen=True, slots=True)

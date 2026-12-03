@@ -22,20 +22,20 @@ from .config import (
 )
 from .db import as_utc, create_engine_for, utc_now
 from .faq_audio import FaqAudioKey, read_faq_audio
-from .models import Entitlement, Installation, RoomGrant, WorkspaceSettings
+from .models import Entitlement, FallbackReply, Installation, Model, RoomGrant, WorkspaceModel, WorkspaceSettings
 from .model_router import ModelSelectorRouter
 from .narration_audio import NarrationAudioKey, read_narration_audio
 from .narration_runtime import MAX_NARRATION_MS, NARRATION_ORIGIN, current_task_content, disable_narration, enabled_voice
 from .provider_usage import lock_provider_workspace, reserve_provider_call
 from .reply_decisions import (ReplyDecision, all_product_evidence_current, current_product_evidence, determine_reply,
-                              model_question, protected_comment_reason)
+                              protected_comment_reason, reply_context)
 from .runtime import (controller_valid_until, device_route_ready, expire_active, faq_revision, finish_stop, id_value,
                       incident, invalidate, lease_deadline, media_directory, reply_deadline, reply_queue_blocked,
                       request_scene_stop, room_grant)
 from .runtime_contracts import playback_dispatch_deadline
 from .runtime_models import CommentEvent, LiveSession, PlaybackTask, occupied
 from .runtime_source_config import SourceConfig
-from .tts_router import TTSRouter, synthesize_voice
+from .tts_router import TTSRouter, load_overrides, synthesize_voice
 from .worker_db import worker_db, worker_transaction
 from .worker_health import finalize_heartbeat, publish_heartbeats
 
@@ -227,7 +227,7 @@ def record_comment(sessions, subscription, event: CommentCandidate, *, model_ava
 def apply_reply(db, row, result, reply, now):
     reply.record(result)
     if not reply.answer:
-        result.decision = "handoff"
+        result.decision = "fallback"
         return
     settings = db.get(WorkspaceSettings, row.workspace_id)
     voice = enabled_voice(db, row.workspace_id, settings.voice_profile_id) if settings else None
@@ -245,9 +245,13 @@ def apply_reply(db, row, result, reply, now):
         expires_at=reply_deadline(as_utc(result.received_at), reply),
         created_at=now, audio_sha256="", audio_size=0, duration_ms=0,
     ))
+    if reply.evidence and reply.evidence.get("type") == "fallback":
+        fallback = db.get(FallbackReply, row.workspace_id)
+        if fallback is not None:
+            fallback.fallback_used_at = now
 
 
-def finish_model_status(event, code, *, state="handoff", action="handoff", evidence=None):
+def finish_model_status(event, code, *, state="fallback", action="fallback", evidence=None):
     event.decision = state
     ReplyDecision(action, code, evidence=evidence).record(event)
 
@@ -259,9 +263,9 @@ def stage_model_decision(db, row, event, grant, settings, now, available):
     if not available:
         finish_model_status(event, "model_unavailable")
         return
-    blocked, _, _, _ = model_question(db, row, event.text, now)
+    blocked, _, _, _ = reply_context(db, row, event.text, now)
     if blocked:
-        finish_model_status(event, blocked)
+        finish_model_status(event, blocked, action="ignore")
         return
     recent = db.scalar(select(CommentEvent.id).where(
         CommentEvent.session_id == row.id, CommentEvent.model_generation.is_not(None),
@@ -283,11 +287,11 @@ class ModelJob:
     owner: str
     deadline: datetime
     question: str
-    choices: list[dict]
-    replies: dict[int, ReplyDecision]
+    knowledge: str
+    recent: list[str]
     workspace_id: str
     provider: str = "deepseek"
-    app_id: str | None = None
+    model_id: str | None = None
 
 
 def allowed_model_settings(db, row, event, now):
@@ -321,15 +325,22 @@ def claim_model_decision(sessions):
             finish_model_status(event, "model_timeout")
             return None
         settings = allowed_model_settings(db, row, event, now)
-        blocked, question, choices, replies = model_question(db, row, event.text, now)
+        blocked, question, knowledge, recent = reply_context(db, row, event.text, now)
         if blocked:
-            finish_model_status(event, blocked)
+            finish_model_status(event, blocked, action="ignore")
             return None
         event.model_owner = id_value()
         event.decision = "model_running"
-        provider = "bailian" if settings.agent_provider == "bailian" else "deepseek"
-        return ModelJob(row.id, event.id, event.model_owner, as_utc(event.model_deadline), question, choices, replies,
-                        row.workspace_id, provider, settings.agent_app_id)
+        provider = "deepseek"
+        model_id = None
+        binding = db.get(WorkspaceModel, row.workspace_id)
+        if binding is not None:
+            model = db.get(Model, binding.model_id)
+            if model is not None and model.enabled:
+                provider = model.provider
+                model_id = model.model
+        return ModelJob(row.id, event.id, event.model_owner, as_utc(event.model_deadline), question, knowledge, recent,
+                        row.workspace_id, provider, model_id)
 
 
 def lock_provider_record(db, model, record_id):
@@ -363,16 +374,12 @@ def reserve_model_attempt(sessions, job):
             return "cancelled"
         blocked = protected_comment_reason(event.text)
         if blocked:
-            finish_model_status(event, blocked)
-            return "cancelled"
-        evidence = tuple(reply.evidence for reply in job.replies.values())
-        if not all_product_evidence_current(db, row, evidence, now):
-            finish_model_status(event, "model_evidence_changed")
+            finish_model_status(event, blocked, action="ignore")
             return "cancelled"
         return reserve_provider_call(db, row.workspace_id, "deepseek", deadline=job.deadline)
 
 
-def finish_model_decision(sessions, job, *, candidate_id=None, error=None):
+def finish_model_decision(sessions, job, *, generated=None, error=None):
     with worker_transaction(sessions) as db:
         row = db.get(LiveSession, job.session_id, with_for_update=True)
         if not row:
@@ -388,26 +395,25 @@ def finish_model_decision(sessions, job, *, candidate_id=None, error=None):
             return
         blocked = protected_comment_reason(event.text)
         if blocked:
-            finish_model_status(event, blocked)
+            finish_model_status(event, blocked, action="ignore")
             return
         if job.deadline <= now or error:
             finish_model_status(event, "model_timeout" if job.deadline <= now else error)
             return
-        if candidate_id is None:
+        if generated is None:
             finish_model_status(event, "model_abstained")
             return
-        reply = job.replies.get(candidate_id) if type(candidate_id) is int else None
-        if not reply:
+        text, kind = generated
+        if not text:
             finish_model_status(event, "model_invalid_result")
             return
-        if not current_product_evidence(db, row, reply.evidence, now):
-            finish_model_status(event, "model_evidence_changed")
-            return
-        evidence = {**reply.evidence, "selector": job.provider, "selector_epoch": event.model_epoch}
+        reply = ReplyDecision("speak", "model_reply", text,
+                              {"type": "generated", "kind": kind, "selector": job.provider,
+                               "selector_epoch": event.model_epoch})
         if row.mode == "shadow" or settings.reply_model_mode == "observe":
-            finish_model_status(event, "model_observed", state="shadow", action="ignore", evidence=evidence)
+            finish_model_status(event, "model_observed", state="shadow", action="ignore", evidence=reply.evidence)
         else:
-            apply_reply(db, row, event, replace(reply, evidence=evidence), now)
+            apply_reply(db, row, event, reply, now)
 
 
 def expire_model_decisions(sessions):
@@ -417,7 +423,7 @@ def expire_model_decisions(sessions):
             CommentEvent.decision.in_(("model_pending", "model_running")), CommentEvent.model_deadline <= utc_now(),
         ).order_by(CommentEvent.model_deadline, CommentEvent.id).limit(MODEL_SWEEP_BATCH_SIZE).with_for_update(skip_locked=True)
         db.execute(update(CommentEvent).where(CommentEvent.id.in_(expired))
-                   .values(decision="handoff", reply_action="handoff", reason_code="model_timeout"))
+                   .values(decision="fallback", reply_action="fallback", reason_code="model_timeout"))
 
 
 async def reserve_worker_attempt(sessions, reserve, job, *, deadline):
@@ -455,15 +461,12 @@ async def classify_comments(sessions, selector):
             if remaining <= 0:
                 raise TimeoutError
             async with asyncio.timeout(remaining):
-                if hasattr(selector, "choose_for"):
-                    choice = await selector.choose_for(job.provider, job.app_id, job.question, job.choices)
-                else:
-                    choice = await selector.choose(job.question, job.choices)
+                generated = await selector.generate_reply(job.question, job.knowledge, job.recent)
         except (SelectorError, TimeoutError) as exc:
             await worker_db(sessions, finish_model_decision, job,
                             error=exc.code if isinstance(exc, SelectorError) else "model_timeout")
         else:
-            await worker_db(sessions, finish_model_decision, job, candidate_id=choice)
+            await worker_db(sessions, finish_model_decision, job, generated=generated)
 
 
 async def probe_source(adapter, live_id):
@@ -762,7 +765,7 @@ def finish_generation(sessions, generation, media, *, audio=None, error=None, ca
             elif error in {"tts_quota_exhausted", "tts_quota_unavailable"}:
                 event = db.get(CommentEvent, task.comment_id)
                 if event and event.session_id == row.id:
-                    event.decision = event.reply_action = "handoff"
+                    event.decision = event.reply_action = "fallback"
                     event.reason_code = error
             task.status = "failed"
             incident(db, row, error, now)
@@ -871,6 +874,8 @@ def main():
     settings = Settings.from_env()
     settings.validate()
     engine = create_engine_for(settings)
+    with sessionmaker(engine)() as db:
+        load_overrides(db)
     adapter = DouyinLiveAdapter(source.http_url, source.ws_url, source.api_key, timestamp_unit=source.timestamp_unit,
                                 timestamp_field=source.timestamp_field)
     try:

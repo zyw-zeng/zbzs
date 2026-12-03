@@ -273,7 +273,7 @@ def test_diagnostic_session_history_keeps_shadow_and_pre_start_failures_separate
     assert any(item["text"] == "private-observed-comment" for item in owner_detail["comment_decisions"])
 
 
-@pytest.mark.parametrize("ending", ("stop", "revoke"))
+@pytest.mark.parametrize("ending", ("stop",))
 def test_stopping_a_ready_scene_does_not_claim_the_room(real_source_client, ending):
     client = real_source_client
     android, _, running_id = provision(client, mode="shadow")

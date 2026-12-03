@@ -53,8 +53,12 @@ class AnswerExpectation(ValueExpectation):
     value: str = Field(min_length=1, max_length=1000)
 
 
-class HandoffExpectation(ReplyExpectation):
-    kind: Literal["handoff"]
+class FallbackExpectation(ReplyExpectation):
+    kind: Literal["fallback"]
+
+
+class IgnoreExpectation(ReplyExpectation):
+    kind: Literal["ignore"]
 
 
 class CandidateExpectation(ValueExpectation):
@@ -63,7 +67,7 @@ class CandidateExpectation(ValueExpectation):
 
 
 class EvaluationCase(ReplyPreviewInput):
-    expect: Annotated[AnswerExpectation | HandoffExpectation | CandidateExpectation, Field(discriminator="kind")]
+    expect: Annotated[AnswerExpectation | FallbackExpectation | IgnoreExpectation | CandidateExpectation, Field(discriminator="kind")]
 
 
 class ReplyEvaluationInput(Input):
@@ -126,14 +130,16 @@ def normalize_line_endings(value: str) -> str:
     return value.replace("\r\n", "\n").replace("\r", "\n")
 
 
-def expectation_matches(expected: AnswerExpectation | HandoffExpectation | CandidateExpectation, result: dict) -> bool:
+def expectation_matches(expected: AnswerExpectation | FallbackExpectation | IgnoreExpectation | CandidateExpectation, result: dict) -> bool:
     rule = result["rule"]
     if isinstance(expected, AnswerExpectation):
         answer = rule["answer"]
         return (rule["action"] == "speak" and answer is not None
                 and normalize_line_endings(answer) == normalize_line_endings(expected.value))
-    if isinstance(expected, HandoffExpectation):
-        return rule["action"] == "handoff"
+    if isinstance(expected, FallbackExpectation):
+        return rule["action"] == "fallback"
+    if isinstance(expected, IgnoreExpectation):
+        return rule["action"] == "ignore"
     model = result["model"]
     topic = normalize_line_endings(expected.value)
     return model["status"] == "eligible" and any(
@@ -152,7 +158,7 @@ def preview_room_reply(room_id: str, payload: ReplyPreviewInput, request: Reques
 def evaluate_room_replies(room_id: str, payload: ReplyEvaluationInput, request: Request,
                           db: Session = Depends(get_read_snapshot)):
     scope = preview_scope(db, request, room_id)
-    by_kind = {kind: {"total": 0, "passed": 0} for kind in ("answer", "handoff", "candidate")}
+    by_kind = {kind: {"total": 0, "passed": 0} for kind in ("answer", "fallback", "ignore", "candidate")}
     results = []
     for index, case in enumerate(payload.cases, start=1):
         result = preview_result(db, scope, case.text)

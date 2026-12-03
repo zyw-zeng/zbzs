@@ -7,7 +7,10 @@ from threading import Event
 
 import pytest
 
+from app.adapters.cosyvoice import CosyVoiceTTS
 from app.adapters.minimax import AudioResult, MiniMaxTTS
+from app.adapters.qwen_tts import QwenTTS
+from app.tts_router import TTSRouter
 from app.db import utc_now
 from app.provision import main as provision
 from app.voice_preview import VoicePreview
@@ -18,6 +21,10 @@ from test_worker import real_source_client, sample_audio
 
 
 PREVIEW_TEXT = "你好，这是一段直播助手音色试听。"
+
+
+def fake_router(speech):
+    return TTSRouter(speech, CosyVoiceTTS(), QwenTTS())
 
 
 def voice_id(client, token):
@@ -62,7 +69,7 @@ def test_voice_preview_uses_fixed_phrase_scopes_voice_and_reuses_wav_across_clie
     _, web, android, _ = open_room(client, admin, "preview-owner")
     _, other, _, _ = open_room(client, admin, "preview-other")
     provider = LocalSpeech()
-    monkeypatch.setattr(MiniMaxTTS, "from_env", lambda: provider)
+    monkeypatch.setattr(TTSRouter, "from_env", classmethod(lambda cls: fake_router(provider)))
     voice = voice_id(client, web)
     path = preview_path(voice)
     before = data(send(client, "GET", "/settings", web))
@@ -109,7 +116,7 @@ def test_voice_preview_does_not_deliver_stale_synthesis(real_source_client, monk
             return sample_audio()
 
     provider = HeldSpeech()
-    monkeypatch.setattr(MiniMaxTTS, "from_env", lambda: provider)
+    monkeypatch.setattr(TTSRouter, "from_env", classmethod(lambda cls: fake_router(provider)))
     sessions = client.app.state.session_factory
     listing = f"/admin/users/{owner['id']}/voice-profiles"
     current, = data(send(client, "GET", listing, admin))["items"]
@@ -158,7 +165,7 @@ def test_voice_preview_distinguishes_local_tone_and_rejects_bad_provider_audio(r
             return AudioResult(b"not-WAV", 20)
 
     provider = InvalidSpeech()
-    monkeypatch.setattr(MiniMaxTTS, "from_env", lambda: provider)
+    monkeypatch.setattr(TTSRouter, "from_env", classmethod(lambda cls: fake_router(provider)))
     error(send(client, "POST", path, web), 503, "voice_preview_unconfigured")
     assert provider.calls == []
     provider.configured = True

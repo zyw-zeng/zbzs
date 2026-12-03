@@ -18,7 +18,7 @@ from .audio_cache import valid_audio
 from .contracts import ApiError, success
 from .db import as_utc, iso, reserve_sqlite_writer, utc_now
 from .faq_audio import MAX_FAQ_AUDIO_MS
-from .models import IdempotencyRecord, Room, User, VoiceProfile, Workspace, WorkspaceSettings, get_active_room_grant
+from .models import IdempotencyRecord, Room, User, VoicePool, VoiceProfile, Workspace, WorkspaceSettings, get_active_room_grant
 from .mutations import idempotent
 from .prewarm_audio import audio_key_status, pending_audio
 from .prewarm_faq import COMMAND as FAQ
@@ -81,8 +81,17 @@ def room_voice(db, actor, room_id, revision, *, lock=False):
     settings = db.scalar(query.with_for_update(read=True) if lock else query)
     if settings is None or settings.revision != revision:
         raise ApiError(409, "audio_preparation_scope_changed", "直播配置已变更，请刷新后重新确认。")
-    voice = db.get(VoiceProfile, settings.voice_profile_id) if settings.voice_profile_id else None
-    if voice is None or not voice.enabled or voice.workspace_id != actor.workspace_id:
+    vid = settings.voice_profile_id
+    voice = None
+    if vid:
+        pool = db.get(VoicePool, vid)
+        if pool is not None and pool.enabled:
+            voice = pool
+        else:
+            profile = db.get(VoiceProfile, vid)
+            if profile is not None and profile.enabled and profile.workspace_id == actor.workspace_id:
+                voice = profile
+    if voice is None:
         raise ApiError(409, "audio_preparation_scope_changed", "默认音色不可用，请刷新后重新确认。")
     return voice
 
