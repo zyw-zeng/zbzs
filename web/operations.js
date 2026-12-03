@@ -1,6 +1,7 @@
 import { el, button, heading, panel, table, empty, pill, datetime } from './ui.js';
 import { showSessionDetail, sourceFaultName } from './reports.js';
 import { componentFaultReason, sessionStatusReason } from './session-status-reason.js';
+import { subscribeSse } from './api.js';
 
 const units = new Intl.NumberFormat('zh-CN');
 const refreshInterval = 15_000;
@@ -216,6 +217,8 @@ export async function renderOperations(container, api, signal) {
   let refreshTimer;
   let reading = false;
   let stopped = false;
+  let realtimeConnected = false;
+  let realtime;
   container.replaceChildren(heading('运行诊断', '连接和队列显示当前快照。',
     el('div', { class: 'actions' }, timestamp, refresh)), error, snapshot);
 
@@ -230,6 +233,7 @@ export async function renderOperations(container, api, signal) {
   function stop() {
     stopped = true;
     window.clearTimeout(refreshTimer);
+    realtime?.();
     document.removeEventListener('visibilitychange', visibilityChanged);
     signal.removeEventListener('abort', stop);
   }
@@ -282,7 +286,7 @@ export async function renderOperations(container, api, signal) {
       refresh.removeAttribute('aria-disabled');
       retry.removeAttribute('aria-disabled');
       reading = false;
-      if (visible()) refreshTimer = window.setTimeout(load, refreshInterval);
+      if (visible() && !realtimeConnected) refreshTimer = window.setTimeout(load, refreshInterval);
     }
   }
 
@@ -290,4 +294,18 @@ export async function renderOperations(container, api, signal) {
   signal.addEventListener('abort', stop, { once: true });
   document.addEventListener('visibilitychange', visibilityChanged);
   await load();
+  if (attached()) {
+    realtime = subscribeSse('/events', {
+      signal,
+      onStatus: (status) => {
+        realtimeConnected = status === 'open';
+        window.clearTimeout(refreshTimer);
+        if (!realtimeConnected && visible() && !reading) refreshTimer = window.setTimeout(load, refreshInterval);
+      },
+      onEvent: (event) => {
+        const topics = event.data?.topics;
+        if ((!Array.isArray(topics) || topics.includes('*') || topics.includes('operations')) && visible()) load();
+      },
+    });
+  }
 }

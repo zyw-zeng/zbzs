@@ -154,6 +154,123 @@ export async function api(path, options = {}) {
   }
 }
 
+async function openSse(path, signal, onEvent, lastEventId = '', onOpen) {
+  const requestHeaders = new Headers({ Accept: 'text/event-stream', 'Cache-Control': 'no-cache' });
+  if (lastEventId) requestHeaders.set('Last-Event-ID', lastEventId);
+
+  async function connect(access) {
+    if (access) requestHeaders.set('Authorization', `Bearer ${access}`);
+    const response = await fetch(`${base}${path}`, {
+      headers: requestHeaders, signal, cache: 'no-store',
+    });
+    if (response.ok || response.status === 401) return response;
+    const envelope = await response.json().catch(() => null);
+    throw new ApiError(response.status, envelope?.error, envelope?.request_id);
+  }
+
+  let response = await connect(tokens?.access);
+  if (response.status === 401) {
+    await waitForRefresh(signal);
+    response = await connect(tokens?.access);
+  }
+  if (!response.ok) {
+    const envelope = await response.json().catch(() => null);
+    throw new ApiError(response.status, envelope?.error, envelope?.request_id);
+  }
+  if (!response.body) throw new ApiError(502, { message: '实时更新流不可用。' });
+  onOpen?.();
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let eventName = 'message';
+  let eventId = '';
+  let dataLines = [];
+  const dispatch = () => {
+    if (!dataLines.length) {
+      eventName = 'message';
+      eventId = '';
+      return;
+    }
+    const raw = dataLines.join('\n');
+    let data = raw;
+    try { data = JSON.parse(raw); } catch { /* plain text event payload */ }
+    onEvent?.({ id: eventId, event: eventName, data, raw });
+    eventName = 'message';
+    eventId = '';
+    dataLines = [];
+  };
+  const consumeLine = (line) => {
+    if (!line) return dispatch();
+    if (line.startsWith(':')) return;
+    const separator = line.indexOf(':');
+    const field = separator < 0 ? line : line.slice(0, separator);
+    const value = separator < 0 ? '' : line.slice(separator + 1).replace(/^ /, '');
+    if (field === 'event') eventName = value || 'message';
+    else if (field === 'id') eventId = value;
+    else if (field === 'data') dataLines.push(value);
+  };
+  while (true) {
+    const { value, done } = await reader.read();
+    buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() || '';
+    for (const line of lines) consumeLine(line);
+    if (done) {
+      if (buffer) consumeLine(buffer);
+      dispatch();
+      return eventId;
+    }
+  }
+}
+
+export function subscribeSse(path, { signal, onEvent, onStatus, onError, retryMs = 1_500, maxRetryMs = 15_000 } = {}) {
+  const controller = new AbortController();
+  const abort = () => controller.abort(signal?.reason);
+  if (signal?.aborted) abort();
+  else signal?.addEventListener('abort', abort, { once: true });
+  let stopped = false;
+  let delay = retryMs;
+  let lastEventId = '';
+  const wait = (duration) => new Promise((resolve, reject) => {
+    const timer = window.setTimeout(resolve, duration);
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      reject(controller.signal.reason || new DOMException('Aborted', 'AbortError'));
+    };
+    controller.signal.addEventListener('abort', onAbort, { once: true });
+  });
+  const run = (async () => {
+    while (!controller.signal.aborted && !stopped) {
+      try {
+        onStatus?.('connecting');
+        await openSse(path, controller.signal, (event) => {
+          if (event.id) lastEventId = event.id;
+          delay = retryMs;
+          onEvent?.(event);
+        }, lastEventId, () => onStatus?.('open'));
+        if (controller.signal.aborted || stopped) break;
+        onStatus?.('closed');
+      } catch (error) {
+        if (controller.signal.aborted || error?.name === 'AbortError') break;
+        onError?.(error);
+        onStatus?.('error', error);
+      }
+      if (controller.signal.aborted || stopped) break;
+      try { await wait(delay); } catch { break; }
+      delay = Math.min(maxRetryMs, Math.max(retryMs, delay * 2));
+    }
+    onStatus?.('closed');
+  })();
+  const stop = () => {
+    stopped = true;
+    controller.abort();
+    signal?.removeEventListener('abort', abort);
+  };
+  stop.done = run;
+  return stop;
+}
+
 export async function* readCursorPages(api, path, signal) {
   const params = new URLSearchParams({ limit: '100' });
   const seen = new Set();

@@ -1,5 +1,5 @@
 import { el, button, field, options, heading, panel, table, facts, empty, notice, errorArea, datetime, businessDay, validityDay, pill, query, showDialog, message } from './ui.js';
-import { readCursorPages } from './api.js';
+import { readCursorPages, subscribeSse } from './api.js';
 import { deviceStatusPanel } from './device-status.js';
 import { diagnosticSessionsPanel, sessionModeLabel, sessionSourceLabel } from './diagnostic-sessions.js';
 import { audioFocusReason, componentFaultReason, sessionStatusReason } from './session-status-reason.js';
@@ -430,6 +430,8 @@ export async function renderReports(container, api, mode, { overview = false, us
   let filterReading = false;
   let filterChoices = new Map();
   let timer;
+  let realtimeConnected = false;
+  let realtime;
   const initialLimit = overview ? 5 : 20;
   const isAttached = () => !signal.aborted && container.isConnected;
   const isVisible = () => isAttached() && document.visibilityState === 'visible';
@@ -538,7 +540,7 @@ export async function renderReports(container, api, mode, { overview = false, us
 
   function schedule() {
     window.clearTimeout(timer);
-    if (isVisible() && !reading && rows.length <= maxDashboardPage) {
+    if (!realtimeConnected && isVisible() && !reading && rows.length <= maxDashboardPage) {
       timer = window.setTimeout(() => {
         if (dialogOpen() || exceptionEvents?.isOpen()) schedule();
         else if (isVisible()) load(true);
@@ -677,8 +679,26 @@ export async function renderReports(container, api, mode, { overview = false, us
   range.addEventListener('change', changeFilters);
   scope.addEventListener('change', changeFilters);
   source.addEventListener('change', changeFilters);
-  document.addEventListener('visibilitychange', schedule, { signal });
+  document.addEventListener('visibilitychange', () => {
+    if (isVisible() && realtimeConnected && !reading) load(true);
+    else schedule();
+  }, { signal });
   signal.addEventListener('abort', () => window.clearTimeout(timer), { once: true });
   await Promise.all([loadFilter(), load(), deviceStatus?.load(),
     !admin && sessionId && isAttached() ? openScene(sessionId, undefined, taskId) : undefined]);
+  if (isAttached()) {
+    realtime = subscribeSse('/events', {
+      signal,
+      onStatus: (status) => {
+        realtimeConnected = status === 'open';
+        window.clearTimeout(timer);
+        if (!realtimeConnected) schedule();
+      },
+      onEvent: (event) => {
+        const topics = event.data?.topics;
+        if ((!Array.isArray(topics) || topics.includes('*') || topics.includes('analytics') || topics.includes('dashboard'))
+          && isVisible() && !dialogOpen() && !exceptionEvents?.isOpen()) load(true);
+      },
+    });
+  }
 }
