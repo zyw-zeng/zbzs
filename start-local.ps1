@@ -1,20 +1,16 @@
-param(
+﻿param(
     [ValidateSet('demo', 'env')]
     [string]$Mode = 'demo',
     [string]$EnvFile = '',
     [ValidateRange(1, 65535)]
     [int]$ApiPort = 8010,
-    [ValidateRange(1, 65535)]
-    [int]$WebPort = 3000,
-    [switch]$OpenBrowser,
-    [switch]$NoWeb
+    [switch]$OpenBrowser
 )
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $ProjectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $BackendRoot = Join-Path $ProjectRoot 'backend'
-$WebRoot = Join-Path $ProjectRoot 'web'
 $Python = Join-Path $BackendRoot '.venv\Scripts\python.exe'
 if (-not (Test-Path -LiteralPath $Python)) {
     $Python = (Get-Command python -ErrorAction SilentlyContinue).Source
@@ -25,11 +21,8 @@ if (-not $Python) {
 
 $ApiLog = Join-Path $env:TEMP "zbzs-api-$ApiPort.log"
 $ApiErrorLog = Join-Path $env:TEMP "zbzs-api-$ApiPort.err.log"
-$WebLog = Join-Path $env:TEMP "zbzs-web-$WebPort.log"
-$WebErrorLog = Join-Path $env:TEMP "zbzs-web-$WebPort.err.log"
 $DemoEnv = $null
 $ApiProcess = $null
-$WebProcess = $null
 
 function Get-ProcessTreeIds([int]$RootId) {
     $ids = @($RootId)
@@ -38,7 +31,7 @@ function Get-ProcessTreeIds([int]$RootId) {
     return $ids
 }
 
-function Stop-ChildProcess([System.Diagnostics.Process]$Process, [int]$Port) {
+function Stop-ChildProcess([System.Diagnostics.Process]$Process) {
     $ids = @()
     if ($null -ne $Process) { $ids += Get-ProcessTreeIds $Process.Id }
     foreach ($id in ($ids | Sort-Object -Unique)) {
@@ -56,22 +49,21 @@ function Test-HttpReady([string]$Url) {
 }
 
 function Wait-HttpReady([string]$Url, [System.Diagnostics.Process]$Process, [string]$Label, [string]$ErrorLog) {
-    $deadline = [DateTime]::UtcNow.AddSeconds(30)
+    $deadline = [DateTime]::UtcNow.AddSeconds(40)
     while ([DateTime]::UtcNow -lt $deadline) {
         if ($null -ne $Process -and $Process.HasExited) {
-            $detail = if (Test-Path -LiteralPath $ErrorLog) { Get-Content -LiteralPath $ErrorLog -Tail 20 -ErrorAction SilentlyContinue } else { @() }
-            throw "$Label 启动失败。$($detail -join [Environment]::NewLine)"
+            $detail = if (Test-Path -LiteralPath $ErrorLog) { Get-Content -LiteralPath $ErrorLog -Tail 30 -ErrorAction SilentlyContinue } else { @() }
+            throw "$Label 启动失败，日志：`n$($detail -join [Environment]::NewLine)"
         }
         if (Test-HttpReady $Url) { return }
         Start-Sleep -Milliseconds 250
     }
-    $detail = if (Test-Path -LiteralPath $ErrorLog) { Get-Content -LiteralPath $ErrorLog -Tail 20 -ErrorAction SilentlyContinue } else { @() }
-    throw "$Label 未在 30 秒内就绪。$($detail -join [Environment]::NewLine)"
+    $detail = if (Test-Path -LiteralPath $ErrorLog) { Get-Content -LiteralPath $ErrorLog -Tail 30 -ErrorAction SilentlyContinue } else { @() }
+    throw "$Label 未在 40 秒内就绪。日志：`n$($detail -join [Environment]::NewLine)"
 }
 
 try {
     if (-not (Test-Path -LiteralPath $BackendRoot)) { throw "未找到后端目录 $BackendRoot" }
-    if (-not $NoWeb -and -not (Test-Path -LiteralPath $WebRoot)) { throw "未找到网页目录 $WebRoot" }
 
     if ($Mode -eq 'demo') {
         $DemoEnv = Join-Path $env:TEMP "zbzs-demo-$PID.env"
@@ -102,29 +94,25 @@ ZBZS_DOUYINLIVE_TIMESTAMP_FIELD=common.createTime
     $ApiProcess = Start-Process -FilePath $Python -ArgumentList $ApiArguments -WorkingDirectory $BackendRoot -WindowStyle Hidden -RedirectStandardOutput $ApiLog -RedirectStandardError $ApiErrorLog -PassThru
     Wait-HttpReady "http://127.0.0.1:$ApiPort/readyz" $ApiProcess 'API' $ApiErrorLog
 
-    if (-not $NoWeb) {
-        $WebArguments = @('-m', 'http.server', "$WebPort", '--bind', '127.0.0.1', '--directory', $WebRoot)
-        $WebProcess = Start-Process -FilePath $Python -ArgumentList $WebArguments -WorkingDirectory $ProjectRoot -WindowStyle Hidden -RedirectStandardOutput $WebLog -RedirectStandardError $WebErrorLog -PassThru
-        Wait-HttpReady "http://127.0.0.1:$WebPort/" $WebProcess '网页后台' $WebErrorLog
-    }
-
     Write-Host ''
     Write-Host '直播助手已启动' -ForegroundColor Green
-    Write-Host "API    http://127.0.0.1:$ApiPort"
-    if (-not $NoWeb) { Write-Host "网页   http://127.0.0.1:$WebPort" }
+    Write-Host "网页后台  http://127.0.0.1:$ApiPort/"
+    Write-Host "API       http://127.0.0.1:$ApiPort/api/v1/live"
     if ($Mode -eq 'demo') {
-        Write-Host '演示管理员账号 demo_admin / Demo-admin-pass-123' -ForegroundColor Yellow
+        Write-Host '演示管理员  demo_admin / Demo-admin-pass-123' -ForegroundColor Yellow
     }
+    Write-Host '日志      ' -NoNewline
+    Write-Host $ApiLog -ForegroundColor DarkGray
     Write-Host '按 Ctrl+C 停止本次启动的服务。' -ForegroundColor DarkGray
-    if ($OpenBrowser -and -not $NoWeb) { Start-Process "http://127.0.0.1:$WebPort/" }
+    if ($OpenBrowser) { Start-Process "http://127.0.0.1:$ApiPort/" }
 
-    while ((Test-HttpReady "http://127.0.0.1:$ApiPort/readyz") -and
-        ($NoWeb -or (Test-HttpReady "http://127.0.0.1:$WebPort/"))) {
+    while (Test-HttpReady "http://127.0.0.1:$ApiPort/readyz") {
         Start-Sleep -Seconds 1
     }
+    Write-Host '' -ForegroundColor Red
+    Write-Host '服务已停止。' -ForegroundColor Red
 } finally {
-    Stop-ChildProcess $WebProcess $WebPort
-    Stop-ChildProcess $ApiProcess $ApiPort
+    Stop-ChildProcess $ApiProcess
     if ($DemoEnv -and (Test-Path -LiteralPath $DemoEnv)) {
         Remove-Item -LiteralPath $DemoEnv -Force -ErrorAction SilentlyContinue
     }

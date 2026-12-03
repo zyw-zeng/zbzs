@@ -1,0 +1,773 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>直播助手（zbzs）后端 API 接口文档</title>
+<style>
+  :root {
+    --bg: #f4f6f9;
+    --panel: #ffffff;
+    --panel-2: #f2f5f9;
+    --border: #e3e8ef;
+    --border-strong: #d4dbe5;
+    --text: #1f2937;
+    --muted: #64748b;
+    --accent: #2563eb;
+    --accent-soft: rgba(37, 99, 235, 0.08);
+    --accent-border: rgba(37, 99, 235, 0.25);
+    --get: #16a34a; --get-soft: #e9f9f0;
+    --post: #d97706; --post-soft: #fdf3e4;
+    --put: #2563eb; --put-soft: #e9f0fe;
+    --patch: #7c3aed; --patch-soft: #f2ecfd;
+    --delete: #dc2626; --delete-soft: #fdeaea;
+    --ws: #0891b2; --ws-soft: #e5f7fb;
+    --code: #f8fafc;
+    --code-text: #1e293b;
+    --keyword: #0550ae;
+    --string: #0a7d4f;
+    --mono: "SFMono-Regular", "JetBrains Mono", "Cascadia Code", Consolas, "Liberation Mono", monospace;
+  }
+  * { box-sizing: border-box; }
+
+  /* ===== 自定义滚动条 ===== */
+  * { scrollbar-width: thin; scrollbar-color: #c3cad6 transparent; }
+  ::-webkit-scrollbar { width: 10px; height: 10px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb {
+    background: #c3cad6; border-radius: 999px;
+    border: 3px solid transparent; background-clip: content-box;
+  }
+  ::-webkit-scrollbar-thumb:hover { background: #9aa6b8; background-clip: content-box; }
+  ::-webkit-scrollbar-corner { background: transparent; }
+
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+    font-size: 15px;
+    line-height: 1.7;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+
+  /* Layout */
+  .layout { display: flex; min-height: 100vh; }
+  .sidebar {
+    width: 308px; flex: 0 0 308px;
+    background: var(--panel);
+    border-right: 1px solid var(--border);
+    padding: 20px 14px;
+    position: sticky; top: 0; height: 100vh; overflow-y: auto;
+  }
+  .sidebar h1 { font-size: 16px; margin: 0 0 4px; line-height: 1.4; color: var(--text); }
+  .sidebar .subtitle { font-size: 12px; color: var(--muted); margin: 0 0 14px; }
+  .search {
+    width: 100%; padding: 9px 12px; border-radius: 9px; border: 1px solid var(--border-strong);
+    background: var(--bg); color: var(--text); font-size: 13px; margin-bottom: 14px;
+    outline: none; transition: border-color .15s, box-shadow .15s;
+  }
+  .search:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+  .nav-group { margin-bottom: 4px; }
+  .nav-group > .nav-title {
+    font-size: 12px; letter-spacing: .02em; color: var(--muted);
+    padding: 7px 9px; cursor: pointer; user-select: none;
+    display: flex; justify-content: space-between; align-items: center;
+    border-radius: 7px; font-weight: 600;
+  }
+  .nav-group > .nav-title:hover { color: var(--text); background: var(--panel-2); }
+  .nav-group > .nav-title .gcount { font-weight: 500; color: var(--muted); font-size: 11px; }
+  .nav-group .nav-items { display: none; }
+  .nav-group.open .nav-items { display: block; }
+  .nav-item {
+    display: block; padding: 4px 9px 4px 18px; border-radius: 6px;
+    color: var(--text); font-size: 12.5px; opacity: .8; font-family: var(--mono);
+  }
+  .nav-item:hover { background: var(--panel-2); opacity: 1; text-decoration: none; }
+  .nav-item.active { background: var(--accent-soft); color: var(--accent); opacity: 1; }
+
+  /* Main */
+  .main { flex: 1; min-width: 0; padding: 34px 44px 90px; max-width: 1120px; }
+  .main-header { border-bottom: 1px solid var(--border); padding-bottom: 22px; margin-bottom: 26px; }
+  .main-header h1 { font-size: 27px; margin: 0 0 10px; letter-spacing: -.01em; }
+  .main-header .lede { color: var(--muted); font-size: 15px; margin: 0 0 16px; }
+  .main-header .lede code { color: var(--keyword); }
+  .meta-badges { display: flex; flex-wrap: wrap; gap: 8px; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 6px;
+    background: var(--panel); border: 1px solid var(--border-strong);
+    padding: 5px 12px; border-radius: 999px; font-size: 12.5px; color: var(--muted);
+  }
+  .chip code { color: var(--accent); background: transparent; padding: 0; font-family: var(--mono); }
+
+  .section-toc { margin: 0 0 28px; padding: 18px 20px; background: var(--panel); border: 1px solid var(--border); border-radius: 14px; }
+  .section-toc .toc-title { font-weight: 700; font-size: 14px; margin: 0 0 4px; }
+  .section-toc ol { margin: 4px 0 0; padding-left: 22px; color: var(--muted); font-size: 13.5px; columns: 2; column-gap: 28px; }
+  .section-toc li { margin: 3px 0; break-inside: avoid; }
+  .section-toc .count { color: #9aa4b2; font-size: 12px; }
+
+  section.group { margin: 44px 0; }
+  section.group > h2 {
+    font-size: 21px; margin: 0 0 6px; padding-bottom: 10px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: baseline; gap: 10px;
+  }
+  section.group > h2 .anchor { font-size: 14px; color: var(--muted); font-weight: 400; }
+  section.group > .desc { color: var(--muted); margin: 0 0 18px; font-size: 14px; }
+
+  .endpoint {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 13px;
+    margin: 0 0 14px; overflow: hidden; box-shadow: 0 1px 2px rgba(16,24,40,.03);
+  }
+  .endpoint.hidden { display: none; }
+  .ep-head { display: flex; align-items: center; gap: 12px; padding: 13px 16px; cursor: pointer; }
+  .ep-head:hover { background: var(--panel-2); }
+  .method {
+    font-family: var(--mono); font-weight: 700; font-size: 11.5px; letter-spacing: .03em;
+    padding: 4px 9px; border-radius: 7px; color: #fff; flex: 0 0 auto; min-width: 60px; text-align: center;
+  }
+  .method.get { background: var(--get); }
+  .method.post { background: var(--post); }
+  .method.put { background: var(--put); }
+  .method.patch { background: var(--patch); }
+  .method.delete { background: var(--delete); }
+  .method.ws { background: var(--ws); }
+  .method.tag { background: var(--accent); }
+  .ep-path { font-family: var(--mono); font-size: 13.5px; word-break: break-all; flex: 1; color: var(--text); }
+  .ep-path .pfx { color: var(--muted); font-size: 12px; }
+  .ep-title { flex: 0 0 auto; font-size: 13px; color: var(--text); font-weight: 500; max-width: 260px; text-align: right; }
+  .ep-toggle { color: var(--muted); font-size: 12px; flex: 0 0 auto; }
+
+  .ep-body { padding: 2px 18px 18px; border-top: 1px solid var(--border); }
+  .ep-summary { color: var(--text); margin: 12px 0 2px; font-size: 14px; }
+  .auth-tag {
+    display: inline-block; font-size: 11.5px; padding: 2px 9px; border-radius: 6px;
+    background: var(--accent-soft); color: var(--accent); margin-top: 9px; font-weight: 600;
+  }
+  .auth-tag.public { background: var(--get-soft); color: var(--get); }
+
+  .note {
+    margin: 12px 0 0; padding: 11px 14px; border-radius: 9px;
+    background: #fffaf0; border: 1px solid #f3e6c8; font-size: 13.5px; color: #5b4a1f;
+  }
+  .note b { color: #8a5b00; }
+
+  .kv { margin: 6px 0 0; }
+  .kv h4 {
+    margin: 16px 0 6px; font-size: 12.5px; color: var(--accent); font-weight: 700;
+    text-transform: uppercase; letter-spacing: .03em; display: flex; align-items: center; gap: 6px;
+  }
+  .kv h4::before { content: ""; width: 4px; height: 14px; background: var(--accent); border-radius: 2px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  thead th { background: var(--panel-2); color: var(--muted); font-weight: 600; font-size: 12px; }
+  thead th:first-child { border-top-left-radius: 7px; }
+  thead th:last-child { border-top-right-radius: 7px; }
+  tbody tr:last-child td { border-bottom: none; }
+  td code, li code, p code { font-family: var(--mono); color: var(--keyword); font-size: 12.5px; background: var(--accent-soft); padding: 1px 5px; border-radius: 4px; }
+  td.ty { color: #9a5b00; font-family: var(--mono); font-size: 12.5px; white-space: nowrap; }
+  td.req { color: var(--get); font-weight: 700; }
+  td.req.no { color: var(--muted); font-weight: 400; }
+
+  pre {
+    background: var(--code); border: 1px solid var(--border); border-radius: 9px;
+    padding: 13px 15px; overflow-x: auto; margin: 8px 0 0; max-height: 380px; overflow-y: auto;
+  }
+  pre code { font-family: var(--mono); font-size: 12.5px; color: var(--code-text); line-height: 1.6; background: transparent; padding: 0; }
+  .errs { color: #6b7280; font-size: 13px; margin: 4px 0 0; }
+  .errs code { color: #b42318; background: var(--delete-soft); }
+
+  .kv-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 24px; font-size: 13px; }
+  @media (max-width: 720px) { .kv-grid { grid-template-columns: 1fr; } }
+
+  @media (max-width: 900px) {
+    .sidebar { display: none; }
+    .main { padding: 20px; }
+  }
+</style>
+</head>
+<body>
+<div class="layout">
+  <aside class="sidebar">
+    <h1>直播助手 API</h1>
+    <p class="subtitle">后端接口文档 · zbzs</p>
+    <input class="search" id="search" type="search" placeholder="搜索接口 / 路径 / 说明…">
+    <nav id="nav"></nav>
+  </aside>
+
+  <main class="main">
+    <div class="main-header">
+      <h1>直播助手（zbzs）后端 API 接口文档</h1>
+      <p class="lede">本页面由 <code>backend/app</code> 源码梳理生成，覆盖 FastAPI 应用暴露的全部 HTTP 接口与 WebSocket 通道，每个接口均附有中文备注与字段级说明。</p>
+      <div class="meta-badges">
+        <span class="chip">Base URL <code>http://127.0.0.1:8010</code></span>
+        <span class="chip">统一前缀 <code>/api/v1/live</code></span>
+        <span class="chip">认证 <code>Bearer JWT (HS256)</code></span>
+        <span class="chip">签发方 <code>zbzs-live</code></span>
+        <span class="chip">内容类型 <code>application/json</code></span>
+      </div>
+    </div>
+
+    <div class="section-toc" id="toc"></div>
+    <div id="content"></div>
+  </main>
+</div>
+
+<script>
+const PREFIX = "/api/v1/live";
+
+const CONVENTIONS = `
+<div class="endpoint"><div class="ep-head"><span class="method tag">鉴权</span><span class="ep-path">Authorization: Bearer &lt;access_token&gt;</span></div></div>
+<div class="endpoint"><div class="ep-head"><span class="method get">成功</span><span class="ep-path">{"data": …, "request_id": …}</span></div></div>
+<div class="endpoint"><div class="ep-head"><span class="method post">错误</span><span class="ep-path">{"error": {code, message, details}, "request_id": …}</span></div></div>
+<div class="endpoint"><div class="ep-head"><span class="method patch">幂等</span><span class="ep-path">Idempotency-Key 请求头</span></div></div>
+<div class="endpoint"><div class="ep-head"><span class="method put">并发</span><span class="ep-path">ETag / If-Match 乐观并发</span></div></div>
+<div class="endpoint"><div class="ep-head"><span class="method get">分页</span><span class="ep-path">limit + cursor → { items, next_cursor }</span></div></div>
+`;
+
+const GROUPS = [
+  { id: "health", title: "健康检查", desc: "运维探针，用于存活与就绪检测，无需认证。", endpoints: [
+    { m: "GET", p: "/healthz", full: "/healthz", pub: true, t: "进程存活探针",
+      s: "返回服务是否存活。", r: "data.status = \"ok\"",
+      note: "用于负载均衡 / 容器编排的存活检测（liveness），只要进程在运行就返回 200，不检查数据库等依赖。" },
+    { m: "GET", p: "/readyz", full: "/readyz", pub: true, t: "就绪探针",
+      s: "检查数据库迁移是否完成。", r: "data.status = \"ready\"；失败 503 (schema_not_ready / database_not_ready)",
+      note: "用于就绪检测（readiness），会实际连接数据库并校验 schema 版本。未就绪返回 503。响应头 X-ZBZS-Launch-ID 标识本次启动（仅当设置了 ZBZS_LAUNCH_API_ID 时）。" },
+  ]},
+  { id: "auth", title: "认证与账户", desc: "登录、刷新、修改密码、登出与当前用户。", endpoints: [
+    { m: "POST", p: "/auth/login", pub: true, t: "登录",
+      s: "登录，获取访问令牌与刷新令牌。",
+      b: [["username","string","是","账号，1–128 字符"],["password","string","是","密码，1–300 字符"],["client","string","是","web 或 android"]],
+      r: "data: { access_token, refresh_token, expires_in, user }",
+      e: "401 invalid_credentials；403 permission_denied；403 account_unavailable",
+      note: "账号名会做 NFKC 规范化并转小写。Android 端仅允许商户（merchant）登录；商户账号若已停用或过期会返回 403。返回的 access_token 短期有效（默认 900 秒），refresh_token 长期有效（默认 7 天）。" },
+    { m: "POST", p: "/auth/refresh", pub: true, t: "刷新令牌",
+      s: "用刷新令牌换取新令牌。",
+      b: [["refresh_token","string","是","20–200 字符"]],
+      r: "data: { access_token, refresh_token, expires_in, user }",
+      e: "401 invalid_refresh_token",
+      note: "刷新令牌以 SHA-256 摘要形式存储，无法反推原文。刷新会滚动生成新的 refresh_token 并作废旧值；若会话已吊销、过期或凭据版本不符均返回 401。" },
+    { m: "POST", p: "/auth/change-password", a: "merchant", t: "修改密码",
+      s: "修改商户密码，并使该用户所有会话失效。",
+      b: [["current_password","string","是","当前密码"],["new_password","string","是","新密码 12–300，须不同"]],
+      r: "data: { password_changed: true }",
+      e: "422 current_password_incorrect；422 password_unchanged",
+      note: "校验当前密码后，重哈希新密码、递增 credential_version 并吊销该用户全部未吊销会话，同时使正在进行的直播场次失效（PASSWORD_CHANGED），防止旧设备继续工作。" },
+    { m: "POST", p: "/auth/logout", a: "user", t: "登出",
+      s: "退出当前会话。", r: "data: { logged_out: true }",
+      note: "吊销当前 AuthSession。若为 Android 会话，还会使对应工作区的直播场次失效（android_logout）。设备受众（live_device）不可调用此接口。" },
+    { m: "GET", p: "/me", a: "user", t: "当前用户",
+      s: "获取当前登录用户信息与能力清单。", r: "data: user_data + capabilities[]",
+      note: "返回 user_data（含 id、username、role、workspace_id、workspace_name、status、valid_until、created_at、last_activity_at）以及 capabilities 能力数组：管理员为 admin:users / admin:analytics / admin:operations；商户为 merchant:settings / merchant:reports，Android 追加 app:operate / app:install。前端据此控制菜单显隐。" },
+  ]},
+  { id: "admin-accounts", title: "平台管理 · 商户账户", desc: "管理员管理商户账户、有效期与操作审计。", endpoints: [
+    { m: "GET", p: "/admin/users", a: "admin", t: "商户账户列表",
+      s: "分页列出商户账户。",
+      q: [["q","string","否","按用户名/工作区名模糊搜索"],["status","string","否","active / expired / disabled / due_soon"],["expiry_from","date","否","有效期起"],["expiry_to","date","否","有效期止"],["user_id","string","否","精确用户 ID"],["limit","int","否","默认 40（1–100）"],["cursor","string","否","分页游标"]],
+      r: "data: { items: [user_data], next_cursor }",
+      e: "422 invalid_expiry_range；422 invalid_cursor",
+      note: "只返回 role=merchant 的账户，并关联其唯一“所有者工作区”与资格（Entitlement）。due_soon 状态表示未来 14 天内到期；该状态使用独立的游标前缀，与普通游标不可混用。" },
+    { m: "POST", p: "/admin/users", a: "admin", t: "创建商户账户",
+      s: "创建商户账户与工作区（幂等）。",
+      b: [["username","string","是","3–64 位，字母数字开头"],["workspace_name","string","是","1–100 字符"],["valid_until","date","是","YYYY-MM-DD，须晚于今天"]],
+      r: "201 · data: user_data + initial_password",
+      e: "409 username_taken；422 invalid_valid_until；422 invalid_username",
+      note: "在单个事务中创建用户、工作区、成员关系与资格记录，并生成一次性初始密码（仅在本次响应中返回，请提示用户保存）。开发模式开启 demo_grants 时会附带一个演示音色与演示房间授权。" },
+    { m: "GET", p: "/admin/users/{user_id}", a: "admin", t: "账户详情",
+      s: "查看单个商户账户。", r: "data: user_data + qualification_version",
+      e: "404 user_not_found",
+      note: "返回 user_data 外加 qualification_version（资格版本号），后者用于 PATCH 调整有效期时的乐观并发校验。" },
+    { m: "GET", p: "/admin/users/{user_id}/settings", a: "admin", t: "账户设置",
+      s: "查看商户工作区配置（响应头带 ETag）。",
+      r: "data: { default_room_id, voice_profile_id, reply_model_mode, agent_provider, agent_app_id, agent_fallback_mode, revision, updated_at }",
+      e: "404 settings_not_found",
+      note: "返回工作区设置快照，并在 ETag 头给出 \"live-settings-{revision}\"，可用于后续一致性写入。" },
+    { m: "PATCH", p: "/admin/users/{user_id}", a: "admin", t: "调整有效期",
+      s: "调整商户有效期（乐观并发）。",
+      b: [["valid_until","date","是","新的有效期"],["expected_qualification_version","int","否","期望的资格版本"],["expected_workspace_id","string","否","期望的工作区 ID"]],
+      r: "data: user_data + qualification_version",
+      e: "412 qualification_version_conflict；422 invalid_valid_until",
+      note: "缩短有效期会同步收紧会话与直播场次的租约（entitlement_shortened）；延长有效期仅作用于仍被旧资格封顶的活跃会话。若客户端未携带正确的 expected_qualification_version 会返回 412 并附当前值。" },
+    { m: "POST", p: "/admin/users/{user_id}/{action}", a: "admin", t: "账户动作",
+      s: "对账户执行 disable / reactivate / reset-password（幂等）。",
+      b: [["reason","string","是","操作原因，1–400 字符"]],
+      r: "data: user_data（reset-password 另含 initial_password）",
+      e: "409 entitlement_expired",
+      note: "action 取值：disable 停用、reactivate 恢复（须先保证有效期未过）、reset-password 重置密码（吊销全部会话并失效场次）。所有动作都会写入审计并记录操作原因。" },
+    { m: "GET", p: "/admin/users/{user_id}/audit", a: "admin", t: "操作审计",
+      s: "查看账户操作审计（分页）。",
+      q: [["limit","int","否","默认 40"],["cursor","string","否","分页游标"]],
+      r: "data: { items: [{id, actor, action, reason, changes, created_at, request_id}], next_cursor }",
+      note: "按时间倒序返回针对该账户的审计事件，actor 为执行者用户名，changes 为结构化变更内容。" },
+  ]},
+  { id: "admin-grants", title: "平台管理 · 房间授权", desc: "为商户批准房间授权（含播报/模型权限）。", endpoints: [
+    { m: "GET", p: "/admin/users/{user_id}/room-grants", a: "admin", t: "房间授权列表",
+      s: "列出商户房间授权。",
+      q: [["limit","int","否","默认 30"],["cursor","string","否","按 room_key 游标"],["room_key","string","否","精确房间键"]],
+      r: "data: { items: [grant_data], next_cursor }",
+      e: "404 user_not_found",
+      note: "grant_data 含 id、room_key、room_label、status（active/revoked/expired）、valid_until、revoked_at、allow_playback、allow_model 与 etag（用于编辑/撤销时的 If-Match）。仅返回抖音（douyin）平台的授权。" },
+    { m: "POST", p: "/admin/users/{user_id}/room-grants", a: "admin", t: "创建房间授权",
+      s: "为商户批准房间授权（幂等）。",
+      b: [["authorization_ref","string","是","上游授权引用 1–120"],["valid_until","string","是","YYYY-MM-DD"],["room_key","string","是","1–80"],["allow_playback","bool","否","允许送音，默认 false"],["allow_model","bool","否","允许模型回复，默认 false"]],
+      r: "201 · data: grant_data",
+      e: "404 user_not_found",
+      note: "authorization_ref 通常来自抖音授权流程的回执，用于溯源。allow_playback 决定助播模式能否送音；allow_model 决定能否使用模型生成回复。写操作会记入审计。" },
+    { m: "PATCH", p: "/admin/users/{user_id}/room-grants/{grant_id}", a: "admin", t: "更新房间授权",
+      s: "更新授权权限或有效期（需 If-Match）。",
+      b: [["authorization_ref","string","是","上游授权引用"],["valid_until","string","否","新有效期"],["allow_playback","bool","否",""],["allow_model","bool","否",""],["restore_revoked","bool","否","恢复已撤销授权"]],
+      r: "data: grant_data",
+      e: "428 if_match_required；412 room_grant_version_conflict",
+      note: "编辑/撤销前必须先 GET 读取 ETag 并通过 If-Match 回传，缺失返回 428、版本不符返回 412（并附当前最新值）。restore_revoked=true 可恢复此前被撤销的授权。" },
+    { m: "POST", p: "/admin/users/{user_id}/room-grants/{grant_id}/revoke", a: "admin", t: "撤销房间授权",
+      s: "撤销授权（需 If-Match）。",
+      b: [["authorization_ref","string","是","1–120"]],
+      r: "data: grant_data",
+      e: "428 if_match_required；412 room_grant_version_conflict",
+      note: "撤销后房间状态变为 revoked，商户端无法再以此房间开场。" },
+  ]},
+  { id: "admin-voices", title: "平台管理 · 音色与工作流", desc: "全局音色池、每商户音色分配、工作流管理。", endpoints: [
+    { m: "GET", p: "/admin/voices", a: "admin", t: "音色池列表",
+      s: "列出全局音色池。", r: "data: { items: [voice_data] }",
+      note: "voice_data 含 id、provider、provider_voice_id、label、model、enabled、revision。音色池是跨商户共享的音色资源。" },
+    { m: "POST", p: "/admin/voices", a: "admin", t: "创建音色",
+      s: "向音色池添加音色。",
+      b: [["provider","string","否","默认 minimax"],["provider_voice_id","string","是","1–100"],["label","string","是","1–100"],["model","string","否","≤80"]],
+      r: "201 · data: voice_data", e: "409 voice_taken",
+      note: "provider_voice_id 需全局唯一，重复会返回 409 voice_taken。创建后默认 enabled，需通过分配接口下发给商户。" },
+    { m: "PATCH", p: "/admin/voices/{voice_id}", a: "admin", t: "启停音色",
+      s: "启用或停用音色。", b: [["enabled","bool","是",""]], r: "data: voice_data", e: "404 voice_not_found",
+      note: "切换 enabled 会递增 availability_revision，该版本号参与音频缓存指纹，确保旧音频不会与新音色混淆。" },
+    { m: "GET", p: "/admin/users/{user_id}/voice-assignments", a: "admin", t: "读取音色分配",
+      s: "读取商户已分配的音色。", r: "data: { voice_ids: [] }",
+      note: "返回该商户工作区已分配的全局音色池 ID 列表（WorkspaceVoiceAssignment）。" },
+    { m: "PUT", p: "/admin/users/{user_id}/voice-assignments", a: "admin", t: "设置音色分配",
+      s: "整体替换商户音色分配。", b: [["voice_ids","string[]","是","音色池 ID 数组"]], r: "data: { voice_ids: [...] }",
+      note: "语义为“整体替换”：提交的列表即最终分配结果，多退少补。分配后商户可在 /voice-profiles 中看到这些音色。" },
+    { m: "GET", p: "/admin/users/{user_id}/voice-profiles", a: "admin", t: "商户音色档案",
+      s: "列出商户 per-workspace 音色档案。", q: [["cursor","string","否",""],["limit","int","否","默认 30"]],
+      note: "这是旧的 per-workspace 音色模型；当商户尚未分配全局音色池时，仍可维护这里的音色档案。" },
+    { m: "POST", p: "/admin/users/{user_id}/voice-profiles", a: "admin", t: "录入音色档案",
+      s: "为商户录入音色。",
+      b: [["provider_voice_id","string","是","1–100"],["label","string","是","1–100"],["provider","string","否","minimax | aliyun_cosyvoice"],["model","string","否","≤80"]],
+      r: "201", e: "404 user_not_found",
+      note: "provider 目前支持 minimax 与 aliyun_cosyvoice。录入后会写入审计（operator_provision_voice）。" },
+    { m: "PATCH", p: "/admin/users/{user_id}/voice-profiles/{voice_id}", a: "admin", t: "变更音色可用性",
+      s: "启用/停用商户音色（需 If-Match）。",
+      b: [["enabled","bool","是",""],["reason","string","是","1–250"]],
+      e: "428 if_match_required；412 voice_profile_version_conflict",
+      note: "停用默认音色会清空工作区的 voice_profile_id 并暂停依赖该音色的直播场次（VOICE_DISABLED），同时清除试听缓存。原因会写入审计。" },
+    { m: "GET", p: "/admin/workflows", a: "admin", t: "工作流列表",
+      s: "列出候选回复工作流。", r: "data: { items: [workflow_data] }",
+      note: "workflow_data 含 id、name、app_id、enabled、revision。工作流是全局的候选回复选择器。" },
+    { m: "POST", p: "/admin/workflows", a: "admin", t: "创建工作流",
+      s: "创建工作流。", b: [["name","string","是","1–100"],["app_id","string","是","1–100"]], r: "201", e: "409 workflow_app_id_taken",
+      note: "app_id 需全局唯一。创建后可绑定到具体商户工作区。" },
+    { m: "PATCH", p: "/admin/workflows/{workflow_id}", a: "admin", t: "启停工作流",
+      s: "启用或停用工作流。", b: [["enabled","bool","是",""]], r: "data: workflow_data", e: "404 workflow_not_found",
+      note: "停用的工作流不能再被绑定（绑定时会校验 enabled）。" },
+    { m: "GET", p: "/admin/users/{user_id}/workflow", a: "admin", t: "读取绑定工作流",
+      s: "读取商户当前绑定工作流。", r: "data: workflow_data 或 null",
+      note: "未绑定时返回 data=null。" },
+    { m: "PUT", p: "/admin/users/{user_id}/workflow", a: "admin", t: "设置绑定工作流",
+      s: "绑定或解绑工作流。", b: [["workflow_id","string|null","是","工作流 ID 或 null 解绑"]], r: "data: null", e: "422 workflow_unavailable",
+      note: "绑定前会校验工作流存在且 enabled，否则返回 422。传 null 会删除绑定。" },
+  ]},
+  { id: "admin-usage", title: "平台管理 · 供应商额度", desc: "MiniMax / DeepSeek 每日调用额度。", endpoints: [
+    { m: "GET", p: "/provider-usage", a: "merchant", t: "我的额度",
+      s: "商户读取自身供应商额度。",
+      r: "data: { workspace_id, business_day, as_of, reset_at, minimax:{used,limit}, deepseek:{used,limit}, revision }",
+      note: "business_day 按上海时区（Asia/Shanghai）计算；reset_at 为次日零点。limit 为 null 表示不限量。" },
+    { m: "GET", p: "/admin/users/{user_id}/provider-usage", a: "admin", t: "读取商户额度",
+      s: "管理员读取商户额度（ETag）。", r: "data: 额度视图 + 响应头 ETag",
+      note: "响应头 ETag 形如 \"provider-limits-{workspace_id}-{revision}\"，用于 PATCH 时的一致性校验。" },
+    { m: "PATCH", p: "/admin/users/{user_id}/provider-usage", a: "admin", t: "设置额度",
+      s: "设置商户供应商额度（需 If-Match）。",
+      b: [["minimax_limit","int|null","否","0 至 2147483647"],["deepseek_limit","int|null","否","0 至 2147483647"]],
+      e: "428 if_match_required；412 provider_limits_version_conflict",
+      note: "每次调用 TTS/模型前都会“预占”一次额度（reserve_provider_call）；额度耗尽返回 429 tts_quota_exhausted。修改额度会写入审计。" },
+  ]},
+  { id: "admin-ops", title: "平台管理 · 运营总览", desc: "实时运营与告警快照。", endpoints: [
+    { m: "GET", p: "/admin/operations", a: "admin", t: "运营总览",
+      s: "获取运营实时总览与告警。",
+      q: [["limit","int","否","场次快照数量，默认 30（1–100）"]],
+      r: "data: { as_of, source_mode, workers[], summary, sessions[], alerts[], alert_limits, notification_delivery, renewal_reminders }",
+      note: "一次性返回：评论源模式（fixture/configured/disabled）、worker 健康快照、汇总指标（活跃场次/在线设备/排队数/各故障计数）、场次快照、告警（故障分组 + 队列积压 + 延迟超标 + 租约抖动）、通知投递状态与续费提醒。用于运营大屏。" },
+  ]},
+  { id: "merchant-rooms", title: "商户 · 房间与设置", desc: "直播间绑定与工作区配置。", endpoints: [
+    { m: "GET", p: "/rooms", a: "merchant", t: "房间列表",
+      s: "列出本工作区房间。", q: [["limit","int","否","默认 100"],["cursor","string","否","房间 ID 游标"]], r: "data: { items:[room_data], next_cursor }",
+      note: "room_data 含 id、room_key、label、authorized（是否有效授权）、allow_playback、authorization_window（授权时间窗口，含起止与剩余）。" },
+    { m: "GET", p: "/rooms/eligible", a: "merchant", t: "可绑定房间",
+      s: "已授权但尚未绑定的抖音房间键。", q: [["limit","int","否","默认 50"],["cursor","string","否","room_key 游标"]], r: "data: { items:[{room_key, allow_playback, valid_until}], next_cursor }",
+      note: "返回管理员已批准、当前有效、但工作区尚未创建 Room 记录的抖音房间键，用于引导商户把授权房间绑定进来。" },
+    { m: "POST", p: "/rooms", a: "merchant", t: "添加房间",
+      s: "绑定一个已授权房间（幂等）。",
+      b: [["room_key","string","是","A-Za-z0-9_.-"],["label","string","是","1–100"],["authorization_ref","string","否","授权引用"],["prefer_as_default","bool","否","设为默认房间"]],
+      r: "201 · data: room_data",
+      e: "403 room_authorization_required；409 room_already_added",
+      note: "绑定前校验房间存在有效授权（可携带 authorization_ref 精确匹配授权记录）；prefer_as_default=true 且当前无默认房间时，会自动设为默认房间。" },
+    { m: "GET", p: "/voice-profiles", a: "merchant", t: "可用音色",
+      s: "列出工作区可用音色。", r: "data: { items: [{id,label,provider,provider_voice_id,model}], next_cursor: null }",
+      note: "优先返回已分配的全局音色池音色；未分配时回退到旧的 per-workspace 音色档案。用于设置默认音色。" },
+    { m: "GET", p: "/settings", a: "merchant", t: "工作区设置",
+      s: "读取工作区配置（ETag）。", r: "data: { default_room_id, voice_profile_id, reply_model_mode, agent_provider, agent_app_id, agent_fallback_mode, bound_workflow, revision, updated_at }",
+      note: "额外返回 bound_workflow（当前绑定的工作流 id/name/app_id）。响应头 ETag 用于 PATCH 一致性。" },
+    { m: "PATCH", p: "/settings", a: "merchant", t: "更新设置",
+      s: "更新工作区配置（需 If-Match）。",
+      b: [["default_room_id","string|null","否","默认房间"],["voice_profile_id","string|null","否","默认音色"],["reply_model_mode","string","否","off / observe / assist"]],
+      r: "data: 更新后的设置",
+      e: "412 settings_version_conflict；422 voice_unavailable；422 empty_update",
+      note: "reply_model_mode 控制模型回复策略：off 关闭、observe 观察、assist 辅助；切换该字段会递增 reply_model_epoch。设置默认音色前会校验音色存在且启用。" },
+  ]},
+  { id: "merchant-faq", title: "商户 · 常见问题 FAQ", desc: "问答库的草稿/发布生命周期。", endpoints: [
+    { m: "GET", p: "/faq", a: "merchant", t: "FAQ 列表",
+      s: "列出 FAQ。", q: [["room_id","string","否","按房间过滤"],["limit","int","否","默认 100"],["cursor","string","否",""]], r: "data: { items:[faq_data], next_cursor }",
+      note: "faq_data 含 id、room_id、question、answer、draft_revision、published_revision、published_at、updated_at。草稿与已发布版本分开管理。" },
+    { m: "POST", p: "/faq", a: "merchant", t: "新增 FAQ",
+      s: "新增 FAQ（幂等）。",
+      b: [["room_id","string","是","1–36"],["question","string","是","1–200"],["answer","string","是","1–1000"]],
+      r: "201 · data: faq_data", e: "403 room_authorization_required",
+      note: "房间须有有效授权。新 FAQ 处于草稿态，需 publish 后才进入直播回复匹配。" },
+    { m: "GET", p: "/faq/{faq_id}", a: "merchant", t: "FAQ 详情",
+      s: "查看单条 FAQ（ETag）。", r: "data: faq_data",
+      note: "响应头 ETag 形如 \"faq-draft-{draft}-pub-{published}-epoch-{epoch}\"，编辑/发布/下架均需回传 If-Match。" },
+    { m: "PATCH", p: "/faq/{faq_id}", a: "merchant", t: "编辑 FAQ",
+      s: "编辑 FAQ（需 If-Match）。", b: [["question","string","否",""],["answer","string","否",""]], r: "data: faq_data", e: "412 faq_version_conflict；422 invalid_faq_update",
+      note: "只允许提交非空字段；修改后 draft_revision 递增，需重新发布才会影响线上回复。" },
+    { m: "POST", p: "/faq/{faq_id}/publish", a: "merchant", t: "发布 FAQ",
+      s: "发布 FAQ（需 If-Match）。", r: "data: faq_data",
+      note: "发布会生成对应的 FaqVersion 快照、清除旧的音频缓存（因内容变化需重新合成），并置 published_revision=draft_revision。" },
+    { m: "POST", p: "/faq/{faq_id}/withdraw", a: "merchant", t: "下架 FAQ",
+      s: "下架 FAQ（需 If-Match）。", r: "data: faq_data",
+      note: "下架会清空 published_revision 与 published_at、清除音频缓存并递增 publication_epoch，直播端将不再匹配此问答。" },
+  ]},
+  { id: "merchant-products", title: "商户 · 商品知识 Products", desc: "商品事实的草稿/发布生命周期。", endpoints: [
+    { m: "GET", p: "/products", a: "merchant", t: "商品知识列表",
+      s: "列出商品知识。", q: [["room_id","string","否",""],["limit","int","否","默认 50"],["cursor","string","否",""]], r: "data: { items:[fact_data], next_cursor }",
+      note: "fact_data 含 id、room_id、product、fact、expires_at、draft_revision、published_revision、published_at、published_expires_at、updated_at。" },
+    { m: "POST", p: "/products", a: "merchant", t: "新增商品知识",
+      s: "新增商品事实（幂等）。",
+      b: [["room_id","string","是",""],["product","string","是","1–80"],["fact","string","是","1–200"],["expires_at","datetime","否","ISO8601 含时区"]],
+      r: "201 · data: fact_data", e: "403 room_authorization_required",
+      note: "expires_at 为可选的过期时间（含时区）。商品知识发布后会驱动讲解话术与 FAQ 的刷新（refresh_narration_lines / refresh_faq）。" },
+    { m: "GET", p: "/products/{fact_id}", a: "merchant", t: "商品知识详情",
+      s: "查看单条。", r: "data: fact_data",
+      note: "响应头 ETag 形如 \"knowledge-{id}-{representation_revision}\"。" },
+    { m: "PATCH", p: "/products/{fact_id}", a: "merchant", t: "编辑商品知识",
+      s: "编辑（需 If-Match）。", b: [["product","string","否",""],["fact","string","否",""],["expires_at","datetime","否","可置空清除"]], e: "412 knowledge_version_conflict；422 invalid_knowledge_update",
+      note: "expires_at 允许显式置 null 以清除过期时间；其余字段为 null 视为无效。" },
+    { m: "POST", p: "/products/{fact_id}/publish", a: "merchant", t: "发布商品知识",
+      s: "发布（需 If-Match）。", e: "422 knowledge_expired",
+      note: "若 expires_at 已过期会拒绝发布（knowledge_expired）。发布会生成 ProductFactVersion 快照并触发话术与 FAQ 刷新。" },
+    { m: "POST", p: "/products/{fact_id}/withdraw", a: "merchant", t: "下架商品知识",
+      s: "下架（需 If-Match）。", r: "data: fact_data",
+      note: "下架后直播端不再使用该商品事实生成回复。" },
+  ]},
+  { id: "merchant-narration", title: "商户 · 讲解话术 Narration", desc: "连续讲解脚本的草稿/发布生命周期。", endpoints: [
+    { m: "GET", p: "/narration", a: "merchant", t: "话术列表",
+      s: "列出讲解话术。", q: [["room_id","string","否",""],["limit","int","否","默认 50"],["cursor","string","否",""]], r: "data: { items:[script_data], next_cursor }",
+      note: "script_data 含 id、room_id、label、lines、interval_seconds、playback_window、草稿/发布版本信息与时间戳。" },
+    { m: "POST", p: "/narration", a: "merchant", t: "创建话术",
+      s: "创建话术（每房间唯一，幂等）。",
+      b: [["room_id","string","是",""],["label","string","是","1–80"],["lines","string[]","是","1–30 句，每句 1–28 字"],["interval_seconds","int","是","0–3600"],["playback_window","object","否","{start,end}，HH:MM"]],
+      r: "201 · data: script_data", e: "409 narration_already_exists",
+      note: "一个房间只能有一条话术脚本。playback_window 为每日允许播报的起止时间（start≠end）。interval_seconds 为句间间隔。" },
+    { m: "GET", p: "/narration/{script_id}", a: "merchant", t: "话术详情",
+      s: "查看单条。", r: "data: script_data",
+      note: "响应头 ETag 形如 \"narration-{id}-{representation_revision}\"。" },
+    { m: "PATCH", p: "/narration/{script_id}", a: "merchant", t: "编辑话术",
+      s: "编辑（需 If-Match）。", b: [["label","string","否",""],["lines","string[]","否",""],["interval_seconds","int","否",""],["playback_window","object","否",""]], e: "412 narration_version_conflict；422 invalid_narration_update",
+      note: "可部分更新；playback_window 允许为 null 清除（其余字段为 null 视为无效）。" },
+    { m: "POST", p: "/narration/{script_id}/publish", a: "merchant", t: "发布话术",
+      s: "发布（需 If-Match）。", r: "data: script_data",
+      note: "发布生成 NarrationVersion 快照并清除旧音频缓存，直播端随之启用/更新连续讲解。" },
+    { m: "POST", p: "/narration/{script_id}/withdraw", a: "merchant", t: "下架话术",
+      s: "下架（需 If-Match）。", r: "data: script_data",
+      note: "下架后房间不再有已发布话术，直播端连续讲解不可用。" },
+  ]},
+  { id: "merchant-extras", title: "商户 · 兜底/试听/音频/回复", desc: "兜底回复、音色试听、音频准备与回复试算。", endpoints: [
+    { m: "GET", p: "/fallback", a: "merchant", t: "读取兜底回复",
+      s: "读取工作区兜底回复。", r: "data: { text, published, revision }",
+      note: "兜底回复在无匹配问答、模型弃权等场景下播放。published 控制是否启用。" },
+    { m: "PUT", p: "/fallback", a: "merchant", t: "设置兜底回复",
+      s: "设置兜底回复。", b: [["text","string","是","≤200"],["publish","bool","否","是否发布"]], r: "data: { text, published, revision }",
+      note: "PUT 语义为整体覆盖；已存在时递增 revision。" },
+    { m: "POST", p: "/voice-profiles/{voice_id}/preview", a: "merchant", t: "音色试听",
+      s: "合成一句固定试听语音（仅接受空请求体）。",
+      r: "data: { voice_profile_id, format, source, duration_ms, sha256, wav_base64 }",
+      e: "429 voice_preview_cooldown；429 tts_quota_exhausted；503 voice_preview_unconfigured",
+      note: "试听文本固定为“你好，这是一段直播助手音色试听。”。返回 base64 编码的 WAV。有 15 秒冷却与每日额度限制；结果会按缓存指纹复用，命中缓存则不消耗额度。" },
+    { m: "GET", p: "/rooms/{room_id}/audio-readiness", a: "merchant", t: "音频就绪度",
+      s: "读取房间音频缓存就绪度。",
+      r: "data: { room_id, as_of, status, voice_label, voice_provider, voice_model, faq:{published,prepared}, narration:{...}, preparation }",
+      note: "status 取值：playback_not_authorized / voice_unavailable / voice_provider_unavailable / available。faq 与 narration 的 prepared/published 分别表示“已发布数量”与“已合成缓存数量”，用于判断是否需提前准备音频。" },
+    { m: "POST", p: "/rooms/{room_id}/audio-preparation", a: "merchant(web)", t: "准备音频",
+      s: "显式准备一批音频缓存（Web 商户端）。",
+      b: [["kind","string","是","faq | narration"],["settings_revision","int","是","工作区设置版本"]],
+      r: "200（完成）或 202（开始处理）",
+      e: "409 audio_preparation_scope_changed；429 audio_preparation_busy / cooldown；503 voice_provider_unavailable",
+      note: "逐条合成未缓存音频（每批最多 3 条）。若配置在过程中变更（settings_revision 不符）会中止并返回 409；存在处理中的批次返回 429 busy，刚完成则进入 15 秒冷却。" },
+    { m: "POST", p: "/rooms/{room_id}/reply-preview", a: "merchant", t: "回复试算",
+      s: "试算一条评论文本在当前规则下的回复。",
+      b: [["text","string","是","1–400"]],
+      r: "data: { room_id, as_of, allow_playback, rule:{action,reason_code,answer,evidence,expires_at}, model:{mode,status,candidate_topics} }",
+      note: "不产生真实直播决策，仅预览。rule.action 可为 speak/fallback/ignore；model.status 表示模型回复的可用性（disabled/forbidden/eligible/no_candidate 等）。用于商户调试回复规则。" },
+    { m: "POST", p: "/rooms/{room_id}/reply-evaluation", a: "merchant", t: "回复评测",
+      s: "批量评测回复规则是否符合预期。",
+      b: [["cases","object[]","是","1–20 条，每条含 text 与 expect(kind)"]],
+      r: "data: { room_id, summary:{total,passed,by_kind}, results:[{index,passed,...}] }",
+      note: "expect.kind 取值：answer（期望精确答案）、fallback（期望兜底）、ignore（期望忽略）、candidate（期望模型候选主题）。results 逐条给出 passed 与试算详情，summary 按 kind 汇总通过率。" },
+  ]},
+  { id: "merchant-installs", title: "商户 · 安装实例", desc: "Android 安装实例注册、令牌与停用。", endpoints: [
+    { m: "GET", p: "/app/installations", a: "merchant", t: "安装实例列表",
+      s: "列出安装实例。", q: [["limit","int","否","默认 25"],["cursor","string","否",""]], r: "data: { items:[{id,label,created_at,revoked_at,status,usb_ready}], next_cursor, as_of }",
+      note: "status 取值 offline / online / revoked；usb_ready 依赖设备最近心跳信号（DeviceSignal）。" },
+    { m: "POST", p: "/app/installations", a: "android", t: "注册安装实例",
+      s: "注册安装实例（幂等）。",
+      b: [["installation_id","string","是","A-Za-z0-9_.-"],["label","string","是","1–120"]],
+      r: "200/201 · data: installation_data", e: "403 installation_revoked",
+      note: "同一 installation_id 重复注册返回 200（幂等），首次为 201。已停用实例会返回 403。" },
+    { m: "POST", p: "/app/installations/{installation_id}/token", a: "android", t: "换取设备令牌",
+      s: "为安装实例签发独立设备令牌。",
+      r: "data: { device_token, expires_in }", e: "403 installation_revoked；404 installation_not_found",
+      note: "device_token 是受众为 live_device 的 JWT，供设备 WebSocket 通道与音频下载使用，有效期默认 600 秒。" },
+    { m: "POST", p: "/app/installations/{installation_id}/revoke", a: "merchant", t: "停用安装实例",
+      s: "停用安装实例（幂等）。", b: [["reason","string","是","1–400"]], r: "data: installation_data",
+      note: "停用会递增 credential_version、吊销相关设备令牌并使对应场次失效（installation_revoked）。原因写入审计。" },
+  ]},
+  { id: "runtime-sessions", title: "Android 运行态 · 场次", desc: "场次创建、控制、转移与联调。", endpoints: [
+    { m: "POST", p: "/app/sessions", a: "android", t: "创建场次",
+      s: "创建直播场次（幂等，需 Idempotency-Key）。",
+      b: [["room_id","string","是","房间 ID"],["device_id","string","是","安装实例 ID"],["mode","string","否","shadow | attended（默认 shadow）"],["narration_enabled","bool","否","默认 false"]],
+      r: "201 · data: session_view",
+      e: "403 room_authorization_required；404 room_or_device_not_found；403 installation_revoked",
+      note: "mode=shadow 为影子模式（只观察不送音）；attended 为助播模式（需房间 allow_playback 授权）。narration_enabled 仅在 attended 且房间有已发布话术时可用。" },
+    { m: "GET", p: "/app/sessions/current", a: "android", t: "当前场次",
+      s: "获取设备当前占用的场次。", q: [["device_id","string","是","安装实例 ID"]], r: "data: session_view + playback 或 null",
+      note: "只返回占用中（starting/active/paused/stopping）的场次；读取时会顺带清理已过期租约。无占用返回 data=null。" },
+    { m: "GET", p: "/app/sessions/transferable", a: "android", t: "可转移场次",
+      s: "列出可转移到场次。", q: [["device_id","string","是",""],["limit","int","否","默认 30"]], r: "data: { items:[session_view] }",
+      note: "返回同一商户、其它设备上、处于 active/paused、已开播且房间允许送音的场次，供设备间接管。" },
+    { m: "GET", p: "/app/sessions/{session_id}", a: "android", t: "场次详情",
+      s: "查看场次详情。", r: "data: session_view + playback",
+      note: "playback 为当前播放快照（当前任务、队列、播报进度等）。" },
+    { m: "GET", p: "/app/sessions/{session_id}/comments", a: "android", t: "场次评论",
+      s: "查看场次评论列表。", q: [["limit","int","否","默认 30"]], r: "data: { items:[{id,text,source_at,received_at,decision,action,reason_code,evidence}] }",
+      note: "按接收时间倒序返回评论文本、决策与回复动作，排除讲解来源（narration）的事件。" },
+    { m: "POST", p: "/app/sessions/{session_id}/device-transfer", a: "android", t: "转移设备",
+      s: "将场次转移到备用设备（幂等）。",
+      b: [["device_id","string","是","目标设备"],["expected_generation","int","是","期望代次"]],
+      e: "409 generation_conflict；409 transfer_not_available；409 device_route_unavailable；409 device_busy",
+      note: "要求目标设备已连接且 USB 音频路由就绪、且当前无占用场次。转移会暂停原设备并设置 transfer_ready_at 保护窗口。" },
+    { m: "POST", p: "/app/sessions/{session_id}/controls", a: "android", t: "场次控制",
+      s: "发送场次控制指令（幂等）。",
+      b: [["action","string","是","start/pause/resume/takeover/stop/narration_on/narration_off"],["expected_generation","int","是","期望代次"],["reason","string","否","≤200"]],
+      r: "200 或 202",
+      e: "409 generation_conflict；409 session_state_conflict；409 voice_unavailable；409 device_route_unavailable；409 comment_source_unavailable",
+      note: "action 与状态机的映射：start 由 ready→starting、resume 由 paused→starting、pause/takeover→paused、stop→stopping/ended、narration_on/off 切换连续讲解。start/stop 返回 202。所有状态切换都会校验 expected_generation 防并发。" },
+    { m: "POST", p: "/app/sessions/{session_id}/fixture-comments", a: "android", t: "联调注入评论",
+      s: "向 fixture 场次注入评论（仅联调）。",
+      b: [["text","string","是","1–400"]],
+      r: "data: { event_id, decision, task_id? }", e: "404 fixture_unavailable",
+      note: "仅当运行源为 fixture（开发模式 fixture_source）时可用，用于本地联调评论→回复→播放链路。" },
+  ]},
+  { id: "runtime-readiness", title: "Android 运行态 · 就绪与诊断", desc: "开场前检查、评论源探活、场次诊断。", endpoints: [
+    { m: "GET", p: "/app/rooms/{room_id}/start-readiness", a: "android", t: "开场前检查",
+      s: "开场前完整性检查。",
+      q: [["mode","string","是","shadow | attended"],["device_id","string","否",""],["narration_enabled","bool","否",""],["planned_minutes","int","否","计划时长"],["session_id","string","否","复用场次校验"]],
+      r: "data: { room_id, mode, as_of, checks:{room_authorization,source,timestamp,worker,tts,voice,device,narration,occupancy}, authorization_window, plan? }",
+      note: "一次性返回房间授权、评论源、时间戳核对、worker 在线、TTS 配置、音色、设备 USB 路由、话术与占用情况等检查结果，避免开场后才发现前置条件不满足。" },
+    { m: "GET", p: "/rooms/{room_id}/authorization-plan", a: "merchant", t: "授权时间窗口规划",
+      s: "计算授权时间窗口规划。", q: [["mode","string","是","shadow | attended"],["planned_minutes","int","是","计划时长（1–MAX）"]], r: "data: { room_id, mode, as_of, authorization_window, plan }",
+      note: "根据账户有效期与房间授权有效期，计算在计划时长内是否有足够授权覆盖，返回计划起止时间。" },
+    { m: "POST", p: "/rooms/{room_id}/source-check", a: "merchant", t: "评论源检查",
+      s: "探活抖音评论源（空请求体）。",
+      r: "200 或 204（客户端断开）",
+      e: "429 room_source_check_limited；403 room_authorization_required",
+      note: "实际建立到抖音评论源的临时订阅并观察约 10 秒，验证能否收到可核对的实时评论。同一房间有 15 秒冷却、全局最多 2 个并发检查。" },
+    { m: "GET", p: "/app/sessions/{session_id}/diagnostics", a: "android", t: "场次诊断",
+      s: "读取场次流水线诊断快照。",
+      r: "data: { as_of, source_state, device_state, usb_ready, last_device_at, last_comment_at, last_receipt_at, playback, reply_latency, comment_outcomes, traces[] }",
+      note: "返回设备状态、播放快照、回复延迟统计、评论结果统计与最近 5 条评论→播放的完整时间线（traces），用于排查播报延迟或失败。" },
+  ]},
+  { id: "device", title: "设备通道 Device", desc: "音频下载与设备长连接。", endpoints: [
+    { m: "GET", p: "/devices/media/{media_id}", a: "device", t: "音频下载",
+      s: "下载待播放音频。", q: [["task_id","string","是","须等于 media_id"]], r: "audio/wav", e: "404 media_not_available",
+      note: "校验任务代次、送达设备、任务状态（dispatched/accepted/playing）、租约与内容哈希后才返回音频，防止越权或过期音频被播放。" },
+    { m: "WS", p: "/devices/stream", a: "device", t: "设备长连接",
+      s: "设备 WebSocket：心跳、租约、播放指令与回执。",
+      r: "帧类型：sync / cancel / lease / heartbeat_ack / play / renewed",
+      note: "需 Bearer device_token；首帧必须为 hello（含 usb_ready）。设备可上报 hello/heartbeat/route_status/playback_ack/stop_ack/renew。服务端按心跳续租约、下发 play 帧（含 media_id 供音频下载）。" },
+  ]},
+  { id: "reports", title: "数据报表", desc: "商户与管理端的看板、场次、异常与听感。", endpoints: [
+    { m: "GET", p: "/reports/dashboard", a: "merchant", t: "综合看板",
+      s: "商户综合数据看板。", q: [["range_days","int","否","7 或 30，默认 7"],["room_id","string","否",""],["source","string","否","douyinlive | fixture"],["cursor","string","否","签名游标"],["limit","int","否","默认 50"]],
+      r: "data: { as_of, window_start, window_end, sessions, summary, trends, exceptions, playback_latency, comment_outcomes }",
+      note: "一次返回汇总（活跃用户/场次/回复/事件/在线设备）、场次分页、趋势、异常、播报延迟与评论结果统计。cursor 为签名 JWT，仅适用于同一筛选范围。" },
+    { m: "GET", p: "/admin/analytics/dashboard", a: "admin", t: "管理看板",
+      s: "管理端综合看板（可跨商户）。", q: [["range_days","int","否",""],["user_id","string","否","指定商户"],["source","string","否",""],["overview","bool","否","仅概览"],["cursor","string","否",""],["limit","int","否",""]],
+      r: "同商户看板，summary 另含 account_status（活跃/将到期/已过期/停用账户计数）",
+      note: "不传 user_id 时汇总全部商户；传 user_id 时聚焦该商户。summary.account_status 便于管理员掌握账户健康度。" },
+    { m: "GET", p: "/reports/diagnostic-sessions", a: "merchant", t: "诊断场次",
+      s: "列出诊断场次。", q: [["range_days","int","否",""],["room_id","string","否",""],["source","string","否",""],["cursor","string","否",""],["limit","int","否","50"]],
+      r: "data: { as_of, window_start, window_end, items:[{id,workspace_name,room_label,mode,source,status,status_reason_code,created_at,started_at,ended_at,comment_count,last_comment_at}], next_cursor }",
+      note: "只返回“非正常结束”的诊断场次（排除 status=ready，或 attended 但未真正开播的草稿场次），用于排查开场失败。" },
+    { m: "GET", p: "/admin/analytics/diagnostic-sessions", a: "admin", t: "诊断场次（管理）",
+      s: "管理端诊断场次。", q: [["user_id","string","否",""],["source","string","否",""],["cursor","string","否",""],["limit","int","否",""]], r: "同商户诊断场次",
+      note: "可跨商户查看诊断场次。" },
+    { m: "GET", p: "/reports/exception-events", a: "merchant", t: "异常事件",
+      s: "查看异常事件明细。", q: [["code","string","是","异常码"],["snapshot","string","是","异常快照签名"],["range_days","int","否",""],["room_id","string","否",""],["source","string","否",""],["cursor","string","否",""],["limit","int","否","20"]],
+      r: "data: { as_of, window_start, window_end, code, items:[{id,session_id,code,occurred_at,room_label,workspace_name,source}], next_cursor }",
+      note: "snapshot 来自看板 exceptions.snapshot，用于固定“异常统计所基于的时间快照”，保证明细与统计一致。" },
+    { m: "GET", p: "/admin/analytics/exception-events", a: "admin", t: "异常事件（管理）",
+      s: "管理端异常事件。", q: [["code","string","是",""],["snapshot","string","是",""],["user_id","string","否",""],["source","string","否",""],["cursor","string","否",""],["limit","int","否","20"]], r: "同商户异常事件",
+      note: "可跨商户查看异常事件明细。" },
+    { m: "GET", p: "/reports/device-status", a: "merchant", t: "设备状态",
+      s: "查看设备在线状态。", r: "data: { online_devices, usb_ready_devices, latest_online_at, as_of }",
+      note: "统计当前在线设备数与 USB 音频就绪设备数，基于设备最近心跳（fresh 信号）。" },
+    { m: "GET", p: "/reports/{report}", a: "merchant", t: "分类报表",
+      s: "分类报表 summary / trends / sessions / exceptions / playback-latency。", q: [["range_days","int","否","7|30"],["room_id","string","否",""],["source","string","否",""],["cursor","string","否",""],["limit","int","否","50"]],
+      r: "summary→汇总；trends→逐日趋势；sessions→场次分页；exceptions→异常计数；playback-latency→播报延迟",
+      e: "422 invalid_report_days",
+      note: "report 为路径枚举，只接受上述五种。sessions 支持 cursor 分页；playback-latency 返回各百分位播报延迟。" },
+    { m: "GET", p: "/admin/analytics/{report}", a: "admin", t: "分类报表（管理）",
+      s: "管理端分类报表。", q: [["range_days","int","否",""],["user_id","string","否",""],["source","string","否",""],["cursor","string","否",""],["limit","int","否",""]], r: "同商户分类报表（summary 另含 account_status）",
+      note: "可跨商户查看；sessions 报表会附带商户用户名（merchant_username）。" },
+    { m: "GET", p: "/reports/sessions/{session_id}", a: "merchant", t: "场次详情",
+      s: "查看场次详情。", r: "data: 场次详情 + pipeline + device_transfers + incidents + comment_decisions",
+      note: "返回场次视图、流水线快照、设备转移记录、事件列表与最近评论决策。仅能访问本工作区场次。" },
+    { m: "GET", p: "/reports/sessions/{session_id}/comment-review", a: "merchant", t: "兜底评论复核",
+      s: "复核落入兜底的评论。", q: [["cursor","string","否",""],["limit","int","否","20（1–50）"]], r: "data: { session_id, room_id, items:[{id,text,received_at,reason_code}], next_cursor }",
+      note: "只返回 reply_action=fallback 且 reason_code 为 no_match / model_abstained 的评论，便于商户补充 FAQ 或知识。" },
+    { m: "GET", p: "/admin/analytics/sessions/{session_id}", a: "admin", t: "场次详情（管理）",
+      s: "管理端场次详情。", r: "data: 场次详情（跨商户）",
+      note: "不限定工作区，可查看任意场次，并附带商户用户名信息。" },
+    { m: "GET", p: "/reports/sessions/{session_id}/tasks/{task_id}/evidence", a: "merchant", t: "任务证据链",
+      s: "查看播放任务的完整证据链。", r: "data: { schema_version, as_of, scene{}, task{}, trigger{}, device{}, listener{} }",
+      note: "返回从评论触发→排队→合成→派发→设备接受/播放/完成→观众听感的全链路时间戳与延迟，用于审计与故障定位。" },
+    { m: "GET", p: "/admin/analytics/sessions/{session_id}/tasks/{task_id}/evidence", a: "admin", t: "任务证据链（管理）",
+      s: "管理端任务证据链。", r: "同商户任务证据链",
+      note: "可跨商户查看任务证据链。" },
+    { m: "GET", p: "/reports/sessions/{session_id}/listener-checks", a: "merchant", t: "观众听感",
+      s: "查看观众听感检查。", q: [["task_id","string","否",""],["limit","int","否","20"]], r: "data: { session_id, source, as_of, items:[{task_id,kind,status,dispatched_at,device_completed_at,device_terminal_receipt,check_count,latest_check}] }",
+      note: "列出已派发任务及其设备回执与观众听感登记（含设备标签与备注，仅商户可见）。" },
+    { m: "GET", p: "/admin/analytics/sessions/{session_id}/listener-checks", a: "admin", t: "观众听感（管理）",
+      s: "管理端观众听感。", r: "同商户观众听感（不含私有备注）",
+      note: "管理端不含 device_label/note 等私有字段。" },
+    { m: "POST", p: "/reports/sessions/{session_id}/listener-checks", a: "merchant", t: "登记听感",
+      s: "登记观众听感（幂等）。",
+      b: [["task_id","string","是",""],["result","string","是","audible | partial | not_audible"],["observed_at","datetime","否","RFC3339 含时区"],["delay_ms","int","否","起播延迟毫秒"],["device_label","string","否","≤64"],["note","string","否","≤240"]],
+      r: "201 · data: { task_id, result, delay_ms, observed_at, recorded_at }", e: "409 task_not_dispatched；422 invalid_observed_at",
+      note: "仅已派发任务可登记；not_audible 时不能带 delay_ms；observed_at 不能晚于登记时间。用于人工复核播报是否可听。" },
+  ]},
+  { id: "realtime", title: "实时事件", desc: "SSE 仪表盘失效事件。", endpoints: [
+    { m: "GET", p: "/events", a: "web", t: "仪表盘事件流",
+      s: "SSE 流：首次 snapshot，之后变化时 update，15s 无变化 keep-alive。", r: "text/event-stream",
+      note: "仅推送 operations / analytics / users 三个主题的“签名”变化（计数与时间戳），不包含评论文本、答案、令牌或供应商凭据。前端收到 update 后按主题刷新对应面板。" },
+  ]},
+];
+
+const AUTH_LABEL = {
+  admin: "platform_admin · live_web",
+  merchant: "merchant · web/android",
+  "merchant(web)": "merchant · live_web",
+  android: "merchant · live_android",
+  device: "live_device",
+  user: "用户会话（web/android）",
+  web: "live_web（admin/merchant）",
+};
+
+function esc(s){ return String(s==null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+
+function renderEndpoint(e){
+  const meth = (e.m||"GET").toLowerCase();
+  const full = e.full ? e.full : PREFIX + e.p;
+  const pfx = e.full ? "" : PREFIX;
+  const searchText = ((e.m||"")+" "+e.p+" "+e.t+" "+(e.s||"")+" "+(e.note||"")+" "+(AUTH_LABEL[e.a]||"public")).toLowerCase();
+  let html = `<div class="endpoint" data-search="${esc(searchText)}">`;
+  html += `<div class="ep-head"><span class="method ${meth}">${e.m}</span><span class="ep-path"><span class="pfx">${pfx}</span>${esc(e.p)}</span><span class="ep-title">${esc(e.t||"")}</span><span class="ep-toggle">▾</span></div>`;
+  html += `<div class="ep-body" style="display:none">`;
+  html += `<div class="ep-summary">${esc(e.s||"")}</div>`;
+  if (e.a) {
+    html += `<span class="auth-tag">鉴权：${esc(AUTH_LABEL[e.a]||e.a)}</span>`;
+  } else if (e.pub) {
+    html += `<span class="auth-tag public">无需认证</span>`;
+  }
+  if (e.note) html += `<div class="note"><b>备注：</b>${esc(e.note)}</div>`;
+  if (e.q && e.q.length){
+    html += `<div class="kv"><h4>查询参数</h4><table><thead><tr><th>参数</th><th>类型</th><th>必填</th><th>说明</th></tr></thead><tbody>`;
+    e.q.forEach(r=>{ html += `<tr><td><code>${esc(r[0])}</code></td><td class="ty">${esc(r[1]||"")}</td><td>${esc(r[2]||"")}</td><td>${esc(r[3]||"")}</td></tr>`; });
+    html += `</tbody></table></div>`;
+  }
+  if (e.b && e.b.length){
+    html += `<div class="kv"><h4>请求体（JSON）</h4><table><thead><tr><th>字段</th><th>类型</th><th>必填</th><th>说明</th></tr></thead><tbody>`;
+    e.b.forEach(r=>{ const req = r[2]==="是"; html += `<tr><td><code>${esc(r[0])}</code></td><td class="ty">${esc(r[1]||"")}</td><td class="req ${req?"":"no"}">${esc(r[2]||"")}</td><td>${esc(r[3]||"")}</td></tr>`; });
+    html += `</tbody></table></div>`;
+  }
+  if (e.r) html += `<div class="kv"><h4>响应</h4><pre><code>${esc(e.r)}</code></pre></div>`;
+  if (e.e) html += `<div class="kv"><h4>常见错误</h4><p class="errs"><code>${esc(e.e)}</code></p></div>`;
+  html += `</div></div>`;
+  return html;
+}
+
+function build(){
+  const content = document.getElementById("content");
+  const nav = document.getElementById("nav");
+  const toc = document.getElementById("toc");
+
+  let contentHtml = `<section class="group" id="grp-overview"><h2>通用约定</h2><div class="desc">鉴权、响应结构、幂等、乐观并发与分页约定（详见下文各接口备注）。</div>${CONVENTIONS}</section>`;
+
+  let navHtml = `<div class="nav-group open" id="ng-overview"><div class="nav-title"><span>通用约定</span><span class="gcount">6</span></div><div class="nav-items"><a class="nav-item" href="#grp-overview">通用约定</a></div></div>`;
+  let tocHtml = `<div class="toc-title">目录</div><ol><li><a href="#grp-overview">通用约定</a></li>`;
+
+  GROUPS.forEach((g)=>{
+    if (!g.endpoints || !g.endpoints.length) return;
+    contentHtml += `<section class="group" id="grp-${g.id}"><h2>${esc(g.title)}<span class="anchor">${g.endpoints.length} 个接口</span></h2><div class="desc">${esc(g.desc||"")}</div>`;
+    g.endpoints.forEach(e=>{ contentHtml += renderEndpoint(e); });
+    contentHtml += `</section>`;
+
+    tocHtml += `<li><a href="#grp-${g.id}">${esc(g.title)}</a> <span class="count">(${g.endpoints.length})</span></li>`;
+    navHtml += `<div class="nav-group" id="ng-${g.id}"><div class="nav-title" onclick="toggleGroup('${g.id}')"><span>${esc(g.title)}</span><span class="gcount">${g.endpoints.length}</span></div><div class="nav-items">`;
+    g.endpoints.forEach(e=>{
+      navHtml += `<a class="nav-item" href="#grp-${g.id}">${e.m} ${esc(e.p)}</a>`;
+    });
+    navHtml += `</div></div>`;
+  });
+  tocHtml += "</ol>";
+
+  content.innerHTML = contentHtml;
+  nav.innerHTML = navHtml;
+  toc.innerHTML = tocHtml;
+
+  // 展开/折叠
+  document.querySelectorAll(".ep-head").forEach(h=>{
+    h.addEventListener("click", ()=>{
+      const body = h.nextElementSibling;
+      const toggle = h.querySelector(".ep-toggle");
+      if (body) { const open = body.style.display !== "none"; body.style.display = open ? "none" : "block"; if (toggle) toggle.textContent = open ? "▾" : "▴"; }
+    });
+  });
+
+  // 搜索
+  const search = document.getElementById("search");
+  search.addEventListener("input", ()=>{
+    const q = search.value.trim().toLowerCase();
+    document.querySelectorAll(".endpoint").forEach(ep=>{
+      const hit = !q || (ep.getAttribute("data-search")||"").includes(q);
+      ep.classList.toggle("hidden", !hit);
+    });
+    document.querySelectorAll(".group").forEach(sec=>{
+      const anyVisible = [...sec.querySelectorAll(".endpoint")].some(e=>!e.classList.contains("hidden"));
+      sec.style.display = anyVisible ? "" : "none";
+    });
+  });
+}
+function toggleGroup(id){ document.getElementById("ng-"+id).classList.toggle("open"); }
+
+build();
+</script>
+</body>
+</html>
