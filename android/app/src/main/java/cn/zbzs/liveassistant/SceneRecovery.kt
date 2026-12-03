@@ -47,7 +47,7 @@ internal fun narrationControlNotice(action: String, status: String, enabled: Boo
         else -> return null
     }
     if (status == "paused" && reasonCode == "narration_changed") {
-        return "空闲讲解稿已撤回或变更，本场已暂停。请在「回复 → 空闲讲解稿」核对本直播间的发布稿。"
+        return "空闲讲解已撤回或变更，本场已暂停。请在「回复 → 空闲讲解」核对本直播间的发布稿。"
     }
     if (status != "active") return "本场当前未在助播，请核对场次状态。"
     if (enabled == null) return "暂无法确认本场空闲讲解状态，请刷新场次。"
@@ -128,7 +128,7 @@ private val sceneRecoveryReasons = mapOf(
     "installation_revoked" to SceneRecoveryGuidance("此设备的助播资格已停用", "请负责人核对已登记的设备及当前场次。"),
     "reset-password" to SceneRecoveryGuidance("账号凭据已更新", "请使用新凭据重新登录，再核对直播间和设备状态。"),
     "password_changed" to SceneRecoveryGuidance("商户已修改密码", "使用新密码重新登录，再核对直播间和设备状态。"),
-    "narration_changed" to SceneRecoveryGuidance("播报中的讲解稿已撤回或变更", "在回复页的「空闲讲解稿」核对已发布版本，再检查开播条件。"),
+    "narration_changed" to SceneRecoveryGuidance("播报中的讲解话术已撤回或变更", "在回复页的「空闲讲解」核对已发布版本，再检查开播条件。"),
     "faq_withdrawn" to SceneRecoveryGuidance("播报中的常用回复已撤回或变更", "在回复页的「共享问答」核对已发布版本，再检查开播条件。"),
     "model_reply_invalidated" to SceneRecoveryGuidance("模型回复的授权或依据已变化", "核对模型辅助模式、房间授权及已发布的回复依据。"),
     "reply_policy_blocked" to SceneRecoveryGuidance("回复保护已停止旧任务", "处理需要人工跟进的评论，再通过开播检查手动恢复。"),

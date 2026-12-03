@@ -14,19 +14,19 @@ fun main() {
 
     check(replyPreviewRuleLabel("speak", "faq_match")?.contains("常用回复") == true)
     check(replyPreviewRuleLabel("speak", "product_fact_match")?.contains("商品事实") == true)
-    check(replyPreviewRuleLabel("handoff", "ambiguous_faq")?.contains("多条") == true)
-    check(replyPreviewRuleLabel("handoff", "ambiguous_fact")?.contains("多条") == true)
-    check(replyPreviewRuleLabel("handoff", "fact_expired")?.contains("到期") == true)
-    check(replyPreviewRuleLabel("handoff", "no_match")?.contains("人工") == true)
+    check(replyPreviewRuleLabel("fallback", "ambiguous_faq")?.contains("多条") == true)
+    check(replyPreviewRuleLabel("fallback", "ambiguous_fact")?.contains("多条") == true)
+    check(replyPreviewRuleLabel("fallback", "fact_expired")?.contains("到期") == true)
+    check(replyPreviewRuleLabel("fallback", "no_match")?.contains("兜底") == true)
     check(replyPreviewRuleLabel("speak", "no_match") == null)
-    check(replyPreviewRuleLabel("handoff", "unexpected") == null)
+    check(replyPreviewRuleLabel("fallback", "unexpected") == null)
     val protectedComments = mapOf(
         "comment_complaint" to "涉及投诉或争议",
         "comment_private_data" to "涉及个人信息",
         "comment_safety" to "涉及安全风险",
     )
     for ((reason, expected) in protectedComments) {
-        check(replyPreviewRuleLabel("handoff", reason) == "规则建议人工处理 · $expected")
+        check(replyPreviewRuleLabel("fallback", reason) == "规则建议兜底话术 · $expected")
         check(replyPreviewRuleLabel("speak", reason) == null)
     }
 

@@ -76,7 +76,7 @@ internal fun diagnosticSummaryCurrent(accepted: DiagnosticSummaryScene?, current
 
 private val commentOutcomeLabels = listOf(
     "played" to "已完成送音", "pending" to "处理中", "unplayed" to "任务未完成",
-    "protected" to "保护转人工", "unmatched" to "无可用答复", "handoff" to "其他转人工", "ignored" to "仅记录及其他",
+    "protected" to "保护静默", "unmatched" to "无可用答复", "fallback" to "其他兜底", "ignored" to "仅记录及其他",
 )
 
 internal fun diagnosticCommentOutcomeLines(sceneSource: String, reportedSource: String,

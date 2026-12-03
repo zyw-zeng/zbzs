@@ -53,7 +53,7 @@ fun main() {
     check(sceneRecoveryGuidance("ended", "backup_restored") == restored)
     check(sceneRecoveryGuidance("active", "backup_restored") == null)
     check(sceneRecoveryGuidance("paused", "product_fact_changed")?.check?.contains("「商品事实」") == true)
-    check(sceneRecoveryGuidance("paused", "narration_changed")?.check?.contains("「空闲讲解稿」") == true)
+    check(sceneRecoveryGuidance("paused", "narration_changed")?.check?.contains("「空闲讲解」") == true)
     val unknown = checkNotNull(sceneRecoveryGuidance("paused", "private_unknown_code"))
     check("private_unknown_code" !in unknown.reason && "开播检查" in unknown.check)
     check(sceneRecoveryGuidance("interrupted", "")?.check?.contains("场次诊断") == true)

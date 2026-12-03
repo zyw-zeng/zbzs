@@ -10,8 +10,15 @@ import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorFilter
+import android.graphics.Paint
+import android.graphics.PixelFormat
+import android.graphics.RadialGradient
+import android.graphics.Shader
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioDeviceCallback
 import android.net.Uri
@@ -54,6 +61,33 @@ import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Lightweight ambient backdrop used by the mobile prototype. It keeps the
+ * frosted-space look available without a dependency on a separate rendering
+ * library, while cards remain ordinary accessible Android views.
+ */
+private class AmbientBackdrop(private val baseColor: Int) : Drawable() {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+    override fun draw(canvas: Canvas) {
+        canvas.drawColor(baseColor)
+        val radius = (width.coerceAtLeast(height) * 0.72f).coerceAtLeast(1f)
+        drawGlow(canvas, width * 0.12f, height * 0.08f, Color.argb(42, 99, 102, 241), radius)
+        drawGlow(canvas, width * 0.92f, height * 0.62f, Color.argb(34, 14, 165, 233), radius * 0.82f)
+        paint.shader = null
+    }
+
+    private fun drawGlow(canvas: Canvas, x: Float, y: Float, color: Int, radius: Float) {
+        paint.shader = RadialGradient(x, y, radius, color, Color.TRANSPARENT, Shader.TileMode.CLAMP)
+        canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), paint)
+    }
+
+    override fun setAlpha(alpha: Int) = Unit
+    override fun setColorFilter(colorFilter: ColorFilter?) = Unit
+    @Suppress("DEPRECATION")
+    override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+}
 
 class MainActivity : Activity() {
     private val main = Handler(Looper.getMainLooper())
@@ -349,7 +383,10 @@ class MainActivity : Activity() {
             if (!api.isCurrent(scope) || rooms.none { it.text("id") == roomId }) temporaryLiveRoom = null
         }
         liveRoomSelector = null
-        val background = linear().apply { setBackgroundColor(BACKGROUND) }
+        val background = linear().apply {
+            background = AmbientBackdrop(BACKGROUND)
+            setClipToPadding(false)
+        }
         background.setOnApplyWindowInsetsListener { view, insets ->
             @Suppress("DEPRECATION")
             val top = insets.systemWindowInsetTop
@@ -388,7 +425,8 @@ class MainActivity : Activity() {
             background.addView(LinearLayout(this).apply {
                 gravity = Gravity.CENTER
                 setPadding(dp(12), dp(5), dp(12), dp(5))
-                setBackgroundColor(BACKGROUND)
+                background = rounded(Color.argb(224, 255, 255, 255), 22, Color.argb(145, 255, 255, 255))
+                elevation = dp(3).toFloat()
                 listOf("直播", "回复", "设备", "我的").forEach { tab ->
                     val item = button(tab, currentPage == tab) {
                         failure = ""
@@ -482,6 +520,9 @@ class MainActivity : Activity() {
             passwordValue = ""
             localDiagnostics = true
             render()
+        }
+        page.action("查看新版界面原型", false) {
+            startActivity(Intent(this, ComposePrototypeActivity::class.java))
         }
     }
 
@@ -1025,7 +1066,7 @@ class MainActivity : Activity() {
         val agentFallback = config?.data?.text("agent_fallback_mode").orEmpty()
         if (agentProvider.isNotEmpty() || agentAppId.isNotEmpty()) {
             val fallbackLabel = when (agentFallback) {
-                "handoff" -> "转人工"
+                "fallback" -> "兜底话术"
                 "faq" -> "回退已审核回复"
                 else -> agentFallback.ifEmpty { "未设置回退" }
             }
@@ -1085,7 +1126,7 @@ class MainActivity : Activity() {
             val published = it.optInt("published_revision")
             val draftVersion = it.optInt("draft_revision")
             val draftLabel = if (published > 0 && published != draftVersion) " · 草稿 v$draftVersion" else ""
-            "${it.text("product")} / ${it.text("topic")} · ${factStatus(it)}$draftLabel"
+            "${it.text("product")} · ${factStatus(it)}$draftLabel"
         }
         val selected = items.indexOfFirst { it.text("id") == room.draft?.saved?.data?.text("id") }
         val itemSelector = card.selector(listOf("新建商品事实") + labels, selected + 1).apply { isEnabled = !busy }
@@ -1136,7 +1177,7 @@ class MainActivity : Activity() {
         if (!factRoomCanWrite(room)) return
         val encodedRoomId = URLEncoder.encode(room.roomId, "UTF-8")
         submitFact(scope, room, {
-            collection("knowledge?room_id=$encodedRoomId&limit=100", scope).onEach {
+            collection("products?room_id=$encodedRoomId&limit=100", scope).onEach {
                 checkFactRoom(room, it)
             }
         }) { items ->
@@ -1157,18 +1198,15 @@ class MainActivity : Activity() {
                          currentView: () -> Boolean) {
         val saved = draft.saved?.data
         if (saved != null) card.description("草稿 v${saved.optInt("draft_revision")} · ${factStatus(saved)}")
-        val product = card.field("商品", draft.form.product, "商品名称")
-        val topic = card.field("主题", draft.form.topic, "如 尺寸、安装")
-        val words = card.field("匹配词", draft.form.keywords, "每行一个匹配词", lines = 2)
-        val answer = card.field("已审核话术（最多 56 字）", draft.form.answer, "可以直接播报的短句", lines = 3)
+        val product = card.field("商品名", draft.form.product, "商品名称")
+        val fact = card.field("商品事实 / 卖点", draft.form.fact, "写清楚用途、材质、卖点、适用人群等", lines = 3)
         val expiry = card.field("到期时间（选填）", draft.form.expiry, "本地时间 YYYY-MM-DD HH:mm")
         fun canEdit() = currentView() && factRooms.canEdit(scope, room.roomId, room, busy)
-        listOf(product, topic, words, answer, expiry).forEach { it.isEnabled = !busy }
+        listOf(product, fact, expiry).forEach { it.isEnabled = !busy }
         fun readDraft(): FactDraft = draft.copy(form = FactForm(
-            product.text.toString().trim(), topic.text.toString().trim(), words.text.toString().trim(),
-            answer.text.toString().trim(), expiry.text.toString().trim()
+            product.text.toString().trim(), fact.text.toString().trim(), expiry.text.toString().trim()
         )).also { room.draft = it }
-        observeText(product, topic, words, answer, expiry) { if (canEdit()) readDraft() }
+        observeText(product, fact, expiry) { if (canEdit()) readDraft() }
 
         if (draft.needsRefresh) {
             card.action("读取最新版本并保留填写", false) {
@@ -1208,7 +1246,7 @@ class MainActivity : Activity() {
 
     private fun readFact(scope: LoginScope, room: FactRoomEditor, id: String, retainedForm: FactForm? = null) {
         submitFact(scope, room, {
-            api.call("GET", "knowledge/$id", expectedScope = scope).also { checkFactRoom(room, it.data, id) }
+            api.call("GET", "products/$id", expectedScope = scope).also { checkFactRoom(room, it.data, id) }
         }) { result ->
             applyFact(room, result, retainedForm)
             if (retainedForm != null) notice = "已读取最新版本，保留了当前填写。请核对后再操作。"
@@ -1216,14 +1254,13 @@ class MainActivity : Activity() {
     }
 
     private fun factPayload(form: FactForm): JSONObject? {
-        val keywords = form.keywords.lineSequence().map(String::trim).filter(String::isNotEmpty).distinct().toList()
-        if (form.product.isEmpty() || form.topic.isEmpty() || keywords.isEmpty() || form.answer.isEmpty()) {
-            failure = "请填写商品、主题、匹配词和已审核话术"
+        if (form.product.isEmpty() || form.fact.isEmpty()) {
+            failure = "请填写商品名和商品事实"
             render()
             return null
         }
-        if (form.answer.codePointCount(0, form.answer.length) > 56) {
-            failure = "已审核话术最多 56 字"
+        if (form.fact.codePointCount(0, form.fact.length) > 200) {
+            failure = "商品事实最多 200 字"
             render()
             return null
         }
@@ -1239,8 +1276,7 @@ class MainActivity : Activity() {
             render()
             return null
         }
-        return json("product" to form.product, "topic" to form.topic, "keywords" to JSONArray(keywords),
-            "answer" to form.answer, "expires_at" to expiry?.toString())
+        return json("product" to form.product, "fact" to form.fact, "expires_at" to expiry?.toString())
     }
 
     private fun saveFact(scope: LoginScope, room: FactRoomEditor, draft: FactDraft) {
@@ -1250,9 +1286,9 @@ class MainActivity : Activity() {
         if (id.isEmpty()) payload.put("room_id", room.roomId)
         val requestKey = if (id.isEmpty()) factKey(room, "create:$payload") else null
         submitFact(scope, room, {
-            val result = if (id.isEmpty()) api.call("POST", "knowledge", payload, idempotencyKey = requestKey,
+            val result = if (id.isEmpty()) api.call("POST", "products", payload, idempotencyKey = requestKey,
                 expectedScope = scope)
-            else api.call("PATCH", "knowledge/$id", payload, etag = etag
+            else api.call("PATCH", "products/$id", payload, etag = etag
                 ?: throw IOException("请先读取草稿版本"), expectedScope = scope)
             result.also { checkFactRoom(room, it.data, id) }
         }) { result ->
@@ -1275,7 +1311,7 @@ class MainActivity : Activity() {
         val id = saved.data.text("id")
         val key = factKey(room, "$action:$id:${saved.etag}")
         submitFact(scope, room, {
-            api.call("POST", "knowledge/$id/$action", json(), etag = saved.etag
+            api.call("POST", "products/$id/$action", json(), etag = saved.etag
                 ?: throw IOException("请先读取草稿版本"), idempotencyKey = key, expectedScope = scope)
                 .also { checkFactRoom(room, it.data, id) }
         }) { result ->
@@ -1314,7 +1350,7 @@ class MainActivity : Activity() {
         narrationRooms.useScope(scope)
         val card = page.card()
         narrationView = card
-        card.heading("空闲讲解稿", 18)
+        card.heading("空闲讲解", 18)
         val editor = narrationRooms.selection(scope) ?: preferredRoom("")?.let { selectNarrationRoom(scope, it) }
         if (editor == null) {
             card.description("请先添加获准直播间")
@@ -1335,74 +1371,51 @@ class MainActivity : Activity() {
             val id = choices.getOrNull(roomSelector.selectedItemPosition) ?: return@action
             val selected = rooms.firstOrNull { it.text("id") == id } ?: return@action
             val chosen = selectNarrationRoom(scope, selected) ?: return@action
-            if (narrationAuthorized(chosen)) loadNarration(scope, chosen) else render()
+            loadNarrationProducts(scope, chosen)
         }.isEnabled = !busy && authorized.isNotEmpty()
         card.description("当前编辑房间  ${editor.roomLabel}")
         if (!authorizedEditor) {
-            card.description("该房间授权当前不可用。已保留填写内容，请同步共享配置后再核对。")
+            card.description("该房间授权当前不可用。请同步共享配置后再核对。")
+            return
+        }
+        val products = editor.products
+        if (products == null) {
+            card.description("选择房间后读取商品")
+            return
+        }
+        if (products.isEmpty()) {
+            card.description("该房间还没有已发布商品，请先在「商品事实」里新增并发布。")
+            return
+        }
+        val productIndex = products.indexOfFirst { it.text("id") == editor.productId }.let { if (it < 0) 0 else it }
+        val productSelector = card.selector(products.map { it.text("product") }, productIndex).apply { isEnabled = !busy }
+        card.action("打开所选商品话术", false) {
+            if (!currentView() || busy) return@action
+            val product = products.getOrNull(productSelector.selectedItemPosition) ?: return@action
+            editor.productId = product.text("id")
+            editor.productLabel = product.text("product")
+            loadNarrationLines(scope, editor)
+        }.isEnabled = !busy
+        if (editor.productLabel.isNotEmpty()) card.description("商品话术  ${editor.productLabel}")
+        if (!editor.loaded) {
+            card.description("点击「打开所选商品话术」查看")
+            return
         }
         if (editor.readFailed) {
-            card.description(if (editor.loaded) "讲解稿暂未更新，显示上次读取版本。请重新加载所选房间。"
-                else "暂时无法读取该房间的讲解稿。请重新加载所选房间。")
-        }
-        if (!editor.loaded) {
-            if (!editor.readFailed && authorizedEditor) card.description("选择房间后读取讲解稿")
+            card.description("讲解话术读取失败，请重新打开所选商品。")
             return
         }
-        val saved = editor.saved?.data
-        val publishedRevision = saved?.optInt("published_revision") ?: 0
-        if (saved != null) card.description("草稿 v${saved.optInt("draft_revision")}")
-        if (publishedRevision > 0 && saved != null) {
-            card.description("已发布 v$publishedRevision · ${saved.text("published_label")} · " +
-                "${saved.optInt("published_line_count")} 句 · 间隔 ${saved.optInt("published_interval_seconds")} 秒")
-            val window = saved.optJSONObject("published_playback_window")
-            val hours = window?.let {
-                val start = it.text("start")
-                val end = it.text("end")
-                "$start 至 ${if (end < start) "次日 " else ""}$end"
-            } ?: "全天"
-            card.description("已发布播报时段  $hours（北京时间）")
-        } else {
-            card.description("当前没有已发布的讲解稿")
-        }
-        val label = card.field("讲解名称", editor.draft.label, "房间讲解的标题")
-        val lines = card.field("讲解顺序", editor.draft.linesText, "每行一句，依次播报", lines = 4)
-        val interval = card.field("每轮间隔（秒）", editor.draft.intervalText, "0 至 3600", InputType.TYPE_CLASS_NUMBER)
-        card.description("播报时段按北京时间。两项留空表示全天，结束早于开始表示跨午夜。")
-        val timeInput = InputType.TYPE_CLASS_DATETIME or InputType.TYPE_DATETIME_VARIATION_TIME
-        val windowStart = card.field("开始时间（选填）", editor.draft.windowStartText, "HH:mm", timeInput)
-        val windowEnd = card.field("结束时间（选填）", editor.draft.windowEndText, "HH:mm", timeInput)
-        listOf(label, lines, interval, windowStart, windowEnd).forEach { it.isEnabled = !busy }
-        fun captureDraft() {
-            editor.draft = NarrationDraft(label.text.toString(), lines.text.toString(), interval.text.toString(),
-                windowStart.text.toString(), windowEnd.text.toString())
-        }
-        observeText(label, lines, interval, windowStart, windowEnd) {
-            if (currentView() && !busy) captureDraft()
-        }
-        if (!authorizedEditor) return
-        if (editor.needsRefresh) {
-            card.action("读取最新版本并保留填写", false) {
-                if (!currentView() || busy) return@action
-                captureDraft()
-                loadNarration(scope, editor)
+        card.description("已确认 ${editor.confirmedCount()} / ${editor.lines.size} 条")
+        editor.lines.forEach { line ->
+            val status = if (line.text("status") == "confirmed") "已确认" else "待确认"
+            card.description("#${line.optInt("position")} · ${line.text("angle")} · $status")
+            card.description(line.text("text"))
+            if (line.text("status") != "confirmed") {
+                card.action("确认此条", false) { confirmNarrationLine(scope, editor, line.text("id")) }
             }
-            return
         }
-        fun write(publication: String? = null) {
-            if (!currentView() || busy) return
-            captureDraft()
-            if (publication == "withdraw") {
-                confirm("撤回讲解稿", "该房间的发布稿将撤回，草稿会保留。") {
-                    if (currentView() && !busy) writeNarration(scope, editor, publication)
-                }
-            } else writeNarration(scope, editor, publication)
-        }
-        card.action("保存讲解草稿") { write() }
-        if (saved != null) {
-            card.action("发布讲解草稿", false) { write("publish") }
-            if (publishedRevision > 0) card.action("撤回讲解稿", false) { write("withdraw") }
-        }
+        card.action("生成 / 追加话术") { openNarrationCountDialog(scope, editor) }
+        card.action("一键确认", false) { confirmAllNarration(scope, editor) }
     }
 
     private fun selectNarrationRoom(scope: LoginScope, room: JSONObject): NarrationEditor? {
@@ -1415,79 +1428,89 @@ class MainActivity : Activity() {
             narrationRooms.isCurrent(scope, editor.roomId, editor)
 
     private fun narrationAuthorized(editor: NarrationEditor): Boolean =
-        !editor.writeDenied && rooms.any { it.text("id") == editor.roomId }
+        rooms.any { it.text("id") == editor.roomId }
 
-    private fun checkNarrationReply(editor: NarrationEditor, response: ApiReply, expectedId: String = ""): ApiReply {
-        val id = response.data.text("id")
-        if (response.data.text("room_id") != editor.roomId || id.isEmpty() ||
-            expectedId.isNotEmpty() && id != expectedId || response.etag.isNullOrEmpty()) {
-            throw IOException("无法确认该房间的讲解稿版本")
-        }
-        return response
-    }
-
-    private fun loadNarration(scope: LoginScope, editor: NarrationEditor) {
+    private fun loadNarrationProducts(scope: LoginScope, editor: NarrationEditor) {
         if (!narrationCurrent(scope, editor) || !narrationAuthorized(editor) || busy) return
-        val resolvingConflict = editor.needsRefresh
         val encodedRoomId = URLEncoder.encode(editor.roomId, "UTF-8")
         submitNarration(scope, editor, reading = true, {
-            val item = collection("narration?room_id=$encodedRoomId&limit=1", scope).firstOrNull()
-            item?.let {
-                val id = it.text("id")
-                if (id.isEmpty() || it.text("room_id") != editor.roomId) throw IOException("讲解稿与所选房间不一致")
-                checkNarrationReply(editor, api.call("GET", "narration/$id", expectedScope = scope), id)
-            }
-        }) { latest ->
-            editor.loadLatest(latest)
-            if (resolvingConflict) notice = "已读取最新版本，保留了当前填写。请核对后再操作。"
+            collection("products?room_id=$encodedRoomId&limit=100", scope).toList()
+        }) { items ->
+            editor.products = items
+            editor.loaded = false
+            editor.lines = emptyList()
+            render()
         }
     }
 
-    private fun writeNarration(scope: LoginScope, editor: NarrationEditor, publication: String? = null) {
-        if (!narrationCurrent(scope, editor) || !editor.canWrite(narrationAuthorized(editor)) || busy) return
-        val saved = editor.saved
-        val id = saved?.data?.text("id").orEmpty()
-        if (publication != null && id.isEmpty()) return
-        val draft = if (publication == "withdraw") null else try {
-            editor.draft.payload()
-        } catch (error: IllegalArgumentException) {
-            failure = error.message ?: "请检查讲解稿内容"
-            render()
-            return
-        }
-        if (publication == "publish" && saved != null) {
-            val savedDraft = runCatching { NarrationDraft.from(saved.data).payload() }.getOrNull()
-            if (draft.toString() != savedDraft.toString()) {
-                failure = "请先保存当前填写，再发布讲解。"
-                render()
-                return
-            }
-        }
-        val path = when {
-            id.isEmpty() -> "narration"
-            publication == null -> "narration/$id"
-            else -> "narration/$id/$publication"
-        }
-        val method = if (id.isEmpty() || publication != null) "POST" else "PATCH"
-        val body = if (publication != null) json() else requireNotNull(draft).apply {
-            if (id.isEmpty()) put("room_id", editor.roomId)
-        }
-        val signature = "$path:${saved?.etag}:$body"
-        val key = if (method == "POST") {
-            editor.requestKey?.takeIf { it.first == signature }?.second
-                ?: UUID.randomUUID().toString().also { editor.requestKey = signature to it }
-        } else null
-        submitNarration(scope, editor, reading = false, {
-            val etag = if (id.isEmpty()) null else saved?.etag ?: throw IOException("请先读取讲解稿版本")
-            val reply = api.call(method, path, body, etag = etag, idempotencyKey = key, expectedScope = scope)
-            checkNarrationReply(editor, reply, id)
+    private fun loadNarrationLines(scope: LoginScope, editor: NarrationEditor) {
+        if (!narrationCurrent(scope, editor) || editor.productId.isEmpty() || busy) return
+        submitNarration(scope, editor, reading = true, {
+            api.call("GET", "products/${editor.productId}/narration", expectedScope = scope)
         }) { result ->
-            editor.acceptWrite(result, keepInput = publication == "withdraw")
-            notice = when (publication) {
-                "publish" -> "讲解稿已发布"
-                "withdraw" -> "讲解稿已撤回，草稿已保留"
-                else -> "讲解草稿已保存"
+            val arr = result.data.optJSONArray("items")
+            editor.lines = if (arr == null) emptyList() else (0 until arr.length()).map(arr::optJSONObject)
+            editor.loaded = true
+            editor.readFailed = false
+            render()
+        }
+    }
+
+    private fun confirmNarrationLine(scope: LoginScope, editor: NarrationEditor, lineId: String) {
+        if (!narrationCurrent(scope, editor) || busy) return
+        submitNarration(scope, editor, reading = false, {
+            api.call("POST", "products/${editor.productId}/narration/confirm",
+                json("line_ids" to JSONArray(listOf(lineId))), idempotencyKey = UUID.randomUUID().toString(),
+                expectedScope = scope)
+        }) {
+            notice = "已确认该条话术"
+            loadNarrationLines(scope, editor)
+        }
+    }
+
+    private fun confirmAllNarration(scope: LoginScope, editor: NarrationEditor) {
+        if (!narrationCurrent(scope, editor) || busy) return
+        submitNarration(scope, editor, reading = false, {
+            api.call("POST", "products/${editor.productId}/narration/confirm",
+                json("confirm_all" to true), idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope)
+        }) {
+            notice = "已一键确认全部话术"
+            loadNarrationLines(scope, editor)
+        }
+    }
+
+    private fun openNarrationCountDialog(scope: LoginScope, editor: NarrationEditor) {
+        if (!narrationCurrent(scope, editor) || busy) return
+        val content = linear().apply { setPadding(dp(22), dp(6), dp(22), dp(10)) }
+        val count = content.field("本次生成条数", "15", "1 至 50", InputType.TYPE_CLASS_NUMBER)
+        val dialog = AlertDialog.Builder(this).setTitle("生成 / 追加话术")
+            .setView(ScrollView(this).apply { addView(content) })
+            .setPositiveButton("生成", null).setNegativeButton("取消", null).create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val n = count.text.toString().trim().toIntOrNull()
+                if (n == null || n !in 1..50) {
+                    failure = "条数须为 1 至 50 的整数"
+                    render()
+                } else {
+                    dialog.dismiss()
+                    generateNarration(scope, editor, n)
+                }
             }
+        }
+        dialog.show()
+    }
+
+    private fun generateNarration(scope: LoginScope, editor: NarrationEditor, count: Int) {
+        if (!narrationCurrent(scope, editor) || busy) return
+        val hasExisting = editor.lines.isNotEmpty()
+        val path = "products/${editor.productId}/narration/${if (hasExisting) "append" else "generate"}"
+        submitNarration(scope, editor, reading = false, {
+            api.call("POST", path, json("count" to count), idempotencyKey = UUID.randomUUID().toString(),
+                expectedScope = scope)
+        }) {
+            notice = if (hasExisting) "已追加话术" else "已生成话术"
+            loadNarrationLines(scope, editor)
         }
     }
 
@@ -2134,7 +2157,6 @@ class MainActivity : Activity() {
                     if (id in authorizedIds) editor.publishDenied = false
                 }
                 factRooms.forEach(scope) { if (it.roomId in authorizedIds) it.writeDenied = false }
-                narrationRooms.forEach(scope) { if (it.roomId in authorizedIds) it.writeDenied = false }
             }
         }
         if (snapshot.rooms != null || hasUnboundRoom != null) firstRoomAvailable = hasUnboundRoom.takeIf { rooms.isEmpty() }
@@ -4086,7 +4108,7 @@ class MainActivity : Activity() {
             }
             val action = when (comment.action) {
                 "speak" -> "语音回复"
-                "handoff" -> "转人工"
+                "fallback" -> "兜底话术"
                 "ignore" -> "不播报"
                 else -> comment.action
             }
@@ -4112,7 +4134,7 @@ class MainActivity : Activity() {
     }
 
     private fun commentDecisionLabel(decision: String) = when (decision) {
-        "handoff" -> "待人工处理"
+        "fallback" -> "待兜底处理"
         "shadow" -> "影子观察"
         "queued" -> "已排队"
         "duplicate_question" -> "重复问题，已跳过"
@@ -4373,13 +4395,11 @@ class MainActivity : Activity() {
             if (error.reading) error.editor.readFailed = true
             val rejection = error.original as? ApiError
             when {
-                rejection?.status == 412 || rejection?.status == 409 && rejection.code == "narration_already_exists" -> {
-                    error.editor.needsRefresh = true
-                    failure = "讲解稿已从其他端更新。已保留填写，请读取最新版本后继续。"
+                rejection?.status == 412 || rejection?.status == 409 -> {
+                    failure = "讲解话术已从其他端更新。请重新打开所选商品。"
                 }
                 rejection?.status == 403 && rejection.code == "room_authorization_required" -> {
-                    error.editor.writeDenied = true
-                    failure = "当前房间授权不可用。已保留填写，请同步共享配置。"
+                    failure = "当前房间授权不可用。请同步共享配置。"
                 }
                 else -> handleError(error.original)
             }
@@ -4507,16 +4527,17 @@ class MainActivity : Activity() {
 
     private fun LinearLayout.card(): LinearLayout =
         linear().apply {
-            background = rounded(Color.WHITE, 18, LINE)
-            setPadding(dp(14), dp(12), dp(14), dp(12))
-            this@card.addView(this, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
+            background = rounded(Color.argb(222, 255, 255, 255), 24, Color.argb(160, 255, 255, 255))
+            setPadding(dp(18), dp(16), dp(18), dp(16))
+            elevation = dp(5).toFloat()
+            this@card.addView(this, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(16) })
         }
 
     private fun LinearLayout.field(label: String, value: String, placeholder: String,
                                    kind: Int = InputType.TYPE_CLASS_TEXT, lines: Int = 1): EditText {
         heading(label, 14)
         return EditText(context).apply {
-            background = rounded(Color.WHITE, 12, LINE)
+            background = rounded(Color.argb(204, 255, 255, 255), 16, Color.argb(150, 255, 255, 255))
             setTextColor(INK)
             setHintTextColor(MUTED)
             inputType = if (lines > 1) kind or InputType.TYPE_TEXT_FLAG_MULTI_LINE else kind
@@ -4527,16 +4548,18 @@ class MainActivity : Activity() {
             setPadding(dp(12), dp(9), dp(12), dp(9))
             gravity = if (lines > 1) Gravity.TOP else Gravity.CENTER_VERTICAL
             minimumHeight = dp(48)
+            elevation = dp(1).toFloat()
             this@field.addView(this, LinearLayout.LayoutParams(-1, -2))
         }
     }
 
     private fun LinearLayout.selector(values: List<String>, selected: Int): Spinner =
         Spinner(context).apply {
-            background = rounded(Color.WHITE, 12, LINE)
+            background = rounded(Color.argb(204, 255, 255, 255), 16, Color.argb(150, 255, 255, 255))
             setPadding(dp(8), 0, dp(5), 0)
             adapter = ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_item, values)
             setSelection(selected.coerceAtLeast(0))
+            elevation = dp(1).toFloat()
             this@selector.addView(this, LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(7) })
         }
 
@@ -4554,10 +4577,18 @@ class MainActivity : Activity() {
         typeface = Typeface.DEFAULT_BOLD
         isEnabled = !busy
         setTextColor(if (primary) Color.WHITE else ACCENT)
-        background = rounded(if (primary) INK else MINT, 24)
-        backgroundTintList = ColorStateList.valueOf(if (primary) INK else MINT)
+        background = if (primary) gradientRounded(ACCENT, BUTTON_END, 24)
+        else rounded(Color.argb(210, 255, 255, 255), 24, Color.argb(170, 255, 255, 255))
+        backgroundTintList = null
+        elevation = dp(if (primary) 4 else 2).toFloat()
+        stateListAnimator = null
         setOnClickListener { invoke() }
     }
+
+    private fun gradientRounded(start: Int, end: Int, radius: Int): GradientDrawable =
+        GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(start, end)).apply {
+            cornerRadius = dp(radius).toFloat()
+        }
 
     private class FaqEditor(var publishDenied: Boolean = false) {
         var id = ""
@@ -4578,16 +4609,10 @@ class MainActivity : Activity() {
         var writeDenied = false
     }
     private data class FactDraft(val form: FactForm, val saved: ApiReply? = null, val needsRefresh: Boolean = false)
-    private data class FactForm(val product: String = "", val topic: String = "", val keywords: String = "",
-                                val answer: String = "", val expiry: String = "") {
+    private data class FactForm(val product: String = "", val fact: String = "", val expiry: String = "") {
         companion object {
-            fun from(item: JSONObject): FactForm {
-                val words = item.optJSONArray("keywords")
-                val keywords = if (words == null) "" else
-                    (0 until words.length()).map(words::optString).joinToString("\n")
-                return FactForm(item.text("product"), item.text("topic"), keywords,
-                    item.text("answer"), item.text("expires_at"))
-            }
+            fun from(item: JSONObject): FactForm =
+                FactForm(item.text("product"), item.text("fact"), item.text("expires_at"))
         }
     }
     private data class ActionKey(val signature: String, val value: String)
@@ -4621,12 +4646,13 @@ class MainActivity : Activity() {
         private val FACT_LOCAL_TIME = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm")
             .withResolverStyle(ResolverStyle.STRICT)
         private val terminalStates = terminalSceneStates
-        private val INK = Color.rgb(21, 52, 43)
-        private val ACCENT = Color.rgb(32, 101, 73)
-        private val MUTED = Color.rgb(78, 100, 92)
-        private val BACKGROUND = Color.rgb(243, 247, 242)
-        private val MINT = Color.rgb(217, 240, 225)
-        private val LINE = Color.rgb(203, 222, 211)
-        private val ERROR = Color.rgb(156, 56, 45)
+        private val INK = Color.rgb(15, 23, 42)
+        private val ACCENT = Color.rgb(79, 70, 229)
+        private val BUTTON_END = Color.rgb(37, 99, 235)
+        private val MUTED = Color.rgb(71, 85, 105)
+        private val BACKGROUND = Color.rgb(241, 245, 255)
+        private val MINT = Color.rgb(232, 238, 255)
+        private val LINE = Color.rgb(221, 230, 242)
+        private val ERROR = Color.rgb(190, 57, 72)
     }
 }

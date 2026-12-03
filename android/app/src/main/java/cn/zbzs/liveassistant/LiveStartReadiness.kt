@@ -155,7 +155,7 @@ private val startChecks = mapOf(
         "not_required" to "",
     ),
     "narration" to mapOf(
-        "ready" to "空闲讲解 · 已发布讲解稿",
+        "ready" to "空闲讲解 · 已发布讲解话术",
         "missing" to "空闲讲解 · 暂无可用稿件，请检查发布状态或关闭此选项。",
         "not_requested" to "",
     ),

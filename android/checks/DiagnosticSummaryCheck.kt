@@ -89,13 +89,13 @@ fun main() {
 
     val outcomes = mapOf(
         "received" to 11L, "played" to 2L, "pending" to 3L, "unplayed" to 1L,
-        "protected" to 2L, "unmatched" to 1L, "handoff" to 1L, "ignored" to 1L,
+        "protected" to 2L, "unmatched" to 1L, "fallback" to 1L, "ignored" to 1L,
     )
     val outcomeLines = checkNotNull(diagnosticCommentOutcomeLines("douyinlive", "douyinlive", outcomes::get))
     check(outcomeLines == listOf(
         "抖音评论源 · 收到 11 条",
         "已完成送音 2 · 处理中 3 · 任务未完成 1",
-        "保护转人工 2 · 无可用答复 1 · 其他转人工 1 · 仅记录及其他 1",
+        "保护静默 2 · 无可用答复 1 · 其他兜底 1 · 仅记录及其他 1",
         "已完成送音按设备完成回执统计。观众端听音请查看独立听音记录。",
     ))
     val zeros = outcomes.mapValues { 0L }

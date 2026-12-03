@@ -24,12 +24,12 @@ internal fun replyPreviewRuleLabel(action: String, reason: String): String? = wh
         "product_fact_match" -> "规则命中 · 已发布商品事实"
         else -> null
     }
-    "handoff" -> when (reason) {
-        "ambiguous_faq" -> "规则建议人工处理 · 匹配到多条常用回复"
-        "ambiguous_fact" -> "规则建议人工处理 · 匹配到多条商品事实"
-        "fact_expired" -> "规则建议人工处理 · 对应商品事实已到期"
-        "no_match" -> "规则建议人工处理 · 未命中已发布内容"
-        else -> protectedCommentReasonLabel(reason)?.let { "规则建议人工处理 · $it" }
+    "fallback" -> when (reason) {
+        "ambiguous_faq" -> "规则建议兜底话术 · 匹配到多条常用回复"
+        "ambiguous_fact" -> "规则建议兜底话术 · 匹配到多条商品事实"
+        "fact_expired" -> "规则建议兜底话术 · 对应商品事实已到期"
+        "no_match" -> "规则建议兜底话术 · 未命中已发布内容"
+        else -> protectedCommentReasonLabel(reason)?.let { "规则建议兜底话术 · $it" }
     }
     else -> null
 }

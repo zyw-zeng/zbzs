@@ -35,7 +35,7 @@ fun main() {
     check(fixtureLines.size == 2 && fixtureLines.any { "本地联调" in it })
     val attendedFixture = fixture + mapOf("voice" to "ready", "device" to "usb_ready", "narration" to "ready")
     val attendedFixtureLines = checkNotNull(liveStartReadinessLines(attendedFixture::get))
-    check(attendedFixtureLines.any { "已发布讲解稿" in it })
+    check(attendedFixtureLines.any { "已发布讲解话术" in it })
     check(attendedFixtureLines.any { "默认音色" in it })
     check(attendedFixtureLines.any { "USB 就绪上报" in it })
     check(liveStartDeviceProblem(attended = false, connected = false, usbVerified = false) == null)
