@@ -187,8 +187,11 @@ private class PrototypeController(private val activity: Activity) {
             if (lineIds.isEmpty()) throw IOException("服务器未生成有效话术")
             api.call("POST", "products/${encode(id)}/narration/confirm",
                 json("line_ids" to JSONArray(lineIds)), idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope)
-            api.call("POST", "products/${encode(id)}/audio", json(),
+            val audio = api.call("POST", "products/${encode(id)}/audio", json(),
                 idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope)
+            if (audio.data.optInt("generated", -1) < audio.data.optInt("total", -1)) {
+                throw IOException("讲解音频尚未全部生成，请稍后重试")
+            }
             val published = api.call("POST", "products/${encode(id)}/publish", json(), etag = confirmedKnowledge.etag,
                 idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope)
             snapshot(scope, state.value.deviceId, api.user, "商品已发布，知识库、$count 条话术和音频已准备").copy(

@@ -703,7 +703,7 @@ class MainActivity : Activity() {
                 else -> "默认音色已配置"
             }
             val usb = when {
-                live?.text("mode") != "attended" && live == null -> "影子观察无需 USB"
+                live?.text("mode") != "attended" && live == null && selectedMode != "attended" -> "影子观察无需 USB"
                 verifiedUsb() && PlaybackStatus.connected -> "USB 回送与设备通道正常"
                 verifiedUsb() -> "USB 回送已通过，待连接设备"
                 else -> "USB 音频待验证"
@@ -1396,8 +1396,11 @@ class MainActivity : Activity() {
             if (lineIds.isEmpty()) throw IOException("服务器未生成有效话术")
             api.call("POST", "products/$id/narration/confirm", json("line_ids" to JSONArray(lineIds)),
                 idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope)
-            api.call("POST", "products/$id/audio", json(),
+            val audio = api.call("POST", "products/$id/audio", json(),
                 idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope)
+            if (audio.data.optInt("generated", -1) < audio.data.optInt("total", -1)) {
+                throw IOException("讲解音频尚未全部生成，请稍后重试")
+            }
             api.call("POST", "products/$id/publish", json(), etag = confirmedKnowledge.etag,
                 idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope)
         }) { result ->
@@ -1428,8 +1431,11 @@ class MainActivity : Activity() {
             if (lineIds.isEmpty()) throw IOException("服务器未生成有效话术")
             api.call("POST", "products/$id/narration/confirm", json("line_ids" to JSONArray(lineIds)),
                 idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope)
-            api.call("POST", "products/$id/audio", json(),
+            val audio = api.call("POST", "products/$id/audio", json(),
                 idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope)
+            if (audio.data.optInt("generated", -1) < audio.data.optInt("total", -1)) {
+                throw IOException("讲解音频尚未全部生成，请稍后重试")
+            }
             api.call("POST", "products/$id/publish", json(), etag = confirmedKnowledge.etag,
                 idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope)
                 .also { checkFactRoom(room, it.data, id) }
