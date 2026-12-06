@@ -368,7 +368,11 @@ def list_installations(request: Request, limit: int = Query(default=25, ge=1, le
                        principal: Principal = Depends(require_merchant), db: Session = Depends(get_db)):
     now = utc_now()
     include_last_online = request.query_params.get("include_last_online") == "true"
-    query = select(Installation, DeviceSignal.usb_ready, DeviceSignal.seen_at).outerjoin(DeviceSignal, and_(
+    last_seen = select(func.max(DeviceSignal.seen_at)).where(
+        DeviceSignal.device_id == Installation.id,
+        DeviceSignal.workspace_id == Installation.workspace_id,
+    ).correlate(Installation).scalar_subquery()
+    query = select(Installation, DeviceSignal.usb_ready, last_seen).outerjoin(DeviceSignal, and_(
         DeviceSignal.device_id == Installation.id, DeviceSignal.workspace_id == Installation.workspace_id,
         DeviceSignal.is_fresh(now),
     )).where(Installation.workspace_id == principal.workspace_id, Installation.user_id == principal.user_id)
