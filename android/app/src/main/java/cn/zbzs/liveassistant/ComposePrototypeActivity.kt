@@ -88,6 +88,7 @@ private data class PrototypeState(
 private class PrototypeController(private val activity: Activity) {
     private val jobs: ExecutorService = Executors.newSingleThreadExecutor()
     private val api: LiveApi
+    private var pendingProductKey: String? = null
     val state = mutableStateOf(PrototypeState())
 
     init { AppState.initialize(activity); api = AppState.api }
@@ -172,8 +173,11 @@ private class PrototypeController(private val activity: Activity) {
         if (roomId.isEmpty()) return fail("请先选择商品所属直播间")
         if (product.trim().isEmpty() || fact.trim().isEmpty()) return fail("请填写商品名和商品事实 / 卖点")
         submit {
+            val signature = "${roomId.trim()}\n${product.trim()}\n${fact.trim()}"
+            val productKey = pendingProductKey?.takeIf { it.startsWith(signature + "\n") }
+                ?: "${signature}\n${UUID.randomUUID()}".also { pendingProductKey = it }
             val created = api.call("POST", "products", json("room_id" to roomId, "product" to product.trim(), "fact" to fact.trim()),
-                idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope)
+                idempotencyKey = productKey.substringAfterLast('\n'), expectedScope = scope)
             val id = created.data.text("id")
             if (id.isEmpty()) throw IOException("服务器未返回商品编号")
             api.call("POST", "products/${encode(id)}/enrich", json(),
@@ -198,6 +202,7 @@ private class PrototypeController(private val activity: Activity) {
                 idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope)
             snapshot(scope, state.value.deviceId, api.user, "商品已发布，知识库、$count 条话术和音频已准备").copy(
                 products = listOf(published.data) + state.value.products.filter { it.text("id") != id })
+                .also { pendingProductKey = null }
         }
     }
 
@@ -205,6 +210,7 @@ private class PrototypeController(private val activity: Activity) {
         PlaybackService.stop()
         submit {
             api.logout()
+            pendingProductKey = null
             PrototypeState(message = "已退出当前账号")
         }
     }
