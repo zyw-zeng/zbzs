@@ -3,8 +3,9 @@ package cn.zbzs.liveassistant
 fun main() {
     val usage = ProviderUsageSnapshot("own-workspace", "2026-11-29", "2026-11-28T16:15:00+00:00",
         "2026-11-29T16:00:00Z", ProviderUsageCount(9, null), ProviderUsageCount(1, 0))
-    val lines = checkNotNull(providerUsageLines("own-workspace", usage))
+    val lines = checkNotNull(providerUsageLines("own-workspace", usage.copy(commentCount = 12)))
     check(lines.any { "北京时间 2026-11-29" in it })
+    check(lines.any { "今日评论  12 条" in it })
     check(lines.any { "2026-11-29 00:15:00" in it })
     check(lines.any { "2026-11-30 00:00:00" in it })
     check(lines.any { "MiniMax" in it && "已尝试 9 次" in it && "无每日上限" in it })

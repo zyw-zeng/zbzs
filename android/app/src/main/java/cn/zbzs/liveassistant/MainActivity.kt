@@ -2015,7 +2015,8 @@ class MainActivity : Activity() {
                         val deepseek = data.optJSONObject("deepseek")?.providerUsageCount()
                         if (minimax == null || deepseek == null) throw IOException("调用量不可用")
                         providerUsageLines(workspace, ProviderUsageSnapshot(data.text("workspace_id"),
-                            data.text("business_day"), data.text("as_of"), data.text("reset_at"), minimax, deepseek))
+                            data.text("business_day"), data.text("as_of"), data.text("reset_at"), minimax, deepseek,
+                            data.optLong("comment_count", -1).takeIf { it >= 0 }))
                             ?: throw IOException("调用量不可用")
                     }
                     main.post {

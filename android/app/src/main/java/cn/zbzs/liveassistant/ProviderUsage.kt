@@ -19,7 +19,8 @@ internal data class ProviderUsageCount(val used: Long, val limit: Long?) {
 }
 
 internal data class ProviderUsageSnapshot(val workspaceId: String, val businessDay: String, val asOf: String,
-                                          val resetAt: String, val minimax: ProviderUsageCount, val deepseek: ProviderUsageCount)
+                                          val resetAt: String, val minimax: ProviderUsageCount, val deepseek: ProviderUsageCount,
+                                          val commentCount: Long? = null)
 
 private val usageTimeZone = ZoneId.of("Asia/Shanghai")
 private val usageClock = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss", Locale.ROOT).withZone(usageTimeZone)
@@ -32,6 +33,12 @@ internal fun providerUsageLines(workspaceId: String, snapshot: ProviderUsageSnap
     if (day.toString() != snapshot.businessDay || !resetAt.isAfter(readAt)) return null
     val speech = snapshot.minimax.label("MiniMax 语音") ?: return null
     val model = snapshot.deepseek.label("DeepSeek 模型") ?: return null
-    return listOf("北京时间 $day", speech, model,
-        "重置时间  ${usageClock.format(resetAt)}", "读取时间  ${usageClock.format(readAt)}")
+    return buildList {
+        add("北京时间 $day")
+        snapshot.commentCount?.takeIf { it >= 0 }?.let { add("今日评论  $it 条") }
+        add(speech)
+        add(model)
+        add("重置时间  ${usageClock.format(resetAt)}")
+        add("读取时间  ${usageClock.format(readAt)}")
+    }
 }

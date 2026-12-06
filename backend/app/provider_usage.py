@@ -5,13 +5,14 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Request
 from pydantic import Field
-from sqlalchemy import BigInteger, CheckConstraint, Date, ForeignKey, String, select
+from sqlalchemy import BigInteger, CheckConstraint, Date, ForeignKey, String, func, select
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from .accounts import SHANGHAI, Input, audit, merchant
 from .contracts import ApiError, success
 from .db import Base, as_utc, get_db, get_read_snapshot, iso, utc_now
 from .models import Workspace
+from .runtime_models import CommentEvent, LiveSession
 from .mutations import idempotent, require_etag
 from .room_grants import lock_audited_workspace
 from .security import Principal, get_principal, require_admin, require_merchant
@@ -97,8 +98,15 @@ def usage_view(db: Session, workspace_id: str, now: datetime) -> dict:
     counts = dict(db.execute(select(WorkspaceProviderUsage.provider, WorkspaceProviderUsage.used).where(
         WorkspaceProviderUsage.workspace_id == workspace_id, WorkspaceProviderUsage.business_day == day,
     )).all())
+    day_start = datetime.combine(day, time.min, SHANGHAI)
+    day_end = datetime.combine(day + timedelta(days=1), time.min, SHANGHAI)
+    comment_count = db.scalar(select(func.count()).select_from(CommentEvent).join(
+        LiveSession, LiveSession.id == CommentEvent.session_id,
+    ).where(LiveSession.workspace_id == workspace_id,
+            CommentEvent.received_at >= day_start, CommentEvent.received_at < day_end)) or 0
     return {"workspace_id": workspace_id, "business_day": day.isoformat(), "as_of": iso(now),
             "reset_at": iso(datetime.combine(day + timedelta(days=1), time.min, SHANGHAI)),
+            "comment_count": comment_count,
             **{provider: {"used": counts.get(provider, 0),
                           "limit": getattr(limits, f"{provider}_limit") if limits else None} for provider in PROVIDERS},
             "revision": limits.revision if limits else 1}
