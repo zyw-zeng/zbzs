@@ -1267,8 +1267,8 @@ class MainActivity : Activity() {
             if (canEdit() && factRoomCanWrite(room)) saveFact(scope, room, readDraft())
         }.isEnabled = !busy && mayWrite
         if (saved != null) {
-            card.action("发布并生成 15 条话术") {
-                if (canEdit() && factRoomCanWrite(room)) publishFactWorkflow(scope, room, readDraft(), 15)
+            card.action("发布并生成话术") {
+                if (canEdit() && factRoomCanWrite(room)) openFactPublishCountDialog(scope, room, readDraft(), false)
             }.isEnabled = !busy && mayWrite
             card.action("发布草稿", false) {
                 if (canEdit() && factRoomCanWrite(room)) updateFactPublication(scope, room, readDraft(), "publish")
@@ -1283,8 +1283,8 @@ class MainActivity : Activity() {
                 }
             }
         } else {
-            card.action("发布并生成 15 条话术") {
-                if (canEdit() && factRoomCanWrite(room)) createAndPublishFactWorkflow(scope, room, readDraft(), 15)
+            card.action("发布并生成话术") {
+                if (canEdit() && factRoomCanWrite(room)) openFactPublishCountDialog(scope, room, readDraft(), true)
             }.isEnabled = !busy && mayWrite
         }
     }
@@ -1449,6 +1449,29 @@ class MainActivity : Activity() {
             applyFact(room, result)
             notice = "商品已发布，知识库、$count 条话术和音频已准备"
         }
+    }
+
+    private fun openFactPublishCountDialog(scope: LoginScope, room: FactRoomEditor, draft: FactDraft, create: Boolean) {
+        if (!factRoomIsCurrent(scope, room) || busy) return
+        val content = linear().apply { setPadding(dp(22), dp(6), dp(22), dp(10)) }
+        val count = content.field("生成话术条数", "15", "1 至 50", InputType.TYPE_CLASS_NUMBER)
+        content.description("发布前会依次确认知识库、话术并准备音频。")
+        val dialog = AlertDialog.Builder(this).setTitle("发布并生成话术")
+            .setView(ScrollView(this).apply { addView(content) })
+            .setPositiveButton("继续", null).setNegativeButton("取消", null).create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val value = count.text.toString().trim().toIntOrNull()
+                if (value == null || value !in 1..50) {
+                    count.error = "请输入 1 至 50 的整数"
+                    return@setOnClickListener
+                }
+                dialog.dismiss()
+                if (create) createAndPublishFactWorkflow(scope, room, draft, value)
+                else publishFactWorkflow(scope, room, draft, value)
+            }
+        }
+        dialog.show()
     }
 
     private fun factKey(room: FactRoomEditor, signature: String): String =

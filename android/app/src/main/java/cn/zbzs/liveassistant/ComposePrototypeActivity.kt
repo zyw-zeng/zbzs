@@ -361,6 +361,8 @@ private fun PrototypeLive(modifier: Modifier, snapshot: PrototypeState, controll
 private fun PrototypeContent(modifier: Modifier, snapshot: PrototypeState, controller: PrototypeController) {
     var product by rememberSaveable { mutableStateOf("") }
     var fact by rememberSaveable { mutableStateOf("") }
+    var countText by rememberSaveable { mutableStateOf("15") }
+    val count = countText.toIntOrNull()?.takeIf { it in 1..50 } ?: 0
     LazyColumn(modifier.fillMaxSize().padding(horizontal = 18.dp), contentPadding = PaddingValues(top = 28.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         item { Text("内容", color = PrototypeInk, fontSize = 30.sp, fontWeight = FontWeight.Bold); Text("录入商品事实，自动生成知识库与讲解话术", color = PrototypeMuted, fontSize = 13.sp) }
         item {
@@ -368,7 +370,8 @@ private fun PrototypeContent(modifier: Modifier, snapshot: PrototypeState, contr
                 Text("录入商品事实", color = PrototypeInk, fontWeight = FontWeight.Bold, fontSize = 18.sp); Spacer(Modifier.height(10.dp))
                 OutlinedTextField(product, { product = it }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("商品名") }); Spacer(Modifier.height(10.dp))
                 OutlinedTextField(fact, { fact = it }, Modifier.fillMaxWidth(), minLines = 3, label = { Text("商品事实 / 卖点") }); Spacer(Modifier.height(12.dp))
-                GradientButton("发布并生成 15 条话术", enabled = !snapshot.loading && snapshot.rooms.isNotEmpty()) { controller.publishProduct(product, fact); product = ""; fact = "" }
+                OutlinedTextField(countText, { countText = it }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("生成话术条数（1-50）") }); Spacer(Modifier.height(12.dp))
+                GradientButton("发布并生成话术", enabled = !snapshot.loading && snapshot.rooms.isNotEmpty() && count > 0) { controller.publishProduct(product, fact, count); product = ""; fact = "" }
                 if (snapshot.rooms.isEmpty()) Text("暂无授权直播间，无法提交商品事实。", color = PrototypeWarning, fontSize = 12.sp)
             }
         }
