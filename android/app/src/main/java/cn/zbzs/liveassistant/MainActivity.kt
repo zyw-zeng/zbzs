@@ -682,6 +682,11 @@ class MainActivity : Activity() {
                 live?.text("room_label")?.takeIf(String::isNotEmpty)?.let { description(it) }
                 description(if (live?.text("source") == "fixture") "本地联调" else "抖音评论源")
             }
+            val sceneDevice = live?.text("device_id").orEmpty().ifEmpty { deviceId }
+            if (sceneDevice.isNotEmpty()) description("设备  \${sceneDevice.takeLast(8)}")
+            currentSceneStatus.confirmedAt?.let {
+                description("状态更新时间  \${DIAGNOSTIC_TIME.format(it.atZone(ZoneId.systemDefault()))}")
+            }
             heading("预检摘要", 16)
             val selectedRoomId = live?.text("room_id").orEmpty().ifEmpty { this@MainActivity.selectedRoom }
             val selectedRoomInfo = rooms.firstOrNull { it.text("id") == selectedRoomId }
