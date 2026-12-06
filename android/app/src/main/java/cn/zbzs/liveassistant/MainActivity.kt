@@ -427,11 +427,12 @@ class MainActivity : Activity() {
                 setPadding(dp(12), dp(5), dp(12), dp(5))
                 this.background = rounded(Color.argb(224, 255, 255, 255), 22, Color.argb(145, 255, 255, 255))
                 elevation = dp(3).toFloat()
-                listOf("直播", "回复", "设备", "我的").forEach { tab ->
-                    val item = button(tab, currentPage == tab) {
+                listOf("直播", "内容", "我的").forEach { tab ->
+                    val targetPage = if (tab == "内容") "回复" else tab
+                    val item = button(tab, currentPage == targetPage) {
                         failure = ""
                         notice = ""
-                        if (tab != currentPage) {
+                        if (targetPage != currentPage) {
                             cancelVoicePreview("已停止试听。")
                             cancelLoopback()
                             liveViewEpoch++
@@ -444,13 +445,13 @@ class MainActivity : Activity() {
                             playbackRequestedAt = null
                             currentSceneStatus = currentSceneStatus.awaitingRead()
                         }
-                        currentPage = tab
+                        currentPage = targetPage
                         render()
-                        if (tab == "直播") {
+                        if (targetPage == "直播") {
                             if (!needsLocalSceneRestore()) refreshComments()
                             else if (!restoringLocalScene) restoreLocalScene()
                         }
-                        if (tab == "回复") {
+                        if (targetPage == "回复") {
                             api.loginScope?.let { scope ->
                                 factRooms.selection(scope)?.takeIf { it.items == null }?.let { loadKnowledge(scope, it) }
                             }
@@ -712,6 +713,10 @@ class MainActivity : Activity() {
                 PlaybackService.stop()
                 usb.stop()
                 notice = "已停止本机送音"
+                render()
+            }
+            action("检查 USB 音频设备", false) {
+                currentPage = "设备"
                 render()
             }
             if (live != null) action(if (history) "最近场次诊断" else "场次诊断", false) { showDiagnostics(live.text("id")) }
@@ -1650,6 +1655,10 @@ class MainActivity : Activity() {
     private fun devicePage(page: LinearLayout) {
         page.description("现场联调")
         page.heading("USB 设备")
+        page.action("返回直播", false) {
+            currentPage = "直播"
+            render()
+        }
         status(page)
         page.card().apply {
             heading("设备连接", 18)
@@ -1812,6 +1821,10 @@ class MainActivity : Activity() {
                 }) description("部分回复资料暂未更新，可在「回复」单独重试。")
             action("同步配置", false) { reload() }
             api.loginScope?.takeIf(foregroundAuth::ownsLogin)?.let { scope ->
+                action("设备管理", false) {
+                    currentPage = "设备"
+                    render()
+                }
                 action("今日服务调用", false) { showProviderUsage(scope) }
                 action("修改密码", false) { showPasswordChange(scope) }
                 action("打开网页数据端", false) {
