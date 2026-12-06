@@ -89,6 +89,7 @@ private class PrototypeController(private val activity: Activity) {
     private val jobs: ExecutorService = Executors.newSingleThreadExecutor()
     private val api: LiveApi
     private var pendingProductKey: String? = null
+    private var pendingSessionKey: Pair<String, String>? = null
     val state = mutableStateOf(PrototypeState())
 
     init { AppState.initialize(activity); api = AppState.api }
@@ -129,13 +130,17 @@ private class PrototypeController(private val activity: Activity) {
         submit {
             if (current == null || current.text("status") in listOf("ended", "stopping", "failed", "interrupted")) {
                 val readiness = api.call("GET", "app/rooms/${encode(roomId)}/start-readiness?mode=attended&device_id=${encode(state.value.deviceId)}&narration_enabled=false", expectedScope = scope).data
+                val signature = "$roomId\n${state.value.deviceId}\nattended\nfalse"
+                val createKey = pendingSessionKey?.takeIf { it.first == signature }?.second
+                    ?: UUID.randomUUID().toString().also { pendingSessionKey = signature to it }
                 val created = api.call("POST", "app/sessions",
                     json("room_id" to roomId, "device_id" to state.value.deviceId, "mode" to "attended", "narration_enabled" to false),
-                    idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope).data
+                    idempotencyKey = createKey, expectedScope = scope).data
                 val latest = if (created.text("status") == "ready") api.call(
                     "POST", "app/sessions/${encode(created.text("id"))}/controls",
                     json("action" to "start", "expected_generation" to created.optLong("generation", -1L)),
                     idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope).data else created
+                pendingSessionKey = null
                 snapshot(scope, state.value.deviceId, api.user, readiness.text("status").ifEmpty { "已完成开播检查" } + "，已提交助播启动").copy(session = latest)
             } else {
                 val action = when (current.text("status")) {
@@ -211,6 +216,7 @@ private class PrototypeController(private val activity: Activity) {
         submit {
             api.logout()
             pendingProductKey = null
+            pendingSessionKey = null
             PrototypeState(message = "已退出当前账号")
         }
     }
