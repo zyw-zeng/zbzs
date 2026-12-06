@@ -2064,7 +2064,7 @@ class MainActivity : Activity() {
                 content.removeAllViews()
                 content.description("正在读取已绑定设备…")
                 commentJobs.execute {
-                    val result = runCatching { api.call("GET", "app/installations", expectedScope = scope,
+                    val result = runCatching { api.call("GET", "app/installations?include_last_online=true", expectedScope = scope,
                         canSend = open::get).data }
                     main.post {
                         if (!showing()) return@post
@@ -2083,7 +2083,9 @@ class MainActivity : Activity() {
                                     else -> "离线"
                                 }
                                 val usb = if (item.optBoolean("usb_ready")) "USB 音频已就绪" else "USB 音频待核对"
-                                content.description("${item.text("label").ifEmpty { "未命名设备" }} · $status\n$usb")
+                                val lastOnline = item.text("last_online_at").takeIf(String::isNotEmpty)
+                                    ?.let(::diagnosticTime) ?: "暂无记录"
+                                content.description("${item.text("label").ifEmpty { "未命名设备" }} · $status\n$usb · 最后在线 $lastOnline")
                                 if (id.isNotEmpty() && item.text("status") != "revoked") {
                                     content.action("停用此设备", false) {
                                         confirm("停用设备", "停用后该设备的播放凭据立即失效。") {

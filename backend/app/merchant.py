@@ -346,14 +346,20 @@ def installation_data(install: Installation) -> dict:
             "workspace_id": install.workspace_id, "created_at": iso(install.created_at)}
 
 
-def managed_installation_data(install: Installation, usb_ready: bool | None = None) -> dict:
+def managed_installation_data(install: Installation, usb_ready: bool | None = None,
+                              last_online_at: datetime | None = None,
+                              include_last_online: bool = False) -> dict:
     status = "offline"
     if install.revoked_at is not None:
         status = "revoked"
     elif usb_ready is not None:
         status = "online"
-    return {"id": install.id, "label": install.label, "created_at": iso(install.created_at),
-            "revoked_at": iso(install.revoked_at), "status": status, "usb_ready": bool(usb_ready and status == "online")}
+    result = {"id": install.id, "label": install.label, "created_at": iso(install.created_at),
+              "revoked_at": iso(install.revoked_at), "status": status,
+              "usb_ready": bool(usb_ready and status == "online")}
+    if include_last_online:
+        result["last_online_at"] = iso(last_online_at)
+    return result
 
 
 @router.get("/app/installations")
@@ -361,7 +367,8 @@ def list_installations(request: Request, limit: int = Query(default=25, ge=1, le
                        cursor: str | None = Query(default=None, max_length=200),
                        principal: Principal = Depends(require_merchant), db: Session = Depends(get_db)):
     now = utc_now()
-    query = select(Installation, DeviceSignal.usb_ready).outerjoin(DeviceSignal, and_(
+    include_last_online = request.query_params.get("include_last_online") == "true"
+    query = select(Installation, DeviceSignal.usb_ready, DeviceSignal.seen_at).outerjoin(DeviceSignal, and_(
         DeviceSignal.device_id == Installation.id, DeviceSignal.workspace_id == Installation.workspace_id,
         DeviceSignal.is_fresh(now),
     )).where(Installation.workspace_id == principal.workspace_id, Installation.user_id == principal.user_id)
@@ -370,7 +377,8 @@ def list_installations(request: Request, limit: int = Query(default=25, ge=1, le
         query = query.where(or_(Installation.created_at < created,
                                 and_(Installation.created_at == created, Installation.id < row_id)))
     rows = db.execute(query.order_by(Installation.created_at.desc(), Installation.id.desc()).limit(limit + 1)).all()
-    items = [managed_installation_data(install, usb_ready) for install, usb_ready in rows[:limit]]
+    items = [managed_installation_data(install, usb_ready, seen_at, include_last_online)
+             for install, usb_ready, seen_at in rows[:limit]]
     marker = pack_cursor(rows[limit - 1][0].created_at, rows[limit - 1][0].id) if len(rows) > limit else None
     return success(request, {"items": items, "next_cursor": marker, "as_of": iso(now)}, headers=REDACT_HEADERS)
 
