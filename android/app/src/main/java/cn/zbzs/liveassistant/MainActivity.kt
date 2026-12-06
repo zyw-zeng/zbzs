@@ -188,6 +188,7 @@ class MainActivity : Activity() {
     private var checkedQualification: Pair<LoginScope, String>? = null
     private var qualificationStatus: TextView? = null
     private var refreshingSession = false
+    private var installationDialog: AlertDialog? = null
 
     private val statusPoll = object : Runnable {
         override fun run() {
@@ -332,6 +333,7 @@ class MainActivity : Activity() {
         diagnosticDialog?.dismiss()
         audioReadinessDialog?.dismiss()
         providerUsageDialog?.dismiss()
+        installationDialog?.dismiss()
         startReadinessDialog?.dismiss()
         transferDialog?.dismiss()
         sceneEndDialog?.dismiss()
@@ -1947,10 +1949,8 @@ class MainActivity : Activity() {
                 }) description("部分内容资料暂未更新，可在「内容」单独重试。")
             action("同步配置", false) { reload() }
             api.loginScope?.takeIf(foregroundAuth::ownsLogin)?.let { scope ->
-                action("设备管理", false) {
-                    currentPage = "设备"
-                    render()
-                }.isEnabled = qualificationActive && !busy
+                action("设备管理", false) { showInstallationManager(scope) }
+                    .isEnabled = qualificationActive && !busy
                 action("今日服务调用", false) { showProviderUsage(scope) }.isEnabled = qualificationActive && !busy
                 action("修改密码", false) { showPasswordChange(scope) }.isEnabled = qualificationActive && !busy
                 action("打开网页数据端", false) {
@@ -2038,6 +2038,95 @@ class MainActivity : Activity() {
         }
         providerUsageDialog = dialog
         dialog.show()
+    }
+
+    private fun showInstallationManager(scope: LoginScope) {
+        if (busy || !loggedIn || currentPage != "我的" || !foregroundAuth.ownsLogin(scope) || !api.isCurrent(scope)) return
+        installationDialog?.dismiss()
+        val panel = linear().apply { setPadding(dp(22), dp(6), dp(22), dp(10)) }
+        val content = linear().apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+        panel.addView(content)
+        val dialog = AlertDialog.Builder(this).setTitle("设备管理")
+            .setView(ScrollView(this).apply { addView(panel) })
+            .setPositiveButton("关闭", null).setNeutralButton("刷新", null).create()
+        val open = AtomicBoolean(true)
+        fun showing() = installationDialog === dialog && dialog.isShowing && !isDestroyed && loggedIn &&
+            currentPage == "我的" && foregroundAuth.ownsLogin(scope) && api.isCurrent(scope)
+        dialog.setOnDismissListener {
+            open.set(false)
+            if (installationDialog === dialog) installationDialog = null
+        }
+        dialog.setOnShowListener {
+            val refresh = dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
+            fun load() {
+                if (!showing()) return
+                refresh.isEnabled = false
+                content.removeAllViews()
+                content.description("正在读取已绑定设备…")
+                commentJobs.execute {
+                    val result = runCatching { api.call("GET", "app/installations", expectedScope = scope,
+                        canSend = open::get).data }
+                    main.post {
+                        if (!showing()) return@post
+                        refresh.isEnabled = true
+                        content.removeAllViews()
+                        result.onSuccess { data ->
+                            val items = data.optJSONArray("items")
+                            if (items == null || items.length() == 0) {
+                                content.description("暂无已绑定设备。")
+                            } else for (index in 0 until items.length()) {
+                                val item = items.optJSONObject(index) ?: continue
+                                val id = item.text("id")
+                                val status = when (item.text("status")) {
+                                    "online" -> "在线"
+                                    "revoked" -> "已停用"
+                                    else -> "离线"
+                                }
+                                val usb = if (item.optBoolean("usb_ready")) "USB 音频已就绪" else "USB 音频待核对"
+                                content.description("${item.text("label").ifEmpty { "未命名设备" }} · $status\n$usb")
+                                if (id.isNotEmpty() && item.text("status") != "revoked") {
+                                    content.action("停用此设备", false) {
+                                        confirm("停用设备", "停用后该设备的播放凭据立即失效。") {
+                                            revokeInstallation(scope, id, dialog)
+                                        }
+                                    }
+                                }
+                            }
+                        }.onFailure { error ->
+                            content.description((error as? ApiError)?.message ?: "暂时无法读取设备列表，请刷新重试。")
+                                .setTextColor(ERROR)
+                        }
+                    }
+                }
+            }
+            refresh.setOnClickListener { load() }
+            load()
+        }
+        installationDialog = dialog
+        dialog.show()
+    }
+
+    private fun revokeInstallation(scope: LoginScope, installationId: String, dialog: AlertDialog) {
+        if (!api.isCurrent(scope) || !foregroundAuth.ownsLogin(scope)) return
+        commentJobs.execute {
+            val result = runCatching {
+                api.call("POST", "app/installations/$installationId/revoke", json("reason" to "商户在 Android 设备管理中停用"),
+                    idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope).data
+            }
+            main.post {
+                if (!dialog.isShowing) return@post
+                result.onSuccess {
+                    if (installationId == deviceId) {
+                        PlaybackService.stop()
+                        usb.stop()
+                        deviceId = ""
+                    }
+                    notice = "设备已停用，旧播放凭据已撤销。"
+                    dialog.dismiss()
+                    render()
+                }.onFailure { failure = (it as? ApiError)?.message ?: "设备停用结果待核对，请刷新设备列表。"; render() }
+            }
+        }
     }
 
     private fun JSONObject.providerUsageCount(): ProviderUsageCount? {
