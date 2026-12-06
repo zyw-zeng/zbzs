@@ -734,8 +734,8 @@ class MainActivity : Activity() {
     }
 
     private fun repliesPage(page: LinearLayout) {
-        page.description("话术与声音")
-        page.heading("常用回复")
+        page.description("商品事实、讲解话术与声音")
+        page.heading("内容")
         status(page)
         page.showRoomConfigurationStatus()
         faqRoomCard(page)
@@ -1818,7 +1818,7 @@ class MainActivity : Activity() {
             showRoomConfigurationStatus()
             if (listOf(voiceRead.state, faqRead.state).any {
                     it == SharedContentReadState.STALE || it == SharedContentReadState.UNAVAILABLE
-                }) description("部分回复资料暂未更新，可在「回复」单独重试。")
+                }) description("部分内容资料暂未更新，可在「内容」单独重试。")
             action("同步配置", false) { reload() }
             api.loginScope?.takeIf(foregroundAuth::ownsLogin)?.let { scope ->
                 action("设备管理", false) {
