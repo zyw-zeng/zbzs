@@ -72,6 +72,7 @@ def test_provider_limits_admin_policy_version_merchant_scope_and_audit(client):
     etag = initial_response.headers["ETag"]
     assert initial_response.headers["Cache-Control"] == "private, no-store"
     assert initial["workspace_id"] == account["workspace_id"] and initial["revision"] == 1
+    assert initial["comment_count"] == 0
     assert initial["minimax"] == initial["deepseek"] == {"used": 0, "limit": None}
     assert send(client, "GET", path, web).status_code == 403
     assert send(client, "GET", "/provider-usage", admin).status_code == 403
@@ -95,6 +96,7 @@ def test_provider_limits_admin_policy_version_merchant_scope_and_audit(client):
         usage = data(response)
         assert response.headers["Cache-Control"] == "private, no-store"
         assert usage["workspace_id"] == account["workspace_id"] and usage["revision"] == 2
+        assert usage["comment_count"] == 0
         assert (usage["minimax"], usage["deepseek"]) == (saved["minimax"], saved["deepseek"])
         assert datetime.fromisoformat(usage["reset_at"]) > datetime.fromisoformat(usage["as_of"])
     with client.app.state.session_factory() as db:
