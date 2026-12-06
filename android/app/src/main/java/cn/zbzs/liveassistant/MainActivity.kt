@@ -72,15 +72,15 @@ private class AmbientBackdrop(private val baseColor: Int) : Drawable() {
 
     override fun draw(canvas: Canvas) {
         canvas.drawColor(baseColor)
-        val radius = (width.coerceAtLeast(height) * 0.72f).coerceAtLeast(1f)
-        drawGlow(canvas, width * 0.12f, height * 0.08f, Color.argb(42, 99, 102, 241), radius)
-        drawGlow(canvas, width * 0.92f, height * 0.62f, Color.argb(34, 14, 165, 233), radius * 0.82f)
+        val radius = (bounds.width().coerceAtLeast(bounds.height()) * 0.72f).coerceAtLeast(1f)
+        drawGlow(canvas, bounds.width() * 0.12f, bounds.height() * 0.08f, Color.argb(42, 99, 102, 241), radius)
+        drawGlow(canvas, bounds.width() * 0.92f, bounds.height() * 0.62f, Color.argb(34, 14, 165, 233), radius * 0.82f)
         paint.shader = null
     }
 
     private fun drawGlow(canvas: Canvas, x: Float, y: Float, color: Int, radius: Float) {
         paint.shader = RadialGradient(x, y, radius, color, Color.TRANSPARENT, Shader.TileMode.CLAMP)
-        canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), paint)
+        canvas.drawRect(0f, 0f, bounds.width().toFloat(), bounds.height().toFloat(), paint)
     }
 
     override fun setAlpha(alpha: Int) = Unit
@@ -425,7 +425,7 @@ class MainActivity : Activity() {
             background.addView(LinearLayout(this).apply {
                 gravity = Gravity.CENTER
                 setPadding(dp(12), dp(5), dp(12), dp(5))
-                background = rounded(Color.argb(224, 255, 255, 255), 22, Color.argb(145, 255, 255, 255))
+                this.background = rounded(Color.argb(224, 255, 255, 255), 22, Color.argb(145, 255, 255, 255))
                 elevation = dp(3).toFloat()
                 listOf("直播", "回复", "设备", "我的").forEach { tab ->
                     val item = button(tab, currentPage == tab) {
