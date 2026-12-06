@@ -1280,6 +1280,10 @@ class MainActivity : Activity() {
                     }
                 }
             }
+        } else {
+            card.action("发布并生成 15 条话术") {
+                if (canEdit() && factRoomCanWrite(room)) createAndPublishFactWorkflow(scope, room, readDraft(), 15)
+            }.isEnabled = !busy && mayWrite
         }
     }
 
@@ -1396,6 +1400,39 @@ class MainActivity : Activity() {
                 idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope)
             api.call("POST", "products/$id/publish", json(), etag = confirmedKnowledge.etag,
                 idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope)
+        }) { result ->
+            applyFact(room, result)
+            notice = "商品已发布，知识库、$count 条话术和音频已准备"
+        }
+    }
+
+    private fun createAndPublishFactWorkflow(scope: LoginScope, room: FactRoomEditor, draft: FactDraft, count: Int) {
+        val payload = factPayload(draft.form) ?: return
+        payload.put("room_id", room.roomId)
+        val requestKey = factKey(room, "create-publish:$payload")
+        submitFact(scope, room, {
+            val created = api.call("POST", "products", payload, idempotencyKey = requestKey, expectedScope = scope)
+                .also { checkFactRoom(room, it.data) }
+            val id = created.data.text("id")
+            if (id.isEmpty()) throw IOException("服务器未返回商品编号")
+            api.call("POST", "products/$id/enrich", json(),
+                idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope)
+            val confirmedKnowledge = api.call("POST", "products/$id/knowledge", json(),
+                idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope)
+            val narration = api.call("POST", "products/$id/narration/generate", json("count" to count),
+                idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope)
+            val items = narration.data.optJSONArray("items") ?: throw IOException("服务器未返回生成的话术")
+            val lineIds = (0 until items.length()).mapNotNull {
+                items.optJSONObject(it)?.text("id")?.takeIf(String::isNotEmpty)
+            }
+            if (lineIds.isEmpty()) throw IOException("服务器未生成有效话术")
+            api.call("POST", "products/$id/narration/confirm", json("line_ids" to JSONArray(lineIds)),
+                idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope)
+            api.call("POST", "products/$id/audio", json(),
+                idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope)
+            api.call("POST", "products/$id/publish", json(), etag = confirmedKnowledge.etag,
+                idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope)
+                .also { checkFactRoom(room, it.data, id) }
         }) { result ->
             applyFact(room, result)
             notice = "商品已发布，知识库、$count 条话术和音频已准备"
@@ -1891,6 +1928,8 @@ class MainActivity : Activity() {
             qualificationStatus = description("").apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
             updateQualificationStatus()
             description("服务地址  ${api.origin}")
+            description("应用版本  ${BuildConfig.VERSION_NAME}")
+            description("绑定设备  ${deviceId.takeIf(String::isNotEmpty)?.takeLast(8) ?: "待登记"}")
             description("共享配置版本  ${config?.data?.text("revision").orEmpty().ifEmpty { "待同步" }}")
             showRoomConfigurationStatus()
             if (listOf(voiceRead.state, faqRead.state).any {
