@@ -1927,6 +1927,10 @@ class MainActivity : Activity() {
             description("账号  " + api.user?.text("username").orEmpty())
             qualificationStatus = description("").apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
             updateQualificationStatus()
+            val qualificationActive = api.user?.let {
+                accountQualificationActive(it.text("status"), it.text("valid_until"))
+            } == true
+            if (!qualificationActive) description("账号当前不可执行直播操作，请联系管理员确认服务资格。")
             description("服务地址  ${api.origin}")
             description("应用版本  ${BuildConfig.VERSION_NAME}")
             description("绑定设备  ${deviceId.takeIf(String::isNotEmpty)?.takeLast(8) ?: "待登记"}")
@@ -1940,12 +1944,12 @@ class MainActivity : Activity() {
                 action("设备管理", false) {
                     currentPage = "设备"
                     render()
-                }
-                action("今日服务调用", false) { showProviderUsage(scope) }
-                action("修改密码", false) { showPasswordChange(scope) }
+                }.isEnabled = qualificationActive && !busy
+                action("今日服务调用", false) { showProviderUsage(scope) }.isEnabled = qualificationActive && !busy
+                action("修改密码", false) { showPasswordChange(scope) }.isEnabled = qualificationActive && !busy
                 action("打开网页数据端", false) {
                     if (currentPage == "我的") openMerchantReports(scope)
-                }
+                }.isEnabled = qualificationActive && !busy
             }
             action("退出当前设备") {
                 confirm("退出登录", "退出前停止本机送音。") {

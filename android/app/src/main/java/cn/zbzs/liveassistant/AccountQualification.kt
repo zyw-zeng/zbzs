@@ -17,3 +17,9 @@ internal fun accountQualificationText(status: String, validUntil: String): Strin
     }.getOrNull()
     return "使用资格  $state\n有效期至  " + (lastDay?.let { "$it（北京时间）" } ?: "待确认")
 }
+
+internal fun accountQualificationActive(status: String, validUntil: String, now: Instant = Instant.now()): Boolean {
+    if (status != "active") return false
+    val expiry = runCatching { Instant.parse(validUntil) }.getOrNull() ?: return false
+    return expiry.isAfter(now)
+}
