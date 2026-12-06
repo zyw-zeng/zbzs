@@ -103,7 +103,7 @@ internal class ServiceOriginPolicy(configured: String, private val debug: Boolea
 }
 
 private data class LoginSession(val scope: LoginScope, val accessToken: String, val refreshToken: String,
-                                val user: JSONObject?)
+                                val user: JSONObject?, val rememberDevice: Boolean)
 
 internal object AppState {
     lateinit var api: LiveApi
@@ -130,7 +130,7 @@ internal class LiveApi(context: Context) {
     private val passwordChangeClient by lazy { client.newBuilder().retryOnConnectionFailure(false).build() }
 
     private val storedOrigin: String get() = runCatching { prefs.getString("origin", "") }.getOrNull().orEmpty()
-    val origin: String get() = if (BuildConfig.DEBUG) storedOrigin else originPolicy.configuredOrigin
+    val origin: String get() = if (BuildConfig.DEBUG) session?.scope?.origin ?: storedOrigin else originPolicy.configuredOrigin
     val canLogin: Boolean get() = originPolicy.canLogin
     @Volatile
     private var session: LoginSession? = null
@@ -150,7 +150,8 @@ internal class LiveApi(context: Context) {
         get() = prefs.getString("active_session", "") ?: ""
         set(value) { prefs.edit().putString("active_session", value).apply() }
 
-    fun login(username: String, password: String, debugAddress: String? = null): JSONObject {
+    fun login(username: String, password: String, debugAddress: String? = null,
+              rememberDevice: Boolean = true): JSONObject {
         val candidate = originPolicy.loginOrigin(debugAddress.orEmpty())
         val attempt = synchronized(this) { ++loginAttempt }
         val response = execute(candidate, "POST", "auth/login",
@@ -158,7 +159,8 @@ internal class LiveApi(context: Context) {
         val account = response.data.optJSONObject("user") ?: throw IOException("服务器未返回账号资料")
         synchronized(this) {
             if (attempt != loginAttempt) throw loginChanged()
-            replaceSession(LoginScope(candidate), response.data, account, clearScene = true)
+            replaceSession(LoginScope(candidate), response.data, account, clearScene = true,
+                rememberDevice = rememberDevice)
         }
         return account
     }
@@ -335,12 +337,13 @@ internal class LiveApi(context: Context) {
     }
 
     private fun replaceSession(scope: LoginScope, data: JSONObject, account: JSONObject?,
-                               clearScene: Boolean = false): LoginSession {
+                               clearScene: Boolean = false, rememberDevice: Boolean? = null): LoginSession {
         val token = data.text("access_token")
         val refresh = data.text("refresh_token")
         if (token.isEmpty() || refresh.isEmpty()) throw IOException("服务器返回的登录会话不完整")
-        vault.write(scope.origin, refresh, clearScene)
-        return LoginSession(scope, token, refresh, account).also { session = it }
+        val keep = rememberDevice ?: session?.rememberDevice ?: true
+        vault.write(scope.origin, refresh, clearScene, keep)
+        return LoginSession(scope, token, refresh, account, keep).also { session = it }
     }
 
     private fun loginChanged() = IOException("登录已更新，请重新操作")
@@ -380,15 +383,20 @@ private class TokenVault(private val prefs: android.content.SharedPreferences) {
     private val alias = "zbzs-live-refresh-v1"
     private val valueKey = "encrypted_session"
 
-    fun write(origin: String, value: String, clearScene: Boolean) {
+    fun write(origin: String, value: String, clearScene: Boolean, rememberDevice: Boolean = true) {
         val encrypted = runCatching {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, key())
             Base64.encodeToString(cipher.iv + cipher.doFinal(value.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)
         }.getOrNull()
-        val editor = prefs.edit().putString("origin", origin)
+        val editor = prefs.edit()
         if (clearScene) editor.remove("active_session").remove("installation")
-        if (encrypted == null) editor.remove(valueKey) else editor.putString(valueKey, encrypted)
+        if (rememberDevice) {
+            editor.putString("origin", origin)
+            if (encrypted == null) editor.remove(valueKey) else editor.putString(valueKey, encrypted)
+        } else {
+            editor.remove(valueKey).remove("origin")
+        }
         editor.commit()
     }
 

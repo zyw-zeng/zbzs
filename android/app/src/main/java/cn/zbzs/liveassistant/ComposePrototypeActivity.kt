@@ -102,8 +102,8 @@ private class PrototypeController(private val activity: Activity) {
         }
     }
 
-    fun login(username: String, password: String, debugOrigin: String) = submit {
-        val account = api.login(username.trim(), password, debugOrigin.trim().ifEmpty { null })
+    fun login(username: String, password: String, debugOrigin: String, rememberDevice: Boolean) = submit {
+        val account = api.login(username.trim(), password, debugOrigin.trim().ifEmpty { null }, rememberDevice)
         val scope = api.loginScope ?: throw IOException("服务器未返回登录会话")
         val device = api.registerInstallation(scope)
         snapshot(scope, device, account, "登录成功")
@@ -271,7 +271,7 @@ private fun PrototypeLogin(controller: PrototypeController, snapshot: PrototypeS
                 OutlinedTextField(password, { password = it }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("密码") }, placeholder = { Text("输入登录密码") }, visualTransformation = PasswordVisualTransformation(), shape = RoundedCornerShape(14.dp))
                 if (BuildConfig.DEBUG) { Spacer(Modifier.height(10.dp)); OutlinedTextField(origin, { origin = it }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("调试服务地址") }, placeholder = { Text("http://10.0.2.2:8010") }, shape = RoundedCornerShape(14.dp)) }
                 Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(rememberDevice, { rememberDevice = it }); Text("记住本机", color = PrototypeMuted, fontSize = 13.sp) }
-                GradientButton("登录并进入工作台", enabled = !snapshot.loading && username.isNotBlank() && password.isNotBlank()) { controller.login(username, password, origin) }
+                GradientButton("登录并进入工作台", enabled = !snapshot.loading && username.isNotBlank() && password.isNotBlank()) { controller.login(username, password, origin, rememberDevice) }
                 if (snapshot.error.isNotEmpty()) Text(snapshot.error, color = PrototypeDanger, fontSize = 13.sp)
                 TextButton(onClick = controller::openFullActivity) { Text("先查看离线 USB 自检说明", color = PrototypePrimary) }
             }

@@ -492,6 +492,13 @@ class MainActivity : Activity() {
         val username = page.field("账号", usernameValue, "请输入商户账号")
         val password = page.field("密码", passwordValue, "请输入密码",
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        val rememberDevice = CheckBox(this).apply {
+            text = "记住本机"
+            setTextColor(INK)
+            buttonTintList = ColorStateList.valueOf(ACCENT)
+            isChecked = true
+        }
+        page.addView(rememberDevice, LinearLayout.LayoutParams(-1, dp(48)))
         page.action(if (busy) "正在连接…" else "登录") {
             server?.let { serverAddress = it.text.toString() }
             usernameValue = username.text.toString().trim()
@@ -503,7 +510,7 @@ class MainActivity : Activity() {
             }
             getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(password.windowToken, 0)
             submit({
-                api.login(usernameValue, passwordValue, server?.let { serverAddress })
+                api.login(usernameValue, passwordValue, server?.let { serverAddress }, rememberDevice.isChecked)
             }) {
                 PlaybackService.stop()
                 signOut()
