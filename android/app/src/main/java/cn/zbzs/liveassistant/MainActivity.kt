@@ -2467,6 +2467,13 @@ class MainActivity : Activity() {
 
     private fun connectDevice(request: DeviceConnectionRequest) {
         if (deviceConnectionRequest !== request) return
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            deviceConnectionRequest = null
+            failure = "通知权限未开启，无法保证通知栏急停可见。请允许通知后重新连接设备。"
+            render()
+            return
+        }
         if (busy || !deviceConnectionVisible(request) || PlaybackService.channelOpenOrStarting() ||
             request.requireVerifiedUsb && !verifiedUsb() || api.installationRevoked) {
             deviceConnectionRequest = null
@@ -4481,7 +4488,17 @@ class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, results)
-        if (requestCode == NOTIFICATION_PERMISSION) deviceConnectionRequest?.let(::connectDevice)
+        if (requestCode == NOTIFICATION_PERMISSION) {
+            val request = deviceConnectionRequest
+            val granted = Build.VERSION.SDK_INT < 33 ||
+                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+            if (request != null && granted) connectDevice(request)
+            else if (request != null) {
+                deviceConnectionRequest = null
+                failure = "通知权限未开启，无法保证通知栏急停可见。请允许通知后重新连接设备。"
+                render()
+            }
+        }
         if (requestCode == RECORD_PERMISSION) {
             val scope = api.loginScope
             if (!loopbackPermission.take(scope, foregroundAuth.foregroundVisit, PlaybackStatus.stopVersion.get()) ||

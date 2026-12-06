@@ -125,6 +125,8 @@ internal class PlaybackService : Service() {
     private var lastSceneFrame: PlaybackSceneFrame? = null
     private val stopAcknowledgements = PlaybackStopAcknowledgements()
     private var lastFinished = "尚无送音记录"
+    private var lastReceiptStatus = ""
+    private var lastReceiptAt = ""
     private var noticeIssue: PlaybackNotice? = null
     private var lastNotice: PlaybackNotice? = null
     private var noticeUsbReady = false
@@ -330,13 +332,18 @@ internal class PlaybackService : Service() {
         renewal = null
     }
 
-    private fun routeMessage(type: String): JSONObject {
+    private fun routeMessage(type: String, usbReadyOverride: Boolean? = null, routeOverride: String? = null): JSONObject {
         val route = audio.route()
-        val usbReady = VerifiedRoute.matches(route)
+        val usbReady = usbReadyOverride ?: VerifiedRoute.matches(route)
         noticeUsbReady = usbReady
+        val routeLabel = (routeOverride ?: route.label).take(100).takeUnless { it.contains('\u0000') }.orEmpty()
         return json("v" to 1, "type" to type, "payload" to json(
             "usb_ready" to usbReady,
-            "route" to route.label.ifEmpty { "USB 未连接" }
+            "route" to routeLabel.ifEmpty { "USB 未连接" },
+            "device_version" to BuildConfig.VERSION_NAME,
+            "last_seq" to (lastSequence ?: 0L),
+            "last_receipt_status" to lastReceiptStatus,
+            "last_receipt_at" to lastReceiptAt,
         ))
     }
 
@@ -665,6 +672,8 @@ internal class PlaybackService : Service() {
         }
         if (socket !== job.socket || state == "playing" && job.stopped) return
         job.ack += 1
+        lastReceiptStatus = state
+        lastReceiptAt = Instant.now().toString()
         job.socket.send(json("v" to 1, "type" to "playback_ack",
             "event_id" to UUID.randomUUID().toString(), "ack_seq" to job.ack,
             "session_id" to job.lease.session, "task_id" to job.taskId,
@@ -758,8 +767,9 @@ internal class PlaybackService : Service() {
         runningService = null
         main.removeCallbacks(heartbeat)
         stopAudio("已执行本机急停")
-        socket?.send(json("v" to 1, "type" to "route_status", "payload" to
-            json("usb_ready" to false, "route" to "local_stop")).toString())
+        lastReceiptStatus = "stopped"
+        lastReceiptAt = Instant.now().toString()
+        socket?.send(routeMessage("route_status", usbReadyOverride = false, routeOverride = "local_stop").toString())
         stopSelf()
     }
 
