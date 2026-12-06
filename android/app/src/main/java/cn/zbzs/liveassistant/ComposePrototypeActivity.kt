@@ -189,7 +189,9 @@ private class PrototypeController(private val activity: Activity) {
                 json("line_ids" to JSONArray(lineIds)), idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope)
             val audio = api.call("POST", "products/${encode(id)}/audio", json(),
                 idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope)
-            if (audio.data.optInt("generated", -1) < audio.data.optInt("total", -1)) {
+            val generated = audio.data.optInt("generated", -1)
+            val total = audio.data.optInt("total", -1)
+            if (generated < 0 || total < 0 || generated < total) {
                 throw IOException("讲解音频尚未全部生成，请稍后重试")
             }
             val published = api.call("POST", "products/${encode(id)}/publish", json(), etag = confirmedKnowledge.etag,
