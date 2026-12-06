@@ -680,6 +680,38 @@ class MainActivity : Activity() {
                 live?.text("room_label")?.takeIf(String::isNotEmpty)?.let { description(it) }
                 description(if (live?.text("source") == "fixture") "本地联调" else "抖音评论源")
             }
+            heading("预检摘要", 16)
+            val selectedRoomId = live?.text("room_id").orEmpty().ifEmpty { this@MainActivity.selectedRoom }
+            val selectedRoomInfo = rooms.firstOrNull { it.text("id") == selectedRoomId }
+            val authorization = when {
+                selectedRoomId.isEmpty() -> "待选择直播间"
+                roomsReadFailed -> "暂无法读取授权"
+                selectedRoomInfo == null -> "待配置授权"
+                selectedRoomInfo.optBoolean("allow_playback") -> "值守播报已授权"
+                else -> "仅允许影子观察"
+            }
+            val source = when {
+                live == null -> "待开播检查"
+                live.text("source") == "fixture" -> "本地联调已连接"
+                live.text("source").isNotEmpty() -> "抖音评论源已连接"
+                else -> "待检查评论源"
+            }
+            val voice = when {
+                voiceRead.state == SharedContentReadState.LOADING && voices.isEmpty() -> "正在读取音色"
+                voiceRead.state == SharedContentReadState.UNAVAILABLE -> "暂无法读取音色"
+                config?.data?.text("voice_profile_id").orEmpty().isEmpty() -> "未设置默认音色"
+                else -> "默认音色已配置"
+            }
+            val usb = when {
+                live?.text("mode") != "attended" && live == null -> "影子观察无需 USB"
+                verifiedUsb() && PlaybackStatus.connected -> "USB 回送与设备通道正常"
+                verifiedUsb() -> "USB 回送已通过，待连接设备"
+                else -> "USB 音频待验证"
+            }
+            description("直播间授权  $authorization")
+            description("评论源  $source")
+            description("音色  $voice")
+            description("USB 音频  $usb")
             sessionStatus = description("").apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
             sessionRecovery = description("").apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
             if (!history) {
@@ -1233,6 +1265,9 @@ class MainActivity : Activity() {
             if (canEdit() && factRoomCanWrite(room)) saveFact(scope, room, readDraft())
         }.isEnabled = !busy && mayWrite
         if (saved != null) {
+            card.action("发布并生成 15 条话术") {
+                if (canEdit() && factRoomCanWrite(room)) publishFactWorkflow(scope, room, readDraft(), 15)
+            }.isEnabled = !busy && mayWrite
             card.action("发布草稿", false) {
                 if (canEdit() && factRoomCanWrite(room)) updateFactPublication(scope, room, readDraft(), "publish")
             }.isEnabled = !busy && mayWrite
@@ -1329,6 +1364,41 @@ class MainActivity : Activity() {
         }) { result ->
             applyFact(room, result, if (action == "withdraw") draft.form else null)
             notice = if (action == "publish") "商品事实已发布" else "已撤回商品事实，草稿已保留"
+        }
+    }
+
+    private fun publishFactWorkflow(scope: LoginScope, room: FactRoomEditor, draft: FactDraft, count: Int) {
+        val saved = draft.saved ?: return
+        val current = factPayload(draft.form) ?: return
+        val stored = factPayload(FactForm.from(saved.data)) ?: return
+        if (current.toString() != stored.toString()) {
+            failure = "请先保存当前填写，再发布并生成话术。"
+            render()
+            return
+        }
+        val id = saved.data.text("id")
+        submitFact(scope, room, {
+            val confirmedKnowledge = api.call("POST", "products/$id/enrich", json(),
+                idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope).let {
+                api.call("POST", "products/$id/knowledge", json(),
+                    idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope)
+            }
+            val narration = api.call("POST", "products/$id/narration/generate", json("count" to count),
+                idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope)
+            val items = narration.data.optJSONArray("items") ?: throw IOException("服务器未返回生成的话术")
+            val lineIds = (0 until items.length()).mapNotNull {
+                items.optJSONObject(it)?.text("id")?.takeIf(String::isNotEmpty)
+            }
+            if (lineIds.isEmpty()) throw IOException("服务器未生成有效话术")
+            api.call("POST", "products/$id/narration/confirm", json("line_ids" to JSONArray(lineIds)),
+                idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope)
+            api.call("POST", "products/$id/audio", json(),
+                idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope)
+            api.call("POST", "products/$id/publish", json(), etag = confirmedKnowledge.etag,
+                idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope)
+        }) { result ->
+            applyFact(room, result)
+            notice = "商品已发布，知识库、$count 条话术和音频已准备"
         }
     }
 

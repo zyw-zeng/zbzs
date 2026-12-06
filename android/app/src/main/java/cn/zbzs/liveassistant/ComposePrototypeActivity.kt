@@ -176,13 +176,22 @@ private class PrototypeController(private val activity: Activity) {
                 idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope)
             val id = created.data.text("id")
             if (id.isEmpty()) throw IOException("服务器未返回商品编号")
-            val published = api.call("POST", "products/${encode(id)}/publish", json(), etag = created.etag,
+            api.call("POST", "products/${encode(id)}/enrich", json(),
                 idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope)
-            api.call("POST", "products/${encode(id)}/enrich", json(), idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope)
-            api.call("POST", "products/${encode(id)}/knowledge", json(), idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope)
-            api.call("POST", "products/${encode(id)}/narration/generate", json("count" to count),
+            val confirmedKnowledge = api.call("POST", "products/${encode(id)}/knowledge", json(),
                 idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope)
-            snapshot(scope, state.value.deviceId, api.user, "商品已发布，知识库与 $count 条话术正在就绪").copy(
+            val narration = api.call("POST", "products/${encode(id)}/narration/generate", json("count" to count),
+                idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope)
+            val narrationItems = narration.data.optJSONArray("items") ?: throw IOException("服务器未返回生成的话术")
+            val lineIds = (0 until narrationItems.length()).mapNotNull { narrationItems.optJSONObject(it)?.text("id")?.takeIf(String::isNotEmpty) }
+            if (lineIds.isEmpty()) throw IOException("服务器未生成有效话术")
+            api.call("POST", "products/${encode(id)}/narration/confirm",
+                json("line_ids" to JSONArray(lineIds)), idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope)
+            api.call("POST", "products/${encode(id)}/audio", json(),
+                idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope)
+            val published = api.call("POST", "products/${encode(id)}/publish", json(), etag = confirmedKnowledge.etag,
+                idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope)
+            snapshot(scope, state.value.deviceId, api.user, "商品已发布，知识库、$count 条话术和音频已准备").copy(
                 products = listOf(published.data) + state.value.products.filter { it.text("id") != id })
         }
     }
