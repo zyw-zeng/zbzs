@@ -31,21 +31,26 @@ class NarrationLineAudioKey:
 
 
 def published_line_keys(db, workspace_id, room_id, voice, *, target=None):
-    rows = db.execute(select(NarrationLine.id, NarrationLine.text, NarrationLine.emotion).join(
+    rows = db.execute(select(NarrationLine.id, NarrationLine.text, NarrationLine.emotion, NarrationLine.emotion_segments).join(
         ProductFact, ProductFact.id == NarrationLine.fact_id,
     ).where(NarrationLine.workspace_id == workspace_id, ProductFact.room_id == room_id,
             ProductFact.published_revision.is_not(None), NarrationLine.enabled.is_(True))).all()
     if target is not None and target.line_id not in {row.id for row in rows}:
         return
-    for line_id, text, emotion in rows:
+    for line_id, text, emotion, emotion_segments in rows:
         if target is not None and line_id != target.line_id:
             continue
         for seg_index, seg_text in enumerate(split_segments(text)):
             if target is not None and seg_index != target.segment_index:
                 continue
+            segment_emotion = emotion
+            if isinstance(emotion_segments, list) and seg_index < len(emotion_segments):
+                item = emotion_segments[seg_index]
+                if isinstance(item, dict):
+                    segment_emotion = item.get("emotion")
             instruction = DEFAULT_QWEN_INSTRUCTION if voice.provider == QWEN_TTS else None
             yield NarrationLineAudioKey(line_id, workspace_id, seg_text, voice.id, voice.provider_voice_id,
-                                        voice.availability_revision, voice.provider, voice.model, emotion,
+                                        voice.availability_revision, voice.provider, voice.model, segment_emotion,
                                         instruction,
                                         segment_index=seg_index)
 

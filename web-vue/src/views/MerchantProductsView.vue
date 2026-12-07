@@ -31,6 +31,7 @@ interface NarrationLine {
   text: string;
   angle: string | null;
   emotion: string | null;
+  emotion_segments: Array<{ text: string; emotion: string | null }>;
   status: string;
   audio_ready: boolean;
 }
@@ -637,6 +638,9 @@ onMounted(load);
           <div class="narration-main">
             <template v-if="selectedLine">
               <p class="muted small">#{{ selectedLine.position }} · {{ selectedLine.angle || '无角度' }}</p>
+              <div v-if="selectedLine.emotion_segments?.length" class="segment-emotions">
+                <span v-for="(segment, index) in selectedLine.emotion_segments" :key="index" class="tag violet">片段 {{ index + 1 }} · {{ segment.emotion || '自然' }}</span>
+              </div>
               <p class="narration-text">{{ selectedLine.text }}</p>
               <div class="actions" style="margin-top:10px;">
                 <button v-if="selectedLine.status !== 'confirmed'" class="btn small" @click="confirmLine(selectedLine)">确认这条</button>

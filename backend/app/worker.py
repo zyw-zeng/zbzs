@@ -625,7 +625,14 @@ def _narration_emotion(db, task) -> str | None:
     evidence = db.scalar(select(CommentEvent.evidence).where(CommentEvent.id == task.comment_id))
     line_id = evidence.get("line_id") if isinstance(evidence, dict) else None
     line = db.get(NarrationLine, line_id) if isinstance(line_id, str) else None
-    return line.emotion if line is not None else None
+    if line is None:
+        return None
+    segment_index = evidence.get("segment") if isinstance(evidence, dict) else None
+    if isinstance(segment_index, int) and isinstance(line.emotion_segments, list) and segment_index < len(line.emotion_segments):
+        item = line.emotion_segments[segment_index]
+        if isinstance(item, dict):
+            return item.get("emotion")
+    return line.emotion
 
 
 def _generation_ready(now: datetime, kind: str | None):
