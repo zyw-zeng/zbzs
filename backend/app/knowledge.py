@@ -33,6 +33,18 @@ from .security import Principal, get_principal, require_merchant
 router = APIRouter()
 
 
+def _narration_model_error(error: SelectorError) -> ApiError:
+    """将模型失败转换为前端可展示的错误，避免短模板伪装成完整话术。"""
+    reason = error.code
+    if reason == "model_unavailable":
+        return ApiError(503, "model_unavailable", "未配置可用的大模型，请先检查供应商、API Key 和模型配置。", {"reason": reason})
+    if reason == "model_timeout":
+        return ApiError(504, "model_timeout", "大模型响应超时，本条话术没有生成，请稍后重试。", {"reason": reason})
+    if reason == "model_invalid_result":
+        return ApiError(502, "model_invalid_result", "大模型返回的话术不是完整直播稿，本条没有保存，请重试或检查模型配置。", {"reason": reason})
+    return ApiError(502, "model_call_failed", "大模型生成话术失败，本条没有保存，请稍后重试。", {"reason": reason})
+
+
 class FactFields(Input):
     product: str | None = Field(default=None, min_length=1, max_length=80)
     fact: str | None = Field(default=None, min_length=1, max_length=20000)
@@ -456,11 +468,10 @@ def generate_narration_one(fact_id: str, payload: NarrationGenerateOne, request:
         # The model needs the requested sequence number to vary the angle.
         text, angle, emotion, emotion_segments = asyncio.run(router.generate_narration(
             fact.product, fact.fact, payload.position, model=model, knowledge=fact.knowledge))
-    except SelectorError:
-        lines = narration_lines_for(snapshot, router, 1, model)
-        fallback = lines[0] if lines else (fact.product, fact.product, None)
-        text, angle, emotion = fallback[:3]
-        emotion_segments = fallback[3] if len(fallback) > 3 else []
+    except SelectorError as error:
+        # 已配置模型但调用失败时不能静默保存短模板，否则页面会误显示“完整话术”。
+        # 兜底模板只保留给明确允许降级的离线/演示流程。
+        raise _narration_model_error(error) from None
     with request.app.state.session_factory() as db:
         reserve_sqlite_writer(db)
 
