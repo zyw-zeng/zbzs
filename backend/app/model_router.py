@@ -126,6 +126,13 @@ _NARRATION_EDITORIAL_RE = re.compile(
     r"解决[^。！？\n]{0,30}痛点|[（(][^）)]{0,80}(?:痛点|镜头|动作|音效|停顿|编稿)[^）)]*[）)]"
 )
 
+_NARRATION_PUNCTUATION_RE = re.compile(r"[\s，、；。！？：,.!?;:]+")
+
+
+def _narration_content(text: str) -> str:
+    """去掉空白和句读后比较正文，允许模型调整换行和分段标点。"""
+    return _NARRATION_PUNCTUATION_RE.sub("", text)
+
 
 def _narration_from_text(text: str) -> tuple[str, str, str | None, list[dict[str, str | None]]]:
     try:
@@ -168,7 +175,9 @@ def _narration_from_text(text: str) -> tuple[str, str, str | None, list[dict[str
                 if segment_emotion is not None and (not isinstance(segment_emotion, str) or segment_emotion not in NARRATION_EMOTIONS):
                     raise ValueError
                 segments.append({"text": item["text"].strip(), "emotion": segment_emotion})
-            if "".join(item["text"] for item in segments).replace(" ", "") not in narration.replace(" ", ""):
+            # 模型常把片段换行，或把句末标点放在相邻片段边界。比较正文内容，
+            # 避免这些无意义的格式差异触发整条话术降级为短模板。
+            if _narration_content("".join(item["text"] for item in segments)) != _narration_content(narration):
                 raise ValueError
         return narration, angle.strip(), emotion, segments
     except (ValueError, RecursionError):
