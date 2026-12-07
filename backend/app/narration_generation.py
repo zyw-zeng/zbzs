@@ -91,21 +91,29 @@ def refresh_narration_lines(db, fact: ProductFact, router: ModelSelectorRouter |
     replace_narration_lines(db, fact, narration_lines_for(fact, router, count, model), status)
 
 
-def split_segments(text: str, max_chars: int = 48) -> list[str]:
-    """按中文标点把长话术切成送音段，每段不超过 max_chars（默认 48 字，约 10 秒，适配 12 秒音频上限）。"""
+def split_segments(text: str, max_chars: int = 56) -> list[str]:
+    """按自然语义切分送音段，优先保留完整短句，避免在汉字中间硬切。"""
+    punctuation = "，、；。！？："
+    sentence_end = "；。！？"
     segments: list[str] = []
     buffer = ""
     for char in text:
         buffer += char
-        if char in "。！？；" or len(buffer) >= max_chars:
-            content = buffer.strip()
-            if content and any(ch.isalnum() for ch in content):
-                segments.append(content)
+        if char in sentence_end and len(buffer.strip()) >= 24:
+            segments.append(buffer.strip())
             buffer = ""
+        elif len(buffer) >= max_chars:
+            split_at = max((index for index, item in enumerate(buffer) if item in punctuation), default=-1)
+            if split_at >= 20:
+                segments.append(buffer[:split_at + 1].strip())
+                buffer = buffer[split_at + 1:]
+            else:
+                segments.append(buffer.strip())
+                buffer = ""
     content = buffer.strip()
-    if content and any(ch.isalnum() for ch in content):
+    if content:
         segments.append(content)
-    return segments or ([text.strip()] if text.strip() and any(ch.isalnum() for ch in text) else [])
+    return [segment for segment in segments if any(ch.isalnum() for ch in segment)]
 
 
 def random_narration_line(db, workspace_id: str, exclude_id: str | None = None) -> NarrationLine | None:

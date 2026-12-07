@@ -344,11 +344,23 @@ def _narration_lines(db, fact: ProductFact) -> list[NarrationLine]:
     ).order_by(NarrationLine.position)))
 
 
-def _concat_wav(parts: list[bytes]) -> bytes | None:
-    """把同一话术的多段音频拼回一条完整音频。"""
+def _pause_ms(text: str) -> int:
+    """根据片段末尾标点确定主播自然停顿长度。"""
+    value = text.rstrip()
+    if value.endswith(("。", "！", "？")):
+        return 320
+    if value.endswith(("；", "：")):
+        return 220
+    if value.endswith(("，", "、")):
+        return 120
+    return 180
+
+
+def _concat_wav(parts: list[bytes], pauses_ms: list[int] | None = None) -> bytes | None:
+    """把同一话术的多段音频拼回一条完整音频，并在片段之间加入停顿。"""
     frames = bytearray()
     params = None
-    for data in parts:
+    for index, data in enumerate(parts):
         try:
             with wave.open(io.BytesIO(data), "rb") as reader:
                 current = reader.getparams()
@@ -358,6 +370,9 @@ def _concat_wav(parts: list[bytes]) -> bytes | None:
                         params.nchannels, params.sampwidth, params.framerate):
                     return None
                 frames.extend(reader.readframes(reader.getnframes()))
+                if pauses_ms is not None and index < len(parts) - 1:
+                    silence_frames = int(params.framerate * pauses_ms[index] / 1000)
+                    frames.extend(b"\x00" * silence_frames * params.nchannels * params.sampwidth)
         except (EOFError, wave.Error):
             return None
     if params is None or not frames:
@@ -379,7 +394,8 @@ def line_audio(line_id: str, request: Request, principal: Principal = Depends(re
     ).order_by(NarrationLineAudio.segment_index)).all()
     if not rows:
         raise ApiError(404, "audio_not_ready", "该话术还没有生成音频")
-    wav = _concat_wav([row.wav for row in rows])
+    segment_texts = split_segments(line.text)
+    wav = _concat_wav([row.wav for row in rows], [_pause_ms(text) for text in segment_texts])
     if wav is None:
         raise ApiError(404, "audio_not_ready", "该话术音频不可用")
     return Response(content=wav, media_type="audio/wav", headers=REDACT_HEADERS)

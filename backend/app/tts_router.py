@@ -18,7 +18,13 @@ QWEN_TTS = "qwen_tts"
 SUPPORTED_PROVIDERS = (MINIMAX, COSYVOICE, QWEN_TTS)
 QWEN_EMOTIONS = frozenset({"excited", "amazed", "empathetic", "serious", "curious",
                            "laughing", "giggles"})
-DEFAULT_QWEN_INSTRUCTION = "你是一名热情、自然、有感染力的电商直播主播，表达亲切清晰，不持续亢奋。"
+DEFAULT_QWEN_INSTRUCTION = (
+    "你是一名有经验的电商直播主播，像真人一样连续讲解。"
+    "整体热情、自然、有感染力，重点卖点加强语气和重音，普通说明保持自然。"
+    "逗号处短暂停顿，句号、问句和感叹句处自然停顿，段落之间稍长停顿。"
+    "不要机械连读，不要每句话使用相同音高。开场亲切有活力，讲解清晰，回应疑虑时真诚，购买引导自然。"
+    "语速适中，重点部分可以稍快，数字和规格要清楚，不要持续亢奋，也不要像客服或新闻播报。"
+)
 
 
 # 管理端可随时更换的供应商配置（数据库覆盖，优先级高于环境变量）。
