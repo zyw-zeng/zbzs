@@ -130,7 +130,8 @@ async def apply_batch(engine, command, args, pending, tts, profile, counts):
             counts[status] += 1
             continue
         try:
-            audio = await synthesize_voice(tts, key.text, key.provider, key.provider_voice_id, key.model)
+            audio = await synthesize_voice(tts, key.text, key.provider, key.provider_voice_id, key.model,
+                                           getattr(key, "emotion", None), getattr(key, "tts_instruction", None))
         except (TtsError, TimeoutError):
             counts["failed"] += 1
             continue

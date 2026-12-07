@@ -35,8 +35,8 @@ class FakeQwen:
     def __init__(self):
         self.calls = []
 
-    async def synthesize(self, text, voice_id, model=None):
-        self.calls.append((text, voice_id, model))
+    async def synthesize(self, text, voice_id, model=None, instruction=None):
+        self.calls.append((text, voice_id, model, instruction))
         return AudioResult(b"qwen", 1)
 
 
@@ -48,6 +48,16 @@ def test_router_selects_profile_provider_and_model():
     assert asyncio.run(router.synthesize_voice("你好", "aliyun_cosyvoice", "long", "cosyvoice-v3")) == AudioResult(b"cosyvoice", 1)
     assert minimax.calls == [("你好", "female")]
     assert cosyvoice.calls == [("你好", "long", "cosyvoice-v3")]
+
+
+def test_qwen_emotion_is_rendered_as_tag_and_instruction():
+    router = TTSRouter(FakeMiniMax(), FakeCosyVoice(), FakeQwen())
+    assert asyncio.run(router.synthesize_voice("商品卖点", "qwen_tts", "long",
+                                               "qwen-audio-3.1-tts-flash", "excited")) == AudioResult(b"qwen", 1)
+    assert router._providers["qwen_tts"].calls == [
+        ("[excited]商品卖点", "long", "qwen-audio-3.1-tts-flash",
+         "你是一名热情、自然、有感染力的电商直播主播，表达亲切清晰，不持续亢奋。")
+    ]
 
 
 def test_legacy_two_argument_fake_remains_supported():

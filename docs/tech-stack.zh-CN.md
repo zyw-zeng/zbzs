@@ -42,7 +42,7 @@
 | --- | --- | --- |
 | 供应商 | MiniMax / 阿里云 CosyVoice / Qwen-Audio-TTS | 管理员全局录入，商户选默认 |
 | 模型 | MiniMax `speech-2.8-turbo` / CosyVoice `cosyvoice-v3-plus` / Qwen `qwen-audio-3.1-tts-flash` | |
-| 情绪控制 | Qwen-Audio-TTS `instruction` + 情绪标签（`[excited]` 等 29 个，写进 `text`） | 直播主播风格与逐句情绪 |
+| 情绪控制 | 话术 `emotion` 白名单 → Qwen-Audio-TTS `instruction` + `[emotion]` 标签；情绪进入音频缓存指纹 | 直播主播风格与逐句情绪，弹幕回复保持自然交流 |
 | 输出 | WAV 24kHz / 16bit / 单声道 | 超 12 秒整条拒绝 |
 | 限流 | Qwen `qwen-audio-3.1-tts-flash` = 180 QPM | 讲解预合成 + 缓存，弹幕实时合成远低于上限 |
 

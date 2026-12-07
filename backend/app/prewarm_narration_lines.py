@@ -8,9 +8,11 @@ from sqlalchemy import select
 from .audio_cache import audio_fingerprint, valid_audio, verified_audio
 from .knowledge_models import ProductFact
 from .narration_audio import NarrationLineAudio
+from .narration_generation import split_segments
 from .narration_runtime import MAX_NARRATION_MS
 from .models import NarrationLine
 from .prewarm_audio import PrewarmCommand, prewarm
+from .tts_router import DEFAULT_QWEN_INSTRUCTION, QWEN_TTS
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,27 +25,36 @@ class NarrationLineAudioKey:
     voice_revision: int = 1
     provider: str = "minimax"
     model: str | None = None
+    emotion: str | None = None
+    tts_instruction: str | None = None
+    segment_index: int = 0
 
 
 def published_line_keys(db, workspace_id, room_id, voice, *, target=None):
-    rows = db.execute(select(NarrationLine.id, NarrationLine.text).join(
+    rows = db.execute(select(NarrationLine.id, NarrationLine.text, NarrationLine.emotion).join(
         ProductFact, ProductFact.id == NarrationLine.fact_id,
     ).where(NarrationLine.workspace_id == workspace_id, ProductFact.room_id == room_id,
             ProductFact.published_revision.is_not(None), NarrationLine.enabled.is_(True))).all()
     if target is not None and target.line_id not in {row.id for row in rows}:
         return
-    for line_id, text in rows:
+    for line_id, text, emotion in rows:
         if target is not None and line_id != target.line_id:
             continue
-        yield NarrationLineAudioKey(line_id, workspace_id, text, voice.id, voice.provider_voice_id,
-                                    voice.availability_revision, voice.provider, voice.model)
+        for seg_index, seg_text in enumerate(split_segments(text)):
+            if target is not None and seg_index != target.segment_index:
+                continue
+            instruction = DEFAULT_QWEN_INSTRUCTION if voice.provider == QWEN_TTS else None
+            yield NarrationLineAudioKey(line_id, workspace_id, seg_text, voice.id, voice.provider_voice_id,
+                                        voice.availability_revision, voice.provider, voice.model, emotion,
+                                        instruction,
+                                        segment_index=seg_index)
 
 
 def read_line_audio(db, key, profile):
     fingerprint = audio_fingerprint(key, profile)
     if fingerprint is None:
         return None
-    cached = db.get(NarrationLineAudio, key.line_id)
+    cached = db.get(NarrationLineAudio, (key.line_id, key.segment_index))
     if cached is None or cached.cache_key != fingerprint:
         return None
     return verified_audio(cached.wav, cached.duration_ms, cached.sha256, MAX_NARRATION_MS)
@@ -54,11 +65,14 @@ def store_line_audio(db, key, profile, audio):
     if fingerprint is None or not valid_audio(audio, MAX_NARRATION_MS):
         return False
     parent = db.get(NarrationLine, key.line_id)
-    if parent is None or parent.text != key.text or not parent.enabled:
+    if parent is None or not parent.enabled:
         return False
-    cached = db.get(NarrationLineAudio, key.line_id, populate_existing=True)
+    segments = split_segments(parent.text)
+    if key.segment_index >= len(segments) or segments[key.segment_index] != key.text:
+        return False
+    cached = db.get(NarrationLineAudio, (key.line_id, key.segment_index), populate_existing=True)
     if cached is None:
-        cached = NarrationLineAudio(line_id=key.line_id)
+        cached = NarrationLineAudio(line_id=key.line_id, segment_index=key.segment_index)
         db.add(cached)
     cached.cache_key = fingerprint
     cached.wav = audio.wav

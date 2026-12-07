@@ -16,6 +16,9 @@ MINIMAX = "minimax"
 COSYVOICE = "aliyun_cosyvoice"
 QWEN_TTS = "qwen_tts"
 SUPPORTED_PROVIDERS = (MINIMAX, COSYVOICE, QWEN_TTS)
+QWEN_EMOTIONS = frozenset({"excited", "amazed", "empathetic", "serious", "curious",
+                           "laughing", "giggles"})
+DEFAULT_QWEN_INSTRUCTION = "你是一名热情、自然、有感染力的电商直播主播，表达亲切清晰，不持续亢奋。"
 
 
 # 管理端可随时更换的供应商配置（数据库覆盖，优先级高于环境变量）。
@@ -27,24 +30,29 @@ def load_overrides(db) -> None:
     global _overrides
     _overrides = {
         row.provider: {"api_key": row.api_key, "endpoint": row.endpoint, "model": row.model}
-        for row in db.scalars(select(ProviderConfig))
+        for row in db.scalars(select(ProviderConfig)) if row.provider in SUPPORTED_PROVIDERS
     }
 
 
-def save_override(db, provider: str, api_key: str, endpoint: str, model: str) -> None:
-    """保存供应商配置并更新运行中的覆盖。"""
+def save_override(db, provider: str, api_key: str, endpoint: str, model: str | None = None) -> None:
+    """保存供应商配置并更新运行中的覆盖（空字段保留原值）。"""
     global _overrides
     row = db.get(ProviderConfig, provider)
+    previous = {"api_key": row.api_key if row else "", "endpoint": row.endpoint if row else "",
+                "model": row.model if row else ""}
+    effective = {"api_key": api_key or previous["api_key"],
+                 "endpoint": endpoint or previous["endpoint"],
+                 "model": model or previous["model"]}
     if row is None:
-        row = ProviderConfig(provider=provider, api_key=api_key, endpoint=endpoint, model=model)
+        row = ProviderConfig(provider=provider, **effective)
         db.add(row)
     else:
-        row.api_key = api_key
-        row.endpoint = endpoint
-        row.model = model
+        row.api_key = effective["api_key"]
+        row.endpoint = effective["endpoint"]
+        row.model = effective["model"]
         row.updated_at = utc_now()
     db.flush()
-    _overrides[provider] = {"api_key": api_key, "endpoint": endpoint, "model": model}
+    _overrides[provider] = effective
 
 
 def _apply_overrides(tts: "TTSRouter") -> None:
@@ -116,11 +124,17 @@ class TTSRouter:
         return SUPPORTED_PROVIDERS
 
     async def synthesize_voice(self, text: str, provider: str, provider_voice_id: str,
-                               model: str | None = None) -> AudioResult:
+                               model: str | None = None, emotion: str | None = None,
+                               instruction: str | None = None) -> AudioResult:
         selected = self._providers.get(provider)
         if selected is None:
             raise TtsError("tts_provider_unavailable")
-        if provider in (COSYVOICE, QWEN_TTS):
+        if provider == QWEN_TTS:
+            valid_emotion = emotion if emotion in QWEN_EMOTIONS else None
+            marked_text = f"[{valid_emotion}]{text}" if valid_emotion else text
+            return await selected.synthesize(marked_text, provider_voice_id, model=model,
+                                             instruction=instruction or DEFAULT_QWEN_INSTRUCTION)
+        if provider == COSYVOICE:
             return await selected.synthesize(text, provider_voice_id, model=model)
         if model:
             return await selected.synthesize(text, provider_voice_id, model=model)
@@ -138,11 +152,15 @@ class TTSRouter:
 
 
 async def synthesize_voice(tts, text: str, provider: str, provider_voice_id: str,
-                           model: str | None = None) -> AudioResult:
+                           model: str | None = None, emotion: str | None = None,
+                           instruction: str | None = None) -> AudioResult:
     """Call a routed TTS instance while keeping existing fakes compatible."""
     route = getattr(tts, "synthesize_voice", None)
     if route is not None:
-        return await route(text, provider, provider_voice_id, model)
+        try:
+            return await route(text, provider, provider_voice_id, model, emotion, instruction)
+        except TypeError:
+            return await route(text, provider, provider_voice_id, model)
     if provider != MINIMAX:
         raise TtsError("tts_provider_unavailable")
     return await tts.synthesize(text, provider_voice_id)

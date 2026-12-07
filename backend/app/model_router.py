@@ -19,6 +19,7 @@ _BAILIAN_ENDPOINT = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/comp
 _BAILIAN_MODEL = "qwen-max"
 _DEEPSEEK_ENDPOINT = "https://api.deepseek.com/chat/completions"
 _DEEPSEEK_MODEL = "deepseek-flash"
+NARRATION_EMOTIONS = ("excited", "amazed", "empathetic", "serious", "curious", "laughing", "giggles")
 
 _PROVIDER_DEFAULTS = {
     BAILIAN: {"endpoint": _BAILIAN_ENDPOINT, "model": _BAILIAN_MODEL, "key_env": "ZBZS_BAILIAN_API_KEY",
@@ -44,8 +45,9 @@ _NARRATION_SYSTEM = (
     "5. 禁止输出商品资料中的章节标题、编号、项目符号、字段名、括号批注、镜头动作、音效提示或 Markdown。禁止出现“第一点、第二点、解决某某痛点、本条重点、以下是话术、主播可以说”等编稿语言。\n"
     "6. 购买引导要自然，不得编造“全网最低、限量、最后几单、保证有效”等绝对化或未经事实支持的承诺。\n"
     "7. 如果输入里有 feedback（上一版的不满意点），必须针对这些问题改写。\n"
-    "8. 只输出 JSON，不要解释、不要 Markdown 代码块。text 只能放主播实际要说的正文，angle 只是后台审核用的内部卖点标签，不能写进 text。\n"
-    '输出格式（严格 JSON）：{"text": "完整直播话术正文", "angle": "本场切入的卖点角度（一句话，20 字内）"}'
+    "8. 根据直播阶段选择一个情绪标签：开场或核心卖点可用 excited/amazed，疑虑回应可用 empathetic/serious，好奇引导可用 curious，局部笑声可用 laughing/giggles；普通自然语气返回 null。只能从白名单中选择。\n"
+    "9. 只输出 JSON，不要解释、不要 Markdown 代码块。text 只能放主播实际要说的正文，angle 和 emotion 只是后台合成用的字段，不能写进 text。\n"
+    '输出格式（严格 JSON）：{"text": "完整直播话术正文", "angle": "本场切入的卖点角度（一句话，20 字内）", "emotion": "excited/amazed/empathetic/serious/curious/laughing/giggles 或 null"}'
 )
 
 _KNOWLEDGE_SYSTEM = (
@@ -124,7 +126,7 @@ _NARRATION_EDITORIAL_RE = re.compile(
 )
 
 
-def _narration_from_text(text: str) -> tuple[str, str]:
+def _narration_from_text(text: str) -> tuple[str, str, str | None]:
     try:
         result = json.loads(text, object_pairs_hook=_json_object)
         if not isinstance(result, dict):
@@ -150,7 +152,10 @@ def _narration_from_text(text: str) -> tuple[str, str]:
         angle = result.get("angle")
         if not isinstance(angle, str):
             angle = ""
-        return narration, angle.strip()
+        emotion = result.get("emotion")
+        if emotion is not None and (not isinstance(emotion, str) or emotion not in NARRATION_EMOTIONS):
+            raise ValueError
+        return narration, angle.strip(), emotion
     except (ValueError, RecursionError):
         raise SelectorError("model_invalid_result") from None
 
@@ -336,7 +341,7 @@ class ModelSelectorRouter:
     async def generate_narration(self, product: str, fact: str, position: int,
                                  provider_name: str | None = None,
                                  feedback: str | None = None, model: str | None = None,
-                                 knowledge: dict | None = None) -> tuple[str, str]:
+                                 knowledge: dict | None = None) -> tuple[str, str, str | None]:
         """生成一段完整直播话术（不限字数），返回 (话术文本, 卖点角度)。feedback 为上一版的不满意点。"""
         provider = self._provider(provider_name)
         if provider is None:

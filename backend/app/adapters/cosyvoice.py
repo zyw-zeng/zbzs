@@ -102,7 +102,8 @@ class CosyVoiceTTS:
                    SAMPLE_WIDTH, AUDIO_CHANNELS, MAX_FRAMES]
         return hashlib.sha256(json.dumps(profile, separators=(",", ":")).encode("utf-8")).hexdigest()
 
-    async def synthesize(self, text: str, provider_voice_id: str, model: str | None = None) -> AudioResult:
+    async def synthesize(self, text: str, provider_voice_id: str, model: str | None = None,
+                         instruction: str | None = None) -> AudioResult:
         """Synthesize approved text and download the provider's short-lived WAV URL."""
         if (not text.strip() or len(text) >= 10_000 or not provider_voice_id.strip()):
             raise TtsError("tts_invalid_input")
@@ -111,10 +112,13 @@ class CosyVoiceTTS:
         if endpoint is None or not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", selected_model):
             raise TtsError("tts_unconfigured")
 
+        input_payload = {"text": text, "voice": provider_voice_id, "format": OUTPUT_FORMAT,
+                         "sample_rate": SAMPLE_RATE}
+        if instruction and instruction.strip():
+            input_payload["instruction"] = instruction.strip()
         payload = {
             "model": selected_model,
-            "input": {"text": text, "voice": provider_voice_id, "format": OUTPUT_FORMAT,
-                       "sample_rate": SAMPLE_RATE},
+            "input": input_payload,
         }
         try:
             async with asyncio.timeout(self._timeout):

@@ -132,6 +132,8 @@ Qwen-Audio-TTS（`qwen-audio-3.1-tts-flash` / `plus`）支持两层情绪控制�
 - 直播情绪白名单收窄为：控制类 `excited / amazed / empathetic / serious / curious`，富语言类 `laughing / giggles`。
 - 弹幕回复（线 1）播已审原文，情绪固定「自然交流」为主，不额外加兴奋标签。
 - 审核管「文字内容」，情绪标签是「合成层指令」，不改写文案本身。
+- 情绪从话术模型返回的 `emotion` 字段保存到 `NarrationLine`，生成音频时透传到 TTS；只有 Qwen-Audio-TTS 将白名单情绪写成 `[emotion]` 标签并传入主播 `instruction`，MiniMax 与 CosyVoice 保持纯正文合成。
+- 音频缓存指纹包含情绪和 `instruction`，切换情绪或主播指令后不会复用旧的普通音频。
 
 ### 5.2 限流（qwen-audio-3.1-tts-flash = 180 QPM）
 

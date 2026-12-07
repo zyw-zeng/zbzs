@@ -33,7 +33,7 @@ class NarrationAudio(Base):
 
 
 class NarrationLineAudio(Base):
-    """讲解话术行的私有音频缓存（商品资料发布时合成）。"""
+    """讲解话术行的私有音频缓存（商品资料发布时合成），按自然段切分为多段。"""
 
     __tablename__ = "narration_line_audio"
     __table_args__ = (
@@ -41,6 +41,7 @@ class NarrationLineAudio(Base):
     )
 
     line_id: Mapped[str] = mapped_column(ForeignKey("narration_lines.id", ondelete="CASCADE"), primary_key=True)
+    segment_index: Mapped[int] = mapped_column(primary_key=True, default=0, server_default="0")
     cache_key: Mapped[str] = mapped_column(String(64))
     wav: Mapped[bytes] = mapped_column(LargeBinary)
     sha256: Mapped[str] = mapped_column(String(64))
@@ -59,6 +60,8 @@ class NarrationAudioKey:
     voice_revision: int = 1
     provider: str = "minimax"
     model: str | None = None
+    emotion: str | None = None
+    tts_instruction: str | None = None
 
 
 def eligible_narration(key: NarrationAudioKey, *columns):

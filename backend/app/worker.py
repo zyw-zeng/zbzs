@@ -22,7 +22,7 @@ from .config import (
 )
 from .db import as_utc, create_engine_for, utc_now
 from .faq_audio import FaqAudioKey, read_faq_audio
-from .models import Entitlement, FallbackReply, Installation, Model, RoomGrant, WorkspaceModel, WorkspaceSettings
+from .models import Entitlement, FallbackReply, Installation, Model, NarrationLine, RoomGrant, WorkspaceModel, WorkspaceSettings
 from .model_router import ModelSelectorRouter
 from .narration_audio import NarrationAudioKey, read_narration_audio
 from .narration_runtime import MAX_NARRATION_MS, NARRATION_ORIGIN, current_task_content, disable_narration, enabled_voice
@@ -35,7 +35,7 @@ from .runtime import (controller_valid_until, device_route_ready, expire_active,
 from .runtime_contracts import playback_dispatch_deadline
 from .runtime_models import CommentEvent, LiveSession, PlaybackTask, occupied
 from .runtime_source_config import SourceConfig
-from .tts_router import TTSRouter, load_overrides, synthesize_voice
+from .tts_router import DEFAULT_QWEN_INSTRUCTION, QWEN_TTS, TTSRouter, load_overrides, synthesize_voice
 from .worker_db import worker_db, worker_transaction
 from .worker_health import finalize_heartbeat, publish_heartbeats
 
@@ -572,6 +572,8 @@ class Generation:
     narration_audio_key: NarrationAudioKey | None = None
     provider: str = "minimax"
     model: str | None = None
+    emotion: str | None = None
+    tts_instruction: str | None = None
 
 
 def _faq_audio_key(db, row, task, voice) -> FaqAudioKey | None:
@@ -612,7 +614,18 @@ def _narration_audio_key(db, row, task, voice) -> NarrationAudioKey | None:
     return NarrationAudioKey(script_id=script_id, workspace_id=row.workspace_id, publication=publication,
                              position=position, voice_profile_id=voice.id, provider_voice_id=voice.provider_voice_id,
                              text=task.answer, voice_revision=voice.availability_revision,
-                             provider=voice.provider, model=voice.model)
+                             provider=voice.provider, model=voice.model,
+                             emotion=_narration_emotion(db, task),
+                             tts_instruction=DEFAULT_QWEN_INSTRUCTION if voice.provider == QWEN_TTS else None)
+
+
+def _narration_emotion(db, task) -> str | None:
+    if task.kind != "narration":
+        return None
+    evidence = db.scalar(select(CommentEvent.evidence).where(CommentEvent.id == task.comment_id))
+    line_id = evidence.get("line_id") if isinstance(evidence, dict) else None
+    line = db.get(NarrationLine, line_id) if isinstance(line_id, str) else None
+    return line.emotion if line is not None else None
 
 
 def _generation_ready(now: datetime, kind: str | None):
@@ -680,7 +693,9 @@ def claim_generation(sessions, kind=None):
                           voice_revision=voice.availability_revision,
                           faq_audio_key=_faq_audio_key(db, row, task, voice),
                           narration_audio_key=_narration_audio_key(db, row, task, voice),
-                          provider=voice.provider, model=voice.model)
+                           provider=voice.provider, model=voice.model,
+                           emotion=_narration_emotion(db, task),
+                           tts_instruction=DEFAULT_QWEN_INSTRUCTION if voice.provider == QWEN_TTS else None)
 
 
 def reserve_generation_attempt(sessions, generation):
@@ -794,7 +809,8 @@ async def synthesize(sessions, tts, media: Path, kind: str):
         narration_key = generation.narration_audio_key
         persistent_key = generation.faq_audio_key if kind == "reply" else narration_key
         cache_key = (generation.workspace_id, generation.provider, generation.model,
-                     generation.provider_voice_id, generation.voice_revision, generation.text, narration_key)
+                     generation.provider_voice_id, generation.voice_revision, generation.text,
+                     generation.emotion, narration_key)
         try:
             audio = cache.get(cache_key)
             if audio is None and cache_profile and persistent_key and generation.expires_at > utc_now():
@@ -819,7 +835,8 @@ async def synthesize(sessions, tts, media: Path, kind: str):
                     raise TimeoutError
                 async with asyncio.timeout(remaining):
                     audio = await synthesize_voice(tts, generation.text, generation.provider,
-                                                   generation.provider_voice_id, generation.model)
+                                                   generation.provider_voice_id, generation.model,
+                                                   generation.emotion, generation.tts_instruction)
             if kind == "narration" and audio.duration_ms <= MAX_NARRATION_MS:
                 cache[cache_key] = audio
                 cache.move_to_end(cache_key)

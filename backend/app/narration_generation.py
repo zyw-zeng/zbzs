@@ -48,15 +48,15 @@ def _template_details(fact: ProductFact) -> str:
     return "，".join(dict.fromkeys(values[:3]))
 
 
-def _template_lines(fact: ProductFact) -> list[tuple[str, str]]:
+def _template_lines(fact: ProductFact) -> list[tuple[str, str, str | None]]:
     details = _template_details(fact)
-    return [(template.format(product=fact.product, details=details), fact.product)
+    return [(template.format(product=fact.product, details=details), fact.product, None)
             for template in NARRATION_TEMPLATES]
 
 
 def narration_lines_for(fact: ProductFact, router: ModelSelectorRouter | None = None,
-                        count: int = NARRATION_COUNT, model: str | None = None) -> list[tuple[str, str]]:
-    """生成 count 段完整直播话术（1~50）；返回 (text, angle) 列表。"""
+                        count: int = NARRATION_COUNT, model: str | None = None) -> list[tuple[str, str, str | None]]:
+    """生成 count 段完整直播话术（1~50）；返回 (text, angle, emotion) 列表。"""
     count = max(1, min(count, NARRATION_MAX))
     router = router if router is not None else ModelSelectorRouter.from_env()
     templates = _template_lines(fact)
@@ -64,7 +64,7 @@ def narration_lines_for(fact: ProductFact, router: ModelSelectorRouter | None = 
         return [templates[i % len(templates)] for i in range(count)]
 
     async def _generate() -> list[tuple[str, str]]:
-        lines: list[tuple[str, str]] = []
+        lines: list[tuple[str, str, str | None]] = []
         for position in range(1, count + 1):
             try:
                 lines.append(await router.generate_narration(fact.product, fact.fact, position, model=model,
@@ -76,13 +76,13 @@ def narration_lines_for(fact: ProductFact, router: ModelSelectorRouter | None = 
     return asyncio.run(_generate())
 
 
-def replace_narration_lines(db, fact: ProductFact, lines: list[tuple[str, str]],
+def replace_narration_lines(db, fact: ProductFact, lines: list[tuple[str, str, str | None]],
                             status: str = "confirmed") -> None:
     """用给定话术替换该商品的话术（不做生成，供发布等短事务使用）。"""
     db.execute(delete(NarrationLine).where(NarrationLine.fact_id == fact.id))
-    for position, (text, angle) in enumerate(lines, start=1):
+    for position, (text, angle, emotion) in enumerate(lines, start=1):
         db.add(NarrationLine(workspace_id=fact.workspace_id, fact_id=fact.id, position=position,
-                             text=text, angle=angle, status=status))
+                             text=text, angle=angle, emotion=emotion, status=status))
 
 
 def refresh_narration_lines(db, fact: ProductFact, router: ModelSelectorRouter | None = None,
@@ -127,17 +127,18 @@ def regenerate_narration_line(db, line: NarrationLine, router: ModelSelectorRout
     fact = db.get(ProductFact, line.fact_id)
     templates = _template_lines(fact)
     if not router.configured:
-        text, angle = templates[(line.position - 1) % len(templates)]
+        text, angle, emotion = templates[(line.position - 1) % len(templates)]
     else:
         model = _model_id_for(db, fact.workspace_id)
         try:
-            text, angle = asyncio.run(router.generate_narration(
+            text, angle, emotion = asyncio.run(router.generate_narration(
                 fact.product, fact.fact, line.position, feedback=feedback, model=model,
                 knowledge=getattr(fact, "knowledge", None)))
         except SelectorError:
-            text, angle = templates[(line.position - 1) % len(templates)]
+            text, angle, emotion = templates[(line.position - 1) % len(templates)]
     line.text = text
     line.angle = angle or line.angle
+    line.emotion = emotion
     line.status = "draft"
 
 
@@ -148,7 +149,7 @@ def append_narration_lines(db, fact: ProductFact, count: int,
     existing_max = db.scalar(select(func.max(NarrationLine.position)).where(
         NarrationLine.fact_id == fact.id)) or 0
     lines = narration_lines_for(fact, router, count, _model_id_for(db, fact.workspace_id))
-    for offset, (text, angle) in enumerate(lines):
+    for offset, (text, angle, emotion) in enumerate(lines):
         db.add(NarrationLine(workspace_id=fact.workspace_id, fact_id=fact.id,
-                             position=existing_max + offset + 1, text=text, angle=angle, status="draft"))
+                             position=existing_max + offset + 1, text=text, angle=angle, emotion=emotion, status="draft"))
     return len(lines)

@@ -116,7 +116,8 @@ class WorkspaceSettings(Base):
 
     workspace_id: Mapped[str] = mapped_column(ForeignKey("workspaces.id"), primary_key=True)
     default_room_id: Mapped[str | None] = mapped_column(ForeignKey("live_rooms.id"))
-    voice_profile_id: Mapped[str | None] = mapped_column(ForeignKey("voice_profiles.id"))
+    # 多态引用：既可能是旧 per-workspace VoiceProfile.id，也可能是下发的全局 VoicePool.id。
+    voice_profile_id: Mapped[str | None] = mapped_column(String(36))
     reply_model_mode: Mapped[str] = mapped_column(String(12), default="off", server_default="off")
     reply_model_epoch: Mapped[int] = mapped_column(default=0, server_default="0")
     agent_provider: Mapped[str] = mapped_column(String(20), default="none", server_default="none")
@@ -271,6 +272,7 @@ class NarrationLine(Base):
     position: Mapped[int] = mapped_column()
     text: Mapped[str] = mapped_column(Text)
     angle: Mapped[str | None] = mapped_column(String(80))
+    emotion: Mapped[str | None] = mapped_column(String(24))
     status: Mapped[str] = mapped_column(String(16), default="draft", server_default="draft")
     enabled: Mapped[bool] = mapped_column(default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
