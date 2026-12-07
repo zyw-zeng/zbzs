@@ -810,7 +810,7 @@ async def synthesize(sessions, tts, media: Path, kind: str):
         persistent_key = generation.faq_audio_key if kind == "reply" else narration_key
         cache_key = (generation.workspace_id, generation.provider, generation.model,
                      generation.provider_voice_id, generation.voice_revision, generation.text,
-                     generation.emotion, narration_key)
+                     generation.emotion, generation.tts_instruction, narration_key)
         try:
             audio = cache.get(cache_key)
             if audio is None and cache_profile and persistent_key and generation.expires_at > utc_now():
