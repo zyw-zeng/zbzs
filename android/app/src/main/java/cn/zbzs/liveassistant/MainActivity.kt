@@ -709,7 +709,7 @@ class MainActivity : Activity() {
                 config?.data?.text("voice_profile_id").orEmpty().isEmpty() -> "未设置默认音色"
                 else -> "默认音色已配置"
             }
-            val usb = when {
+            val usbStatus = when {
                 live?.text("mode") != "attended" && live == null && selectedMode != "attended" -> "影子观察无需 USB"
                 verifiedUsb() && PlaybackStatus.connected -> "USB 回送与设备通道正常"
                 verifiedUsb() -> "USB 回送已通过，待连接设备"
@@ -718,7 +718,7 @@ class MainActivity : Activity() {
             description("直播间授权  $authorization")
             description("评论源  $source")
             description("音色  $voice")
-            description("USB 音频  $usb")
+            description("USB 音频  $usbStatus")
             sessionStatus = description("").apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
             sessionRecovery = description("").apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
             if (!history) {
