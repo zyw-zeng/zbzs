@@ -356,8 +356,8 @@ class ModelSelectorRouter:
     async def generate_narration(self, product: str, fact: str, position: int,
                                  provider_name: str | None = None,
                                  feedback: str | None = None, model: str | None = None,
-                                 knowledge: dict | None = None) -> tuple[str, str, str | None]:
-        """生成一段完整直播话术（不限字数），返回 (话术文本, 卖点角度)。feedback 为上一版的不满意点。"""
+                                 knowledge: dict | None = None) -> tuple[str, str, str | None, list[dict[str, str | None]]]:
+        """生成完整直播话术及每个播报分段的情绪。"""
         provider = self._provider(provider_name)
         if provider is None:
             raise SelectorError("model_unavailable")

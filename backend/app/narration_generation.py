@@ -55,8 +55,8 @@ def _template_lines(fact: ProductFact) -> list[tuple[str, str, str | None]]:
 
 
 def narration_lines_for(fact: ProductFact, router: ModelSelectorRouter | None = None,
-                        count: int = NARRATION_COUNT, model: str | None = None) -> list[tuple[str, str, str | None]]:
-    """生成 count 段完整直播话术（1~50）；返回 (text, angle, emotion) 列表。"""
+                        count: int = NARRATION_COUNT, model: str | None = None) -> list:
+    """生成 count 段完整直播话术，并保存每段的 emotion。"""
     count = max(1, min(count, NARRATION_MAX))
     router = router if router is not None else ModelSelectorRouter.from_env()
     templates = _template_lines(fact)
