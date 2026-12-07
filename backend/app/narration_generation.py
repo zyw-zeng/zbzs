@@ -2,44 +2,60 @@
 
 import asyncio
 import secrets
+import re
 
 from sqlalchemy import delete, func, select
 
 from .db import new_id
 from .knowledge_models import ProductFact
 from .model_router import ModelSelectorRouter, SelectorError
-from .models import NarrationLine
+from .models import Model, NarrationLine, WorkspaceModel
+
+
+def _model_id_for(db, workspace_id: str) -> str | None:
+    binding = db.get(WorkspaceModel, workspace_id)
+    if binding is None:
+        return None
+    model = db.get(Model, binding.model_id)
+    return model.model if model is not None else None
+
 
 NARRATION_COUNT = 15
 NARRATION_MAX = 50
 
 # 规则模板仅作降级兜底（大模型不可用/单条失败时），不再作为主生成路径。
 NARRATION_TEMPLATES = (
-    "这款{product}，{fact}",
-    "{product}的特点：{fact}",
-    "{product}，一句话「{fact}」",
-    "划重点：{product}，{fact}",
-    "{product}的亮点是「{fact}」",
-    "说到{product}，就是「{fact}」",
-    "{product}，主打「{fact}」",
-    "{product}：「{fact}」",
-    "看{product}，{fact}",
-    "{product}，{fact}，别错过",
-    "补一句：{product}，{fact}",
-    "{product}的卖点：「{fact}」",
-    "给大家看{product}，{fact}",
-    "{product}，{fact}，安排上",
-    "最后说{product}：{fact}",
+    "欢迎来到直播间，今天和大家介绍的是{product}。{details}。如果你正在关注这类商品，可以点开商品详情了解具体信息。",
+    "刚进来的朋友可以看一下{product}，它的主要特点是{details}。需要了解更多细节，可以打开商品详情查看。",
+    "今天直播间分享一款{product}，{details}。如果这个使用场景正好适合你，可以先点开商品详情了解。",
+    "很多朋友关心{product}的实际表现，这款商品{details}。具体规格和使用信息都可以在商品详情里查看。",
+    "如果你正在找{product}，这款商品{details}。可以结合自己的使用需求看看商品详情，再决定是否适合。",
 )
 
 
+def _template_details(fact: ProductFact) -> str:
+    knowledge = getattr(fact, "knowledge", None) or {}
+    values: list[str] = []
+    for key in ("selling_points", "specs", "audience_scenes", "usage", "material"):
+        value = knowledge.get(key)
+        if isinstance(value, list):
+            values.extend(str(item).strip() for item in value if str(item).strip())
+        elif isinstance(value, str) and value.strip():
+            values.extend(part.strip() for part in re.split(r"[\n；;]", value) if part.strip())
+    if not values:
+        raw = re.sub(r"\s+", " ", str(fact.fact).strip())
+        values = [raw[:260]] if raw else ["具体信息请以商品详情为准"]
+    return "，".join(dict.fromkeys(values[:3]))
+
+
 def _template_lines(fact: ProductFact) -> list[tuple[str, str]]:
-    return [(template.format(product=fact.product, fact=fact.fact), fact.product)
+    details = _template_details(fact)
+    return [(template.format(product=fact.product, details=details), fact.product)
             for template in NARRATION_TEMPLATES]
 
 
 def narration_lines_for(fact: ProductFact, router: ModelSelectorRouter | None = None,
-                        count: int = NARRATION_COUNT) -> list[tuple[str, str]]:
+                        count: int = NARRATION_COUNT, model: str | None = None) -> list[tuple[str, str]]:
     """生成 count 段完整直播话术（1~50）；返回 (text, angle) 列表。"""
     count = max(1, min(count, NARRATION_MAX))
     router = router if router is not None else ModelSelectorRouter.from_env()
@@ -51,7 +67,8 @@ def narration_lines_for(fact: ProductFact, router: ModelSelectorRouter | None = 
         lines: list[tuple[str, str]] = []
         for position in range(1, count + 1):
             try:
-                lines.append(await router.generate_narration(fact.product, fact.fact, position))
+                lines.append(await router.generate_narration(fact.product, fact.fact, position, model=model,
+                                                              knowledge=getattr(fact, "knowledge", None)))
             except SelectorError:
                 lines.append(templates[(position - 1) % len(templates)])
         return lines
@@ -59,27 +76,36 @@ def narration_lines_for(fact: ProductFact, router: ModelSelectorRouter | None = 
     return asyncio.run(_generate())
 
 
-def refresh_narration_lines(db, fact: ProductFact, router: ModelSelectorRouter | None = None,
-                            count: int = NARRATION_COUNT, status: str = "confirmed") -> None:
+def replace_narration_lines(db, fact: ProductFact, lines: list[tuple[str, str]],
+                            status: str = "confirmed") -> None:
+    """用给定话术替换该商品的话术（不做生成，供发布等短事务使用）。"""
     db.execute(delete(NarrationLine).where(NarrationLine.fact_id == fact.id))
-    for position, (text, angle) in enumerate(narration_lines_for(fact, router, count), start=1):
+    for position, (text, angle) in enumerate(lines, start=1):
         db.add(NarrationLine(workspace_id=fact.workspace_id, fact_id=fact.id, position=position,
                              text=text, angle=angle, status=status))
 
 
-def split_segments(text: str, max_chars: int = 72) -> list[str]:
-    """按中文标点把长话术切成送音段，每段不超过 max_chars。"""
+def refresh_narration_lines(db, fact: ProductFact, router: ModelSelectorRouter | None = None,
+                            count: int = NARRATION_COUNT, status: str = "confirmed") -> None:
+    model = _model_id_for(db, fact.workspace_id)
+    replace_narration_lines(db, fact, narration_lines_for(fact, router, count, model), status)
+
+
+def split_segments(text: str, max_chars: int = 48) -> list[str]:
+    """按中文标点把长话术切成送音段，每段不超过 max_chars（默认 48 字，约 10 秒，适配 12 秒音频上限）。"""
     segments: list[str] = []
     buffer = ""
     for char in text:
         buffer += char
         if char in "。！？；" or len(buffer) >= max_chars:
-            if buffer.strip():
-                segments.append(buffer.strip())
+            content = buffer.strip()
+            if content and any(ch.isalnum() for ch in content):
+                segments.append(content)
             buffer = ""
-    if buffer.strip():
-        segments.append(buffer.strip())
-    return segments or [text.strip()]
+    content = buffer.strip()
+    if content and any(ch.isalnum() for ch in content):
+        segments.append(content)
+    return segments or ([text.strip()] if text.strip() and any(ch.isalnum() for ch in text) else [])
 
 
 def random_narration_line(db, workspace_id: str, exclude_id: str | None = None) -> NarrationLine | None:
@@ -103,9 +129,11 @@ def regenerate_narration_line(db, line: NarrationLine, router: ModelSelectorRout
     if not router.configured:
         text, angle = templates[(line.position - 1) % len(templates)]
     else:
+        model = _model_id_for(db, fact.workspace_id)
         try:
             text, angle = asyncio.run(router.generate_narration(
-                fact.product, fact.fact, line.position, feedback=feedback))
+                fact.product, fact.fact, line.position, feedback=feedback, model=model,
+                knowledge=getattr(fact, "knowledge", None)))
         except SelectorError:
             text, angle = templates[(line.position - 1) % len(templates)]
     line.text = text
@@ -119,7 +147,7 @@ def append_narration_lines(db, fact: ProductFact, count: int,
     router = router if router is not None else ModelSelectorRouter.from_env()
     existing_max = db.scalar(select(func.max(NarrationLine.position)).where(
         NarrationLine.fact_id == fact.id)) or 0
-    lines = narration_lines_for(fact, router, count)
+    lines = narration_lines_for(fact, router, count, _model_id_for(db, fact.workspace_id))
     for offset, (text, angle) in enumerate(lines):
         db.add(NarrationLine(workspace_id=fact.workspace_id, fact_id=fact.id,
                              position=existing_max + offset + 1, text=text, angle=angle, status="draft"))

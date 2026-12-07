@@ -1,23 +1,32 @@
 import asyncio
+import io
+import wave
 from datetime import datetime
+from types import SimpleNamespace
 from unicodedata import normalize
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import AwareDatetime, Field, field_validator
-from sqlalchemy import and_, select
+from sqlalchemy import and_, case, delete, func, select
 from sqlalchemy.orm import Session
 
+from .adapters.minimax import TtsError
 from .accounts import Input, REDACT_HEADERS
 from .contracts import ApiError, success
-from .db import as_utc, get_db, iso, utc_now
-from .knowledge_generation import refresh_faq
-from .narration_generation import append_narration_lines, refresh_narration_lines, regenerate_narration_line
+from .db import as_utc, get_db, iso, reserve_sqlite_writer, utc_now
+from .knowledge_generation import delete_faq, faq_items_for, replace_faq
+from .narration_generation import (NARRATION_COUNT, append_narration_lines, narration_lines_for,
+                                   refresh_narration_lines, regenerate_narration_line, replace_narration_lines,
+                                   split_segments)
 from .knowledge_models import ProductFact, ProductFactVersion
-from .merchant import authorized_room, owned_row
-from .model_router import ModelSelectorRouter
-from .models import NarrationLine, Room
+from .merchant import authorized_room, bound_model, owned_row
+from .model_router import ModelSelectorRouter, SelectorError
+from .models import NarrationLine, Room, VoicePool, VoiceProfile, WorkspaceSettings
+from .narration_audio import NarrationLineAudio
+from .prewarm_narration_lines import NarrationLineAudioKey, store_line_audio
+from .tts_router import TTSRouter, synthesize_voice
 from .mutations import idempotent, require_etag
-from .security import Principal, require_merchant
+from .security import Principal, get_principal, require_merchant
 
 
 router = APIRouter()
@@ -25,7 +34,7 @@ router = APIRouter()
 
 class FactFields(Input):
     product: str | None = Field(default=None, min_length=1, max_length=80)
-    fact: str | None = Field(default=None, min_length=1, max_length=200)
+    fact: str | None = Field(default=None, min_length=1, max_length=20000)
     expires_at: AwareDatetime | None = None
 
     @field_validator("expires_at", mode="before")
@@ -49,7 +58,7 @@ class FactFields(Input):
 class CreateFact(FactFields):
     room_id: str = Field(min_length=1, max_length=36)
     product: str = Field(min_length=1, max_length=80)
-    fact: str = Field(min_length=1, max_length=200)
+    fact: str = Field(min_length=1, max_length=20000)
 
 
 def fact_data(fact: ProductFact, published_expires_at: datetime | None = None) -> dict:
@@ -89,6 +98,37 @@ def check_version(request: Request, fact: ProductFact) -> None:
     }, "knowledge_version_conflict")
 
 
+def _progress_map(db: Session, fact_ids: list[str]) -> dict:
+    """批量统计各商品的话术/已确认/音频段数量，供列表展示进度。"""
+    if not fact_ids:
+        return {}
+    narration = db.execute(select(
+        NarrationLine.fact_id,
+        func.count(NarrationLine.id),
+        func.count(case((NarrationLine.status == "confirmed", NarrationLine.id))),
+    ).where(NarrationLine.fact_id.in_(fact_ids)).group_by(NarrationLine.fact_id)).all()
+    audio = db.execute(select(
+        NarrationLine.fact_id,
+        func.count(NarrationLineAudio.line_id),
+    ).join(NarrationLine, NarrationLine.id == NarrationLineAudio.line_id).where(
+        NarrationLine.fact_id.in_(fact_ids), NarrationLine.status == "confirmed",
+    ).group_by(NarrationLine.fact_id)).all()
+    confirmed_texts = db.execute(select(NarrationLine.fact_id, NarrationLine.text).where(
+        NarrationLine.fact_id.in_(fact_ids), NarrationLine.status == "confirmed")).all()
+    segments_map: dict = {}
+    for fact_id, text in confirmed_texts:
+        segments_map[fact_id] = segments_map.get(fact_id, 0) + len(split_segments(text))
+    result: dict = {}
+    for fact_id, total, confirmed in narration:
+        result[fact_id] = {"narration_total": total or 0, "narration_confirmed": confirmed or 0,
+                           "narration_segments": segments_map.get(fact_id, 0), "audio_ready": 0}
+    for fact_id, audio_count in audio:
+        result.setdefault(fact_id, {"narration_total": 0, "narration_confirmed": 0,
+                                    "narration_segments": 0, "audio_ready": 0})
+        result[fact_id]["audio_ready"] = audio_count or 0
+    return result
+
+
 @router.get("/products")
 def list_facts(request: Request, room_id: str | None = Query(default=None, max_length=36),
                limit: int = Query(default=50, ge=1, le=100), cursor: str | None = Query(default=None, max_length=36),
@@ -103,7 +143,14 @@ def list_facts(request: Request, room_id: str | None = Query(default=None, max_l
     if cursor:
         query = query.where(ProductFact.id > cursor)
     rows = list(db.execute(query.order_by(ProductFact.id).limit(limit + 1)))
-    return success(request, {"items": [fact_data(fact, expires) for fact, expires in rows[:limit]],
+    page = rows[:limit]
+    progress = _progress_map(db, [fact.id for fact, _ in page])
+    items = []
+    for fact, expires in page:
+        data = fact_data(fact, expires)
+        data.update(progress.get(fact.id, {"narration_total": 0, "narration_confirmed": 0, "audio_ready": 0}))
+        items.append(data)
+    return success(request, {"items": items,
                              "next_cursor": rows[limit - 1][0].id if len(rows) > limit else None},
                    headers=REDACT_HEADERS)
 
@@ -125,7 +172,10 @@ def create_fact(payload: CreateFact, request: Request, principal: Principal = De
 def get_fact(fact_id: str, request: Request, principal: Principal = Depends(require_merchant),
              db: Session = Depends(get_db)):
     fact = owned_row(db, ProductFact, fact_id, principal.workspace_id)
-    return success(request, fact_data(fact, published_expiry(db, fact)), headers=fact_headers(fact))
+    data = fact_data(fact, published_expiry(db, fact))
+    data.update(_progress_map(db, [fact.id]).get(fact.id, {
+        "narration_total": 0, "narration_confirmed": 0, "narration_segments": 0, "audio_ready": 0}))
+    return success(request, data, headers=fact_headers(fact))
 
 
 @router.patch("/products/{fact_id}")
@@ -147,6 +197,50 @@ def edit_fact(fact_id: str, payload: FactFields, request: Request, principal: Pr
     return success(request, result, headers=headers)
 
 
+@router.delete("/products/{fact_id}")
+def delete_fact(fact_id: str, request: Request, principal: Principal = Depends(require_merchant),
+                db: Session = Depends(get_db)):
+    def mutate():
+        fact = owned_row(db, ProductFact, fact_id, principal.workspace_id, lock=True)
+        deleted_id = fact.id
+        _purge_fact(db, fact)
+        return 200, {"id": deleted_id, "deleted": True}, REDACT_HEADERS
+
+    return idempotent(request, db, principal, f"merchant.delete_knowledge.{fact_id}", {}, mutate)
+
+
+class BatchDeleteInput(Input):
+    ids: list[str] = Field(min_length=1, max_length=100)
+
+
+def _purge_fact(db: Session, fact: ProductFact) -> None:
+    """删除商品及其话术、话术音频、版本与生成的 FAQ。"""
+    line_ids = db.scalars(select(NarrationLine.id).where(NarrationLine.fact_id == fact.id)).all()
+    if line_ids:
+        db.execute(delete(NarrationLineAudio).where(NarrationLineAudio.line_id.in_(line_ids)))
+        db.execute(delete(NarrationLine).where(NarrationLine.fact_id == fact.id))
+    db.execute(delete(ProductFactVersion).where(ProductFactVersion.fact_id == fact.id))
+    delete_faq(db, fact)
+    db.delete(fact)
+
+
+@router.post("/products/batch-delete")
+def batch_delete_facts(payload: BatchDeleteInput, request: Request,
+                       principal: Principal = Depends(require_merchant), db: Session = Depends(get_db)):
+    def mutate():
+        deleted = 0
+        for fact_id in payload.ids:
+            fact = db.get(ProductFact, fact_id)
+            if fact is None or fact.workspace_id != principal.workspace_id:
+                continue
+            _purge_fact(db, fact)
+            deleted += 1
+        return 200, {"deleted": deleted, "requested": len(payload.ids)}, REDACT_HEADERS
+
+    return idempotent(request, db, principal, "merchant.batch_delete_knowledge",
+                      payload.model_dump(mode="json"), mutate)
+
+
 @router.post("/products/{fact_id}/publish")
 def publish_fact(fact_id: str, request: Request, principal: Principal = Depends(require_merchant),
                  db: Session = Depends(get_db)):
@@ -154,22 +248,31 @@ def publish_fact(fact_id: str, request: Request, principal: Principal = Depends(
         fact = owned_row(db, ProductFact, fact_id, principal.workspace_id, lock=True)
         check_version(request, fact)
         authorized_room(db, fact.room_id, principal.workspace_id)
+        if fact.knowledge_status != "confirmed":
+            raise ApiError(422, "knowledge_not_confirmed", "请先确认知识库")
+        confirmed = db.scalars(select(NarrationLine).where(
+            NarrationLine.fact_id == fact.id, NarrationLine.status == "confirmed",
+            NarrationLine.enabled.is_(True))).all()
+        if not confirmed:
+            raise ApiError(422, "narration_not_confirmed", "请先生成并确认讲解话术")
+        total_segments = sum(len(split_segments(line.text)) for line in confirmed)
+        audio_segments = db.scalar(select(func.count(NarrationLineAudio.line_id)).where(
+            NarrationLineAudio.line_id.in_([line.id for line in confirmed]))) or 0
+        if audio_segments < total_segments:
+            raise ApiError(422, "audio_missing", "请先生成全部讲解音频")
         now = utc_now()
-        if fact.expires_at is not None and as_utc(fact.expires_at) <= now:
-            raise ApiError(422, "knowledge_expired", "请为待发布的商品事实使用未来到期时间")
         version = fact_version(db, fact, fact.draft_revision)
         if version is None:
-            version = ProductFactVersion(fact_id=fact.id, revision=fact.draft_revision, workspace_id=fact.workspace_id,
-                                         room_id=fact.room_id, product=fact.product, fact=fact.fact,
+            version = ProductFactVersion(fact_id=fact.id, revision=fact.draft_revision,
+                                         workspace_id=fact.workspace_id, room_id=fact.room_id,
+                                         product=fact.product, fact=fact.fact,
                                          expires_at=fact.expires_at, published_at=now)
             db.add(version)
-        if fact.published_revision != fact.draft_revision:
-            fact.published_revision = fact.draft_revision
-            fact.published_at = now
-            fact.updated_at = now
-            fact.representation_revision += 1
-            refresh_narration_lines(db, fact)
-            refresh_faq(db, fact)
+        fact.published_revision = fact.draft_revision
+        fact.published_at = now
+        fact.updated_at = now
+        fact.representation_revision += 1
+        replace_faq(db, fact, faq_items_for(fact))
         return 200, fact_data(fact, version.expires_at), fact_headers(fact)
 
     return idempotent(request, db, principal, f"merchant.publish_knowledge.{fact_id}",
@@ -210,9 +313,24 @@ class NarrationRegenerate(Input):
     feedback: str | None = Field(default=None, max_length=400)
 
 
-def narration_line_data(line: NarrationLine) -> dict:
+def narration_line_data(line: NarrationLine, audio_ready: bool = False) -> dict:
     return {"id": line.id, "position": line.position, "text": line.text,
-            "angle": line.angle, "status": line.status, "enabled": line.enabled}
+            "angle": line.angle, "status": line.status, "enabled": line.enabled,
+            "audio_ready": audio_ready}
+
+
+def _line_audio_ready(db, lines: list[NarrationLine]) -> dict[str, bool]:
+    """每句话术是否已生成完整音频（按该行应有的分段数判断）。"""
+    if not lines:
+        return {}
+    stored = dict(db.execute(select(NarrationLineAudio.line_id, func.count())
+                             .where(NarrationLineAudio.line_id.in_([line.id for line in lines]))
+                             .group_by(NarrationLineAudio.line_id)).all())
+    ready: dict[str, bool] = {}
+    for line in lines:
+        expected = len(split_segments(line.text))
+        ready[line.id] = expected > 0 and stored.get(line.id, 0) >= expected
+    return ready
 
 
 def _narration_lines(db, fact: ProductFact) -> list[NarrationLine]:
@@ -221,38 +339,107 @@ def _narration_lines(db, fact: ProductFact) -> list[NarrationLine]:
     ).order_by(NarrationLine.position)))
 
 
+def _concat_wav(parts: list[bytes]) -> bytes | None:
+    """把同一话术的多段音频拼回一条完整音频。"""
+    frames = bytearray()
+    params = None
+    for data in parts:
+        try:
+            with wave.open(io.BytesIO(data), "rb") as reader:
+                current = reader.getparams()
+                if params is None:
+                    params = current
+                elif (current.nchannels, current.sampwidth, current.framerate) != (
+                        params.nchannels, params.sampwidth, params.framerate):
+                    return None
+                frames.extend(reader.readframes(reader.getnframes()))
+        except (EOFError, wave.Error):
+            return None
+    if params is None or not frames:
+        return None
+    out = io.BytesIO()
+    with wave.open(out, "wb") as writer:
+        writer.setparams(params)
+        writer.writeframes(bytes(frames))
+    return out.getvalue()
+
+
+@router.get("/narration-lines/{line_id}/audio")
+def line_audio(line_id: str, request: Request, principal: Principal = Depends(require_merchant),
+               db: Session = Depends(get_db)):
+    """返回一条话术对应的完整音频（内部多段拼接，对前端表现为一条）。"""
+    line = owned_row(db, NarrationLine, line_id, principal.workspace_id)
+    rows = db.scalars(select(NarrationLineAudio).where(
+        NarrationLineAudio.line_id == line.id,
+    ).order_by(NarrationLineAudio.segment_index)).all()
+    if not rows:
+        raise ApiError(404, "audio_not_ready", "该话术还没有生成音频")
+    wav = _concat_wav([row.wav for row in rows])
+    if wav is None:
+        raise ApiError(404, "audio_not_ready", "该话术音频不可用")
+    return Response(content=wav, media_type="audio/wav", headers=REDACT_HEADERS)
+
+
 @router.get("/products/{fact_id}/narration")
 def list_narration(fact_id: str, request: Request, principal: Principal = Depends(require_merchant),
                    db: Session = Depends(get_db)):
     fact = owned_row(db, ProductFact, fact_id, principal.workspace_id)
-    return success(request, {"items": [narration_line_data(line) for line in _narration_lines(db, fact)]},
+    lines = _narration_lines(db, fact)
+    ready = _line_audio_ready(db, lines)
+    return success(request, {"items": [narration_line_data(line, ready.get(line.id, False)) for line in lines]},
                    headers=REDACT_HEADERS)
 
 
 @router.post("/products/{fact_id}/narration/generate")
-def generate_narration(fact_id: str, payload: NarrationGenerate, request: Request,
-                       principal: Principal = Depends(require_merchant), db: Session = Depends(get_db)):
-    def mutate():
-        fact = owned_row(db, ProductFact, fact_id, principal.workspace_id, lock=True)
-        authorized_room(db, fact.room_id, principal.workspace_id)
-        refresh_narration_lines(db, fact, ModelSelectorRouter.from_env(), payload.count, status="draft")
-        return 200, {"items": [narration_line_data(line) for line in _narration_lines(db, fact)]}, REDACT_HEADERS
+def generate_narration(fact_id: str, payload: NarrationGenerate, request: Request):
+    with request.app.state.session_factory() as read_db:
+        principal = require_merchant(get_principal(request, read_db))
+        fact = owned_row(read_db, ProductFact, fact_id, principal.workspace_id)
+        authorized_room(read_db, fact.room_id, principal.workspace_id)
+        binding = bound_model(read_db, principal.workspace_id)
+        model = binding["model"] if binding else None
+        snapshot = SimpleNamespace(product=fact.product, fact=fact.fact, knowledge=fact.knowledge,
+                                   workspace_id=fact.workspace_id, room_id=fact.room_id)
+    lines = narration_lines_for(snapshot, ModelSelectorRouter.from_env(), payload.count, model)
+    with request.app.state.session_factory() as db:
+        reserve_sqlite_writer(db)
 
-    return idempotent(request, db, principal, f"merchant.generate_narration.{fact_id}",
-                      {"count": payload.count}, mutate)
+        def mutate():
+            fact = owned_row(db, ProductFact, fact_id, principal.workspace_id, lock=True)
+            authorized_room(db, fact.room_id, principal.workspace_id)
+            replace_narration_lines(db, fact, lines, status="draft")
+            return 200, {"items": [narration_line_data(line) for line in _narration_lines(db, fact)]}, REDACT_HEADERS
+
+        return idempotent(request, db, principal, f"merchant.generate_narration.{fact_id}",
+                          {"count": payload.count}, mutate)
 
 
 @router.post("/products/{fact_id}/narration/append")
-def append_narration(fact_id: str, payload: NarrationAppend, request: Request,
-                     principal: Principal = Depends(require_merchant), db: Session = Depends(get_db)):
-    def mutate():
-        fact = owned_row(db, ProductFact, fact_id, principal.workspace_id, lock=True)
-        authorized_room(db, fact.room_id, principal.workspace_id)
-        added = append_narration_lines(db, fact, payload.count, ModelSelectorRouter.from_env())
-        return 200, {"added": added, "items": [narration_line_data(line) for line in _narration_lines(db, fact)]}, REDACT_HEADERS
+def append_narration(fact_id: str, payload: NarrationAppend, request: Request):
+    with request.app.state.session_factory() as read_db:
+        principal = require_merchant(get_principal(request, read_db))
+        fact = owned_row(read_db, ProductFact, fact_id, principal.workspace_id)
+        authorized_room(read_db, fact.room_id, principal.workspace_id)
+        binding = bound_model(read_db, principal.workspace_id)
+        model = binding["model"] if binding else None
+        snapshot = SimpleNamespace(product=fact.product, fact=fact.fact, knowledge=fact.knowledge,
+                                   workspace_id=fact.workspace_id, room_id=fact.room_id)
+    lines = narration_lines_for(snapshot, ModelSelectorRouter.from_env(), payload.count, model)
+    with request.app.state.session_factory() as db:
+        reserve_sqlite_writer(db)
 
-    return idempotent(request, db, principal, f"merchant.append_narration.{fact_id}",
-                      {"count": payload.count}, mutate)
+        def mutate():
+            fact = owned_row(db, ProductFact, fact_id, principal.workspace_id, lock=True)
+            authorized_room(db, fact.room_id, principal.workspace_id)
+            existing_max = db.scalar(select(func.max(NarrationLine.position)).where(
+                NarrationLine.fact_id == fact.id)) or 0
+            for offset, (text, angle) in enumerate(lines):
+                db.add(NarrationLine(workspace_id=fact.workspace_id, fact_id=fact.id,
+                                     position=existing_max + offset + 1, text=text, angle=angle, status="draft"))
+            return 200, {"added": len(lines), "items": [narration_line_data(line) for line in _narration_lines(db, fact)]}, REDACT_HEADERS
+
+        return idempotent(request, db, principal, f"merchant.append_narration.{fact_id}",
+                          {"count": payload.count}, mutate)
 
 
 @router.post("/products/{fact_id}/narration/confirm")
@@ -281,39 +468,116 @@ def confirm_narration(fact_id: str, payload: NarrationConfirm, request: Request,
 
 
 @router.post("/narration-lines/{line_id}/regenerate")
-def regenerate_narration(line_id: str, payload: NarrationRegenerate, request: Request,
-                         principal: Principal = Depends(require_merchant), db: Session = Depends(get_db)):
-    def mutate():
-        line = owned_row(db, NarrationLine, line_id, principal.workspace_id, lock=True)
-        fact = owned_row(db, ProductFact, line.fact_id, principal.workspace_id)
-        regenerate_narration_line(db, line, ModelSelectorRouter.from_env(), payload.feedback)
-        return 200, narration_line_data(line), REDACT_HEADERS
+def regenerate_narration(line_id: str, payload: NarrationRegenerate, request: Request):
+    with request.app.state.session_factory() as read_db:
+        principal = require_merchant(get_principal(request, read_db))
+        line = owned_row(read_db, NarrationLine, line_id, principal.workspace_id)
+        fact = owned_row(read_db, ProductFact, line.fact_id, principal.workspace_id)
+        binding = bound_model(read_db, principal.workspace_id)
+        model = binding["model"] if binding else None
+        product, fact_text, position, knowledge = fact.product, fact.fact, line.position, fact.knowledge
+    try:
+        text, angle = asyncio.run(ModelSelectorRouter.from_env().generate_narration(
+            product, fact_text, position, feedback=payload.feedback, model=model, knowledge=knowledge))
+    except SelectorError:
+        text, angle = None, None
+    with request.app.state.session_factory() as db:
+        reserve_sqlite_writer(db)
 
-    return idempotent(request, db, principal, f"merchant.regenerate_narration.{line_id}",
-                      payload.model_dump(mode="json"), mutate)
+        def mutate():
+            line = owned_row(db, NarrationLine, line_id, principal.workspace_id, lock=True)
+            if text is not None:
+                line.text = text
+                line.angle = angle or line.angle
+            line.status = "draft"
+            return 200, narration_line_data(line), REDACT_HEADERS
+
+        return idempotent(request, db, principal, f"merchant.regenerate_narration.{line_id}",
+                          payload.model_dump(mode="json"), mutate)
 
 
 class KnowledgeUpdate(Input):
     knowledge: dict | None = None
 
 
+class EnrichInput(Input):
+    prompt: str | None = Field(default=None, max_length=400)
+    current: dict | None = None
+
+
+KNOWLEDGE_FIELDS = ("category", "brand_origin", "specs", "selling_points",
+                    "audience_scenes", "material", "care", "usage", "objections", "differentiation")
+KNOWLEDGE_LIST_FIELDS = ("selling_points", "objections")
+
+
+def _as_list(value) -> list[str]:
+    if isinstance(value, list):
+        return [str(x).strip() for x in value if str(x).strip()]
+    if isinstance(value, str):
+        return [line.strip() for line in value.splitlines() if line.strip()]
+    return []
+
+
+def _as_text(value) -> str:
+    if isinstance(value, list):
+        return "\n".join(str(item).strip() for item in value if str(item).strip())
+    return str(value).strip() if value else ""
+
+
+def _merge_knowledge(current: dict | None, generated: dict) -> dict:
+    """增量合并：已有内容保持不变，只补空白字段。"""
+    merged: dict = {}
+    for key in KNOWLEDGE_FIELDS:
+        existing = (current or {}).get(key)
+        if key in KNOWLEDGE_LIST_FIELDS:
+            points = _as_list(existing)
+            merged[key] = points or _as_list(generated.get(key))
+        else:
+            text = _as_text(existing)
+            merged[key] = text or _as_text(generated.get(key))
+    return merged
+
+
 @router.post("/products/{fact_id}/enrich")
-def enrich_fact(fact_id: str, request: Request, principal: Principal = Depends(require_merchant),
-                db: Session = Depends(get_db)):
-    def mutate():
-        fact = owned_row(db, ProductFact, fact_id, principal.workspace_id, lock=True)
-        authorized_room(db, fact.room_id, principal.workspace_id)
+def enrich_fact(fact_id: str, request: Request, payload: EnrichInput | None = None):
+    with request.app.state.session_factory() as read_db:
+        principal = require_merchant(get_principal(request, read_db))
+        fact = owned_row(read_db, ProductFact, fact_id, principal.workspace_id)
+        authorized_room(read_db, fact.room_id, principal.workspace_id)
         router = ModelSelectorRouter.from_env()
         if not router.configured:
             raise ApiError(503, "model_unavailable", "未配置可用的大模型")
-        knowledge = asyncio.run(router.enrich_knowledge(fact.product, fact.fact))
-        fact.knowledge = knowledge
-        fact.knowledge_status = "draft"
-        fact.representation_revision += 1
-        fact.updated_at = utc_now()
-        return 200, fact_data(fact), fact_headers(fact)
+        binding = bound_model(read_db, principal.workspace_id)
+        model = binding["model"] if binding else None
+        product, fact_text = fact.product, fact.fact
+    current = payload.current if payload else None
+    try:
+        generated = asyncio.run(router.enrich_knowledge(product, fact_text, model=model,
+                                                        prompt=payload.prompt if payload else None,
+                                                        current=current))
+    except SelectorError as error:
+        reason = error.code
+        if reason == "model_invalid_result":
+            message = "AI 输出的知识库格式不完整（常见于商品事实过长导致输出被截断），已自动重试仍失败，请再试一次或先精简商品事实。"
+        elif reason == "model_timeout":
+            message = "AI 响应超时，请稍后重试。"
+        else:
+            message = "大模型补全失败，请稍后重试。"
+        raise ApiError(502, "model_call_failed", message, {"reason": reason}) from None
+    knowledge = _merge_knowledge(current, generated)
+    with request.app.state.session_factory() as db:
+        reserve_sqlite_writer(db)
 
-    return idempotent(request, db, principal, f"merchant.enrich_knowledge.{fact_id}", {}, mutate)
+        def mutate():
+            fact = owned_row(db, ProductFact, fact_id, principal.workspace_id, lock=True)
+            authorized_room(db, fact.room_id, principal.workspace_id)
+            fact.knowledge = knowledge
+            fact.knowledge_status = "draft"
+            fact.representation_revision += 1
+            fact.updated_at = utc_now()
+            return 200, fact_data(fact), fact_headers(fact)
+
+        return idempotent(request, db, principal, f"merchant.enrich_knowledge.{fact_id}", {}, mutate)
 
 
 @router.post("/products/{fact_id}/knowledge")
@@ -333,3 +597,92 @@ def confirm_knowledge(fact_id: str, payload: KnowledgeUpdate, request: Request,
 
     return idempotent(request, db, principal, f"merchant.confirm_knowledge.{fact_id}",
                       payload.model_dump(mode="json"), mutate)
+
+
+@router.patch("/products/{fact_id}/knowledge")
+def edit_knowledge(fact_id: str, payload: KnowledgeUpdate, request: Request,
+                   principal: Principal = Depends(require_merchant), db: Session = Depends(get_db)):
+    """保存用户手动编辑后的知识库（草稿态，不自动确认）。"""
+    fact = owned_row(db, ProductFact, fact_id, principal.workspace_id, lock=True)
+    check_version(request, fact)
+    authorized_room(db, fact.room_id, principal.workspace_id)
+    if not payload.knowledge:
+        raise ApiError(422, "knowledge_missing", "请提供知识库内容")
+    fact.knowledge = payload.knowledge
+    fact.knowledge_status = "draft"
+    fact.representation_revision += 1
+    fact.updated_at = utc_now()
+    result, headers = fact_data(fact), fact_headers(fact)
+    db.commit()
+    return success(request, result, headers=headers)
+
+
+def _default_voice(db: Session, workspace_id: str):
+    """解析工作区当前默认音色（VoiceProfile 或下发的全局 VoicePool）。"""
+    settings = db.get(WorkspaceSettings, workspace_id)
+    vid = settings.voice_profile_id if settings else None
+    if not vid:
+        return None
+    profile = db.get(VoiceProfile, vid)
+    if profile is not None and profile.enabled:
+        return {"id": profile.id, "provider_voice_id": profile.provider_voice_id,
+                "provider": profile.provider, "model": profile.model or None,
+                "availability_revision": profile.availability_revision}
+    pool = db.get(VoicePool, vid)
+    if pool is not None and pool.enabled:
+        return {"id": pool.id, "provider_voice_id": pool.provider_voice_id,
+                "provider": pool.provider, "model": pool.model or None,
+                "availability_revision": pool.availability_revision}
+    return None
+
+
+@router.post("/products/{fact_id}/audio")
+def generate_audio(fact_id: str, request: Request):
+    """为已确认的话术按自然段生成讲解音频（TTS），发布前执行。"""
+    with request.app.state.session_factory() as read_db:
+        principal = require_merchant(get_principal(request, read_db))
+        fact = owned_row(read_db, ProductFact, fact_id, principal.workspace_id)
+        authorized_room(read_db, fact.room_id, principal.workspace_id)
+        lines = [(line.id, line.text) for line in read_db.scalars(select(NarrationLine).where(
+            NarrationLine.fact_id == fact.id, NarrationLine.status == "confirmed",
+            NarrationLine.enabled.is_(True))).all()]
+        if not lines:
+            raise ApiError(422, "narration_not_confirmed", "请先生成并确认讲解话术")
+        voice = _default_voice(read_db, fact.workspace_id)
+        if voice is None:
+            raise ApiError(503, "voice_unavailable", "工作区没有可用的默认音色，请先在直播配置选择音色")
+        speech = TTSRouter.from_env()
+        profile = speech.cache_profile
+        workspace_id = fact.workspace_id
+        existing = set(read_db.execute(select(NarrationLineAudio.line_id, NarrationLineAudio.segment_index).where(
+            NarrationLineAudio.line_id.in_([line_id for line_id, _ in lines]))).all())
+
+    # 每条话术按自然段切分，逐段合成；已存在的段跳过。
+    segments = []
+    for line_id, text in lines:
+        for seg_index, seg_text in enumerate(split_segments(text)):
+            segments.append((line_id, seg_index, seg_text))
+
+    pending = []
+    for line_id, seg_index, seg_text in segments:
+        if (line_id, seg_index) in existing:
+            continue
+        try:
+            audio = asyncio.run(synthesize_voice(speech, seg_text, voice["provider"],
+                                                 voice["provider_voice_id"], voice["model"]))
+        except (TtsError, TimeoutError):
+            continue
+        pending.append((NarrationLineAudioKey(line_id, workspace_id, seg_text, voice["id"],
+                                              voice["provider_voice_id"], voice["availability_revision"],
+                                              voice["provider"], voice["model"], segment_index=seg_index), audio))
+
+    generated = 0
+    with request.app.state.session_factory() as db:
+        reserve_sqlite_writer(db)
+        for key, audio in pending:
+            if store_line_audio(db, key, profile, audio):
+                generated += 1
+        db.commit()
+    ready = len(existing) + generated
+    return success(request, {"generated": ready, "total": len(segments), "new": generated},
+                   headers=REDACT_HEADERS)
