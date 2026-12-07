@@ -291,6 +291,19 @@ async function generateAudio(): Promise<void> {
   await generateAudioSequential(narrationProduct.value);
 }
 
+async function generateSelectedAudio(): Promise<void> {
+  if (!narrationProduct.value || !selectedLine.value) return;
+  if (selectedLine.value.status !== 'confirmed') {
+    ElMessage.warning('请先确认这条话术，再生成音频。');
+    return;
+  }
+  const line = selectedLine.value;
+  const ready = await generateAudioLine(narrationProduct.value.id, line);
+  await loadNarration(narrationProduct.value.id);
+  await load();
+  if (ready) ElMessage.success(`第 ${line.position} 条音频已就绪。`);
+}
+
 const KNOWLEDGE_KEYS = ['category', 'brand_origin', 'specs', 'selling_points', 'audience_scenes',
                         'material', 'care', 'usage', 'objections', 'differentiation'];
 const KNOWLEDGE_LABELS: Record<string, string> = {
@@ -627,6 +640,11 @@ onMounted(load);
               <p class="narration-text">{{ selectedLine.text }}</p>
               <div class="actions" style="margin-top:10px;">
                 <button v-if="selectedLine.status !== 'confirmed'" class="btn small" @click="confirmLine(selectedLine)">确认这条</button>
+                <button v-if="selectedLine.status === 'confirmed'" class="btn small"
+                        :disabled="generatingAudio || audioGeneratingLineId === selectedLine.id"
+                        @click="generateSelectedAudio">
+                  {{ audioGeneratingLineId === selectedLine.id ? '音频生成中…' : selectedLine.audio_ready ? '重新生成这条音频' : '生成这条音频' }}
+                </button>
                 <button class="btn small" @click="regenerate(selectedLine)">重新生成</button>
               </div>
               <div class="audio-box">
