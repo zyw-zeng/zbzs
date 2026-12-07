@@ -692,3 +692,61 @@ def generate_audio(fact_id: str, request: Request):
     ready = len(existing) + generated
     return success(request, {"generated": ready, "total": len(segments), "new": generated},
                    headers=REDACT_HEADERS)
+
+
+@router.post("/products/{fact_id}/narration-lines/{line_id}/audio")
+def generate_line_audio(fact_id: str, line_id: str, request: Request):
+    """为单条已确认话术逐段生成音频，供前端顺序异步准备并显示单条进度。"""
+    with request.app.state.session_factory() as read_db:
+        principal = require_merchant(get_principal(request, read_db))
+        fact = owned_row(read_db, ProductFact, fact_id, principal.workspace_id)
+        authorized_room(read_db, fact.room_id, principal.workspace_id)
+        line = read_db.scalar(select(NarrationLine).where(
+            NarrationLine.id == line_id, NarrationLine.fact_id == fact.id,
+            NarrationLine.status == "confirmed", NarrationLine.enabled.is_(True)))
+        if line is None:
+            raise ApiError(404, "narration_line_not_found", "未找到可生成音频的话术。")
+        voice = _default_voice(read_db, fact.workspace_id)
+        if voice is None:
+            raise ApiError(503, "voice_unavailable", "工作区没有可用的默认音色，请先在直播配置选择音色")
+        speech = TTSRouter.from_env()
+        profile = speech.cache_profile
+        segments = split_segments(line.text)
+        cached_rows = read_db.execute(select(NarrationLineAudio.segment_index, NarrationLineAudio.cache_key).where(
+            NarrationLineAudio.line_id == line.id)).all()
+        cached = {index: cache_key for index, cache_key in cached_rows}
+        line_text = line.text
+        emotion = line.emotion
+        workspace_id = fact.workspace_id
+        line_voice = voice
+
+    pending = []
+    for seg_index, seg_text in enumerate(segments):
+        instruction = DEFAULT_QWEN_INSTRUCTION if line_voice["provider"] == QWEN_TTS else None
+        key = NarrationLineAudioKey(line.id, workspace_id, seg_text, line_voice["id"],
+                                    line_voice["provider_voice_id"], line_voice["availability_revision"],
+                                    line_voice["provider"], line_voice["model"], emotion, instruction,
+                                    segment_index=seg_index)
+        if cached.get(seg_index) == audio_fingerprint(key, profile):
+            continue
+        try:
+            audio = asyncio.run(synthesize_voice(speech, seg_text, line_voice["provider"],
+                                                 line_voice["provider_voice_id"], line_voice["model"],
+                                                 emotion, instruction))
+        except (TtsError, TimeoutError):
+            continue
+        pending.append((key, audio))
+
+    generated = 0
+    with request.app.state.session_factory() as db:
+        reserve_sqlite_writer(db)
+        for key, audio in pending:
+            if store_line_audio(db, key, profile, audio):
+                generated += 1
+        db.commit()
+        ready = db.scalar(select(func.count(NarrationLineAudio.segment_index)).where(
+            NarrationLineAudio.line_id == line_id)) or 0
+    return success(request, {"line_id": line_id, "generated": ready,
+                             "total": len(segments), "new": generated,
+                             "audio_ready": ready >= len(segments) and len(segments) > 0},
+                   headers=REDACT_HEADERS)

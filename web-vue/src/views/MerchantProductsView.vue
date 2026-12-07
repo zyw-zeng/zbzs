@@ -220,7 +220,7 @@ async function confirmAll(): Promise<void> {
     });
     await loadNarration(narrationProduct.value.id);
     ElMessage.success('已确认全部话术，正在为每条话术生成音频…');
-    await generateAudioFor(narrationProduct.value, true);
+    await generateAudioSequential(narrationProduct.value, true);
     await loadNarration(narrationProduct.value.id);
   } catch (error: any) {
     ElMessage.error(error?.message || '确认失败。');
@@ -245,26 +245,50 @@ async function regenerate(line: NarrationLine): Promise<void> {
 }
 
 const generatingAudio = ref(false);
-async function generateAudioFor(product: ProductFact, quiet = false): Promise<void> {
-  generatingAudio.value = true;
+const audioGeneratingLineId = ref<string | null>(null);
+const audioProgress = ref({ completed: 0, total: 0 });
+
+async function generateAudioLine(productId: string, line: NarrationLine): Promise<boolean> {
+  audioGeneratingLineId.value = line.id;
   try {
-    const data = await request<{ generated: number; total: number; new: number }>(
-      `/products/${product.id}/audio`,
+    const data = await request<{ line_id: string; generated: number; total: number; new: number; audio_ready: boolean }>(
+      `/products/${productId}/narration-lines/${line.id}/audio`,
       { method: 'POST', body: '{}' },
     );
-    if (!quiet) ElMessage.success(`讲解音频已就绪：${data.generated}/${data.total} 条。`);
+    line.audio_ready = data.audio_ready;
+    return data.audio_ready;
+  } catch (error: any) {
+    ElMessage.error(error?.message || `第 ${line.position} 条音频生成失败。`);
+    return false;
+  } finally {
+    audioGeneratingLineId.value = null;
+  }
+}
+
+async function generateAudioSequential(product: ProductFact, quiet = false): Promise<void> {
+  const confirmed = narrationLines.value.filter((line) => line.status === 'confirmed');
+  if (!confirmed.length) { ElMessage.warning('请先确认至少一条话术。'); return; }
+  generatingAudio.value = true;
+  audioProgress.value = { completed: 0, total: confirmed.length };
+  try {
+    for (const line of confirmed) {
+      const ready = await generateAudioLine(product.id, line);
+      if (ready) audioProgress.value.completed += 1;
+      await loadNarration(product.id);
+    }
     await load();
+    if (!quiet) ElMessage.success(`讲解音频已完成：${audioProgress.value.completed}/${audioProgress.value.total} 条。`);
   } catch (error: any) {
     ElMessage.error(error?.message || '生成音频失败。');
   } finally {
     generatingAudio.value = false;
+    audioGeneratingLineId.value = null;
   }
 }
 
 async function generateAudio(): Promise<void> {
   if (!narrationProduct.value) return;
-  await generateAudioFor(narrationProduct.value);
-  if (narrationProduct.value) await loadNarration(narrationProduct.value.id);
+  await generateAudioSequential(narrationProduct.value);
 }
 
 const KNOWLEDGE_KEYS = ['category', 'brand_origin', 'specs', 'selling_points', 'audience_scenes',
@@ -580,7 +604,7 @@ onMounted(load);
             </label>
             <button class="btn primary" :disabled="generatingNarration" @click="generateNarration(false)">{{ generatingNarration ? '生成中…' : '批量生成' }}</button>
             <button class="btn" :disabled="generatingNarration" @click="generateNarration(true)">追加</button>
-            <button class="btn" :disabled="generatingAudio || !narrationLines.some((l) => l.status === 'confirmed')" @click="generateAudio">{{ generatingAudio ? '生成中…' : '重新生成音频' }}</button>
+            <button class="btn" :disabled="generatingAudio || !narrationLines.some((l) => l.status === 'confirmed')" @click="generateAudio">{{ generatingAudio ? '生成音频 ' + audioProgress.completed + '/' + audioProgress.total : '重新生成音频' }}</button>
             <button class="btn" :disabled="!narrationLines.some((l) => l.status !== 'confirmed')" @click="confirmAll">确认全部话术</button>
           </div>
         </div>
@@ -592,7 +616,7 @@ onMounted(load);
               <span class="nav-line-tags">
                 <span class="tag" :class="line.status === 'confirmed' ? 'ok' : 'gray'">{{ line.status === 'confirmed' ? '已确认' : '待确认' }}</span>
                 <span v-if="line.emotion" class="tag violet">{{ line.emotion }}</span>
-                <span class="tag" :class="line.audio_ready ? 'blue' : 'gray'">{{ line.audio_ready ? '有音频' : '音频待生成' }}</span>
+                <span class="tag" :class="line.audio_ready ? 'blue' : audioGeneratingLineId === line.id ? 'amber' : 'gray'">{{ line.audio_ready ? '有音频' : audioGeneratingLineId === line.id ? '生成中' : '音频待生成' }}</span>
               </span>
             </button>
             <p v-if="!narrationLines.length" class="muted small">尚未生成话术</p>
