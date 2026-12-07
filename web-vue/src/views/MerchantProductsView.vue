@@ -248,12 +248,12 @@ const generatingAudio = ref(false);
 const audioGeneratingLineId = ref<string | null>(null);
 const audioProgress = ref({ completed: 0, total: 0 });
 
-async function generateAudioLine(productId: string, line: NarrationLine): Promise<boolean> {
+async function generateAudioLine(productId: string, line: NarrationLine, force = false): Promise<boolean> {
   audioGeneratingLineId.value = line.id;
   try {
     const data = await request<{ line_id: string; generated: number; total: number; new: number; audio_ready: boolean }>(
       `/products/${productId}/narration-lines/${line.id}/audio`,
-      { method: 'POST', body: '{}' },
+      { method: 'POST', body: JSON.stringify({ force }) },
     );
     line.audio_ready = data.audio_ready;
     return data.audio_ready;
@@ -298,7 +298,7 @@ async function generateSelectedAudio(): Promise<void> {
     return;
   }
   const line = selectedLine.value;
-  const ready = await generateAudioLine(narrationProduct.value.id, line);
+  const ready = await generateAudioLine(narrationProduct.value.id, line, line.audio_ready);
   await loadNarration(narrationProduct.value.id);
   await load();
   if (ready) ElMessage.success(`第 ${line.position} 条音频已就绪。`);

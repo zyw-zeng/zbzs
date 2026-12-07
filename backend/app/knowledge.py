@@ -314,6 +314,10 @@ class NarrationRegenerate(Input):
     feedback: str | None = Field(default=None, max_length=400)
 
 
+class NarrationAudioGenerate(Input):
+    force: bool = False
+
+
 def narration_line_data(line: NarrationLine, audio_ready: bool = False) -> dict:
     return {"id": line.id, "position": line.position, "text": line.text,
             "angle": line.angle, "emotion": line.emotion, "status": line.status, "enabled": line.enabled,
@@ -695,7 +699,7 @@ def generate_audio(fact_id: str, request: Request):
 
 
 @router.post("/products/{fact_id}/narration-lines/{line_id}/audio")
-def generate_line_audio(fact_id: str, line_id: str, request: Request):
+def generate_line_audio(fact_id: str, line_id: str, payload: NarrationAudioGenerate, request: Request):
     """为单条已确认话术逐段生成音频，供前端顺序异步准备并显示单条进度。"""
     with request.app.state.session_factory() as read_db:
         principal = require_merchant(get_principal(request, read_db))
@@ -727,7 +731,7 @@ def generate_line_audio(fact_id: str, line_id: str, request: Request):
                                     line_voice["provider_voice_id"], line_voice["availability_revision"],
                                     line_voice["provider"], line_voice["model"], emotion, instruction,
                                     segment_index=seg_index)
-        if cached.get(seg_index) == audio_fingerprint(key, profile):
+        if not payload.force and cached.get(seg_index) == audio_fingerprint(key, profile):
             continue
         try:
             audio = asyncio.run(synthesize_voice(speech, seg_text, line_voice["provider"],
