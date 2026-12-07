@@ -49,6 +49,7 @@ const narrationLoading = ref(false);
 const narrationCount = ref(15);
 const generatingNarration = ref(false);
 const narrationProgress = ref({ completed: 0, total: 0 });
+const regeneratingNarrationId = ref<string | null>(null);
 
 function idempotencyKey(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -182,14 +183,21 @@ async function generateNarration(append: boolean): Promise<void> {
   narrationProgress.value = { completed: 0, total: count };
   detailTab.value = 'narration';
   narrationLines.value = [];
-  const path = append ? 'append' : 'generate';
   try {
-    await request(`/products/${narrationProduct.value.id}/narration/${path}`, {
-      method: 'POST',
-      headers: { 'Idempotency-Key': idempotencyKey(`narration-${path}`) },
-      body: JSON.stringify({ count }),
-    });
-    narrationProgress.value.completed = count;
+    const existingMax = append ? Math.max(0, ...narrationLines.value.map((line) => line.position)) : 0;
+    if (!append) narrationLines.value = [];
+    for (let index = 0; index < count; index += 1) {
+      const position = existingMax + index + 1;
+      const item = await request<NarrationLine>(`/products/${narrationProduct.value.id}/narration/generate-one`, {
+        method: 'POST',
+        headers: { 'Idempotency-Key': idempotencyKey(`narration-one-${position}`) },
+        body: JSON.stringify({ position, replace: !append && index === 0 }),
+      });
+      narrationLines.value = [...narrationLines.value.filter((line) => line.position !== item.position), item]
+        .sort((a, b) => a.position - b.position);
+      narrationProgress.value.completed = index + 1;
+      if (index === 0) selectLine(item);
+    }
     ElMessage.success(append ? `已追加 ${count} 条话术。` : `已生成 ${count} 条话术。`);
     await loadNarration(narrationProduct.value.id);
     if (narrationLines.value.length) selectLine(narrationLines.value[0]);
@@ -239,6 +247,7 @@ async function regenerate(line: NarrationLine): Promise<void> {
   try {
     const value = await promptAction('填写不满意点（选填），AI 将针对性重写。', `重新生成第 ${line.position} 条`, '');
     if (value === null) return;
+    regeneratingNarrationId.value = line.id;
     await request(`/narration-lines/${line.id}/regenerate`, {
       method: 'POST',
       headers: { 'Idempotency-Key': idempotencyKey('narration-regenerate') },
@@ -247,6 +256,8 @@ async function regenerate(line: NarrationLine): Promise<void> {
     if (narrationProduct.value) await loadNarration(narrationProduct.value.id);
   } catch (error: any) {
     ElMessage.error(error?.message || '重新生成失败。');
+  } finally {
+    regeneratingNarrationId.value = null;
   }
 }
 
@@ -654,7 +665,7 @@ onMounted(load);
                         @click="generateSelectedAudio">
                   {{ audioGeneratingLineId === selectedLine.id ? '音频生成中…' : selectedLine.audio_ready ? '重新生成这条音频' : '生成这条音频' }}
                 </button>
-                <button class="btn small" @click="regenerate(selectedLine)">重新生成</button>
+                <button class="btn small" :disabled="regeneratingNarrationId === selectedLine.id" @click="regenerate(selectedLine)">{{ regeneratingNarrationId === selectedLine.id ? '话术生成中…' : '重新生成' }}</button>
               </div>
               <div class="audio-box">
                 <audio v-if="audioUrl" :src="audioUrl" controls style="width:100%;"></audio>
@@ -665,10 +676,11 @@ onMounted(load);
             <p v-else class="muted">在左侧选中一条话术，查看内容与音频。</p>
           </div>
         </div>
-        <div v-if="generatingNarration || generatingAudio" class="ai-overlay narration-generating-overlay">
+        <div v-if="generatingNarration || generatingAudio || regeneratingNarrationId" class="ai-overlay narration-generating-overlay">
           <span class="ai-spinner"></span>
           <span v-if="generatingAudio">正在为每条话术合成音频<span class="ai-dots"></span></span>
-          <span v-else>AI 正在生成 {{ narrationCount }} 条完整话术<span class="ai-dots"></span></span>
+          <span v-else-if="regeneratingNarrationId">AI 正在重新生成当前话术<span class="ai-dots"></span></span>
+          <span v-else>AI 正在生成第 {{ narrationProgress.completed + 1 }} / {{ narrationProgress.total }} 条完整话术<span class="ai-dots"></span></span>
           <span v-if="generatingNarration" class="generation-pulse">{{ narrationProgress.completed }} / {{ narrationProgress.total }} 已完成</span>
           <span class="ai-bar"></span>
         </div>

@@ -301,6 +301,11 @@ class NarrationGenerate(Input):
     count: int = Field(default=15, ge=1, le=50)
 
 
+class NarrationGenerateOne(Input):
+    position: int = Field(ge=1, le=50)
+    replace: bool = False
+
+
 class NarrationAppend(Input):
     count: int = Field(default=5, ge=1, le=50)
 
@@ -433,6 +438,50 @@ def generate_narration(fact_id: str, payload: NarrationGenerate, request: Reques
 
         return idempotent(request, db, principal, f"merchant.generate_narration.{fact_id}",
                           {"count": payload.count}, mutate)
+
+
+@router.post("/products/{fact_id}/narration/generate-one")
+def generate_narration_one(fact_id: str, payload: NarrationGenerateOne, request: Request):
+    """逐条生成一条话术，供前端串行展示实时进度。"""
+    with request.app.state.session_factory() as read_db:
+        principal = require_merchant(get_principal(request, read_db))
+        fact = owned_row(read_db, ProductFact, fact_id, principal.workspace_id)
+        authorized_room(read_db, fact.room_id, principal.workspace_id)
+        binding = bound_model(read_db, principal.workspace_id)
+        model = binding["model"] if binding else None
+        snapshot = SimpleNamespace(product=fact.product, fact=fact.fact, knowledge=fact.knowledge,
+                                   workspace_id=fact.workspace_id, room_id=fact.room_id)
+    router = ModelSelectorRouter.from_env()
+    try:
+        # The model needs the requested sequence number to vary the angle.
+        text, angle, emotion, emotion_segments = asyncio.run(router.generate_narration(
+            fact.product, fact.fact, payload.position, model=model, knowledge=fact.knowledge))
+    except SelectorError:
+        lines = narration_lines_for(snapshot, router, 1, model)
+        fallback = lines[0] if lines else (fact.product, fact.product, None)
+        text, angle, emotion = fallback[:3]
+        emotion_segments = fallback[3] if len(fallback) > 3 else []
+    with request.app.state.session_factory() as db:
+        reserve_sqlite_writer(db)
+
+        def mutate():
+            fact_row = owned_row(db, ProductFact, fact_id, principal.workspace_id, lock=True)
+            authorized_room(db, fact_row.room_id, principal.workspace_id)
+            if payload.replace:
+                db.execute(delete(NarrationLine).where(NarrationLine.fact_id == fact_row.id))
+            existing = db.scalar(select(NarrationLine).where(
+                NarrationLine.fact_id == fact_row.id, NarrationLine.position == payload.position))
+            if existing is not None:
+                db.delete(existing)
+            line = NarrationLine(workspace_id=fact_row.workspace_id, fact_id=fact_row.id,
+                                 position=payload.position, text=text, angle=angle, emotion=emotion,
+                                 emotion_segments=emotion_segments, status="draft")
+            db.add(line)
+            db.flush()
+            return 200, narration_line_data(line), REDACT_HEADERS
+
+        return idempotent(request, db, principal, f"merchant.generate_narration_one.{fact_id}.{payload.position}",
+                          payload.model_dump(mode="json"), mutate)
 
 
 @router.post("/products/{fact_id}/narration/append")
