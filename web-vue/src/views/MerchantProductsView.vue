@@ -48,6 +48,7 @@ const narrationLines = ref<NarrationLine[]>([]);
 const narrationLoading = ref(false);
 const narrationCount = ref(15);
 const generatingNarration = ref(false);
+const narrationProgress = ref({ completed: 0, total: 0 });
 
 function idempotencyKey(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -178,6 +179,9 @@ async function generateNarration(append: boolean): Promise<void> {
   const count = narrationCount.value;
   if (!Number.isInteger(count) || count < 1 || count > 50) { ElMessage.warning('条数须为 1 至 50 的整数。'); return; }
   generatingNarration.value = true;
+  narrationProgress.value = { completed: 0, total: count };
+  detailTab.value = 'narration';
+  narrationLines.value = [];
   const path = append ? 'append' : 'generate';
   try {
     await request(`/products/${narrationProduct.value.id}/narration/${path}`, {
@@ -185,6 +189,7 @@ async function generateNarration(append: boolean): Promise<void> {
       headers: { 'Idempotency-Key': idempotencyKey(`narration-${path}`) },
       body: JSON.stringify({ count }),
     });
+    narrationProgress.value.completed = count;
     ElMessage.success(append ? `已追加 ${count} 条话术。` : `已生成 ${count} 条话术。`);
     await loadNarration(narrationProduct.value.id);
     if (narrationLines.value.length) selectLine(narrationLines.value[0]);
@@ -616,8 +621,8 @@ onMounted(load);
                 <option v-for="n in [5, 10, 15, 20, 30, 50]" :key="n" :value="n">{{ n }}</option>
               </select>
             </label>
-            <button class="btn primary" :disabled="generatingNarration" @click="generateNarration(false)">{{ generatingNarration ? '生成中…' : '批量生成' }}</button>
-            <button class="btn" :disabled="generatingNarration" @click="generateNarration(true)">追加</button>
+            <button class="btn primary" :disabled="generatingNarration" @click="generateNarration(false)">{{ generatingNarration ? '生成话术 ' + narrationProgress.completed + '/' + narrationProgress.total : '批量生成' }}</button>
+            <button class="btn" :disabled="generatingNarration" @click="generateNarration(true)">{{ generatingNarration ? '生成中…' : '追加' }}</button>
             <button class="btn" :disabled="generatingAudio || !narrationLines.some((l) => l.status === 'confirmed')" @click="generateAudio">{{ generatingAudio ? '生成音频 ' + audioProgress.completed + '/' + audioProgress.total : '重新生成音频' }}</button>
             <button class="btn" :disabled="!narrationLines.some((l) => l.status !== 'confirmed')" @click="confirmAll">确认全部话术</button>
           </div>
@@ -660,10 +665,11 @@ onMounted(load);
             <p v-else class="muted">在左侧选中一条话术，查看内容与音频。</p>
           </div>
         </div>
-        <div v-if="generatingNarration || generatingAudio" class="ai-overlay">
+        <div v-if="generatingNarration || generatingAudio" class="ai-overlay narration-generating-overlay">
           <span class="ai-spinner"></span>
           <span v-if="generatingAudio">正在为每条话术合成音频<span class="ai-dots"></span></span>
-          <span v-else>AI 正在生成 {{ narrationCount }} 条话术<span class="ai-dots"></span></span>
+          <span v-else>AI 正在生成 {{ narrationCount }} 条完整话术<span class="ai-dots"></span></span>
+          <span v-if="generatingNarration" class="generation-pulse">{{ narrationProgress.completed }} / {{ narrationProgress.total }} 已完成</span>
           <span class="ai-bar"></span>
         </div>
       </div>
