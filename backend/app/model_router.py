@@ -46,8 +46,9 @@ _NARRATION_SYSTEM = (
     "6. 购买引导要自然，不得编造“全网最低、限量、最后几单、保证有效”等绝对化或未经事实支持的承诺。\n"
     "7. 如果输入里有 feedback（上一版的不满意点），必须针对这些问题改写。\n"
     "8. 根据直播阶段选择一个情绪标签：开场或核心卖点可用 excited/amazed，疑虑回应可用 empathetic/serious，好奇引导可用 curious，局部笑声可用 laughing/giggles；普通自然语气返回 null。只能从白名单中选择。\n"
-    "9. 只输出 JSON，不要解释、不要 Markdown 代码块。text 只能放主播实际要说的正文，angle 和 emotion 只是后台合成用的字段，不能写进 text。\n"
-    '输出格式（严格 JSON）：{"text": "完整直播话术正文", "angle": "本场切入的卖点角度（一句话，20 字内）", "emotion": "excited/amazed/empathetic/serious/curious/laughing/giggles 或 null"}'
+    "9. 将完整话术拆成 3 至 12 个连续播报片段，每个片段是 1 至 3 个完整短句。每个片段必须保持原文顺序，不重复、不遗漏，不要在词语中间切断。每个片段单独选择 emotion。\n"
+    "10. 只输出 JSON，不要解释、不要 Markdown 代码块。text 只能放主播实际要说的正文，angle、emotion 和 segments 只是后台合成用的字段，不能写进 text。\n"
+    '输出格式（严格 JSON）：{"text": "完整直播话术正文", "angle": "本场切入的卖点角度（一句话，20 字内）", "emotion": "excited/amazed/empathetic/serious/curious/laughing/giggles 或 null", "segments": [{"text": "按自然句切分的片段", "emotion": "excited/amazed/empathetic/serious/curious/laughing/giggles 或 null"}]}'
 )
 
 _KNOWLEDGE_SYSTEM = (
@@ -126,7 +127,7 @@ _NARRATION_EDITORIAL_RE = re.compile(
 )
 
 
-def _narration_from_text(text: str) -> tuple[str, str, str | None]:
+def _narration_from_text(text: str) -> tuple[str, str, str | None, list[dict[str, str | None]]]:
     try:
         result = json.loads(text, object_pairs_hook=_json_object)
         if not isinstance(result, dict):
@@ -155,7 +156,21 @@ def _narration_from_text(text: str) -> tuple[str, str, str | None]:
         emotion = result.get("emotion")
         if emotion is not None and (not isinstance(emotion, str) or emotion not in NARRATION_EMOTIONS):
             raise ValueError
-        return narration, angle.strip(), emotion
+        raw_segments = result.get("segments")
+        segments: list[dict[str, str | None]] = []
+        if raw_segments is not None:
+            if not isinstance(raw_segments, list) or not 1 <= len(raw_segments) <= 12:
+                raise ValueError
+            for item in raw_segments:
+                if not isinstance(item, dict) or not isinstance(item.get("text"), str) or not item["text"].strip():
+                    raise ValueError
+                segment_emotion = item.get("emotion")
+                if segment_emotion is not None and (not isinstance(segment_emotion, str) or segment_emotion not in NARRATION_EMOTIONS):
+                    raise ValueError
+                segments.append({"text": item["text"].strip(), "emotion": segment_emotion})
+            if "".join(item["text"] for item in segments).replace(" ", "") not in narration.replace(" ", ""):
+                raise ValueError
+        return narration, angle.strip(), emotion, segments
     except (ValueError, RecursionError):
         raise SelectorError("model_invalid_result") from None
 

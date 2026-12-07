@@ -63,26 +63,29 @@ def narration_lines_for(fact: ProductFact, router: ModelSelectorRouter | None = 
     if not router.configured:
         return [templates[i % len(templates)] for i in range(count)]
 
-    async def _generate() -> list[tuple[str, str]]:
-        lines: list[tuple[str, str, str | None]] = []
+    async def _generate() -> list[tuple[str, str, str | None, list[dict[str, str | None]]]]:
+        lines: list[tuple[str, str, str | None, list[dict[str, str | None]]]] = []
         for position in range(1, count + 1):
             try:
                 lines.append(await router.generate_narration(fact.product, fact.fact, position, model=model,
                                                               knowledge=getattr(fact, "knowledge", None)))
             except SelectorError:
-                lines.append(templates[(position - 1) % len(templates)])
+                text, angle, emotion = templates[(position - 1) % len(templates)]
+                lines.append((text, angle, emotion, []))
         return lines
 
     return asyncio.run(_generate())
 
 
-def replace_narration_lines(db, fact: ProductFact, lines: list[tuple[str, str, str | None]],
+def replace_narration_lines(db, fact: ProductFact, lines: list,
                             status: str = "confirmed") -> None:
     """用给定话术替换该商品的话术（不做生成，供发布等短事务使用）。"""
     db.execute(delete(NarrationLine).where(NarrationLine.fact_id == fact.id))
-    for position, (text, angle, emotion) in enumerate(lines, start=1):
+    for position, item in enumerate(lines, start=1):
+        text, angle, emotion = item[:3]
+        emotion_segments = item[3] if len(item) > 3 else []
         db.add(NarrationLine(workspace_id=fact.workspace_id, fact_id=fact.id, position=position,
-                             text=text, angle=angle, emotion=emotion, status=status))
+                             text=text, angle=angle, emotion=emotion, emotion_segments=emotion_segments, status=status))
 
 
 def refresh_narration_lines(db, fact: ProductFact, router: ModelSelectorRouter | None = None,
@@ -136,17 +139,20 @@ def regenerate_narration_line(db, line: NarrationLine, router: ModelSelectorRout
     templates = _template_lines(fact)
     if not router.configured:
         text, angle, emotion = templates[(line.position - 1) % len(templates)]
+        emotion_segments = []
     else:
         model = _model_id_for(db, fact.workspace_id)
         try:
-            text, angle, emotion = asyncio.run(router.generate_narration(
+            text, angle, emotion, emotion_segments = asyncio.run(router.generate_narration(
                 fact.product, fact.fact, line.position, feedback=feedback, model=model,
                 knowledge=getattr(fact, "knowledge", None)))
         except SelectorError:
             text, angle, emotion = templates[(line.position - 1) % len(templates)]
+            emotion_segments = []
     line.text = text
     line.angle = angle or line.angle
     line.emotion = emotion
+    line.emotion_segments = emotion_segments
     line.status = "draft"
 
 
@@ -157,7 +163,9 @@ def append_narration_lines(db, fact: ProductFact, count: int,
     existing_max = db.scalar(select(func.max(NarrationLine.position)).where(
         NarrationLine.fact_id == fact.id)) or 0
     lines = narration_lines_for(fact, router, count, _model_id_for(db, fact.workspace_id))
-    for offset, (text, angle, emotion) in enumerate(lines):
+    for offset, item in enumerate(lines):
+        text, angle, emotion = item[:3]
+        emotion_segments = item[3] if len(item) > 3 else []
         db.add(NarrationLine(workspace_id=fact.workspace_id, fact_id=fact.id,
-                             position=existing_max + offset + 1, text=text, angle=angle, emotion=emotion, status="draft"))
+                             position=existing_max + offset + 1, text=text, angle=angle, emotion=emotion, emotion_segments=emotion_segments, status="draft"))
     return len(lines)

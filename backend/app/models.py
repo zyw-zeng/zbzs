@@ -273,6 +273,7 @@ class NarrationLine(Base):
     text: Mapped[str] = mapped_column(Text)
     angle: Mapped[str | None] = mapped_column(String(80))
     emotion: Mapped[str | None] = mapped_column(String(24))
+    emotion_segments: Mapped[list | None] = mapped_column(JSON)
     status: Mapped[str] = mapped_column(String(16), default="draft", server_default="draft")
     enabled: Mapped[bool] = mapped_column(default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)

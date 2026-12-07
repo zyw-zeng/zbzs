@@ -42,8 +42,8 @@ def test_unconfigured_router_reports_not_configured():
 
 def test_narration_validator_accepts_complete_spoken_script():
     text = "欢迎来到直播间，今天和大家介绍这款商品。" + ("它采用低温慢煮工艺，打开就能吃，适合工作日加餐。" * 8)
-    narration, angle, emotion = _narration_from_text(json.dumps({"text": text, "angle": "便捷即食", "emotion": "excited"}, ensure_ascii=False))
-    assert narration == text and angle == "便捷即食" and emotion == "excited"
+    narration, angle, emotion, segments = _narration_from_text(json.dumps({"text": text, "angle": "便捷即食", "emotion": "excited"}, ensure_ascii=False))
+    assert narration == text and angle == "便捷即食" and emotion == "excited" and segments == []
 
 
 def test_generate_narration_sends_confirmed_knowledge():

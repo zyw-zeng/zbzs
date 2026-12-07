@@ -320,7 +320,7 @@ class NarrationAudioGenerate(Input):
 
 def narration_line_data(line: NarrationLine, audio_ready: bool = False) -> dict:
     return {"id": line.id, "position": line.position, "text": line.text,
-            "angle": line.angle, "emotion": line.emotion, "status": line.status, "enabled": line.enabled,
+            "angle": line.angle, "emotion": line.emotion, "emotion_segments": line.emotion_segments or [], "status": line.status, "enabled": line.enabled,
             "audio_ready": audio_ready}
 
 
@@ -454,9 +454,11 @@ def append_narration(fact_id: str, payload: NarrationAppend, request: Request):
             authorized_room(db, fact.room_id, principal.workspace_id)
             existing_max = db.scalar(select(func.max(NarrationLine.position)).where(
                 NarrationLine.fact_id == fact.id)) or 0
-            for offset, (text, angle, emotion) in enumerate(lines):
+            for offset, item in enumerate(lines):
+                text, angle, emotion = item[:3]
+                emotion_segments = item[3] if len(item) > 3 else []
                 db.add(NarrationLine(workspace_id=fact.workspace_id, fact_id=fact.id,
-                                     position=existing_max + offset + 1, text=text, angle=angle, emotion=emotion, status="draft"))
+                                     position=existing_max + offset + 1, text=text, angle=angle, emotion=emotion, emotion_segments=emotion_segments, status="draft"))
             return 200, {"added": len(lines), "items": [narration_line_data(line) for line in _narration_lines(db, fact)]}, REDACT_HEADERS
 
         return idempotent(request, db, principal, f"merchant.append_narration.{fact_id}",
@@ -498,10 +500,10 @@ def regenerate_narration(line_id: str, payload: NarrationRegenerate, request: Re
         model = binding["model"] if binding else None
         product, fact_text, position, knowledge = fact.product, fact.fact, line.position, fact.knowledge
     try:
-        text, angle, emotion = asyncio.run(ModelSelectorRouter.from_env().generate_narration(
+        text, angle, emotion, emotion_segments = asyncio.run(ModelSelectorRouter.from_env().generate_narration(
             product, fact_text, position, feedback=payload.feedback, model=model, knowledge=knowledge))
     except SelectorError:
-        text, angle, emotion = None, None, None
+        text, angle, emotion, emotion_segments = None, None, None, []
     with request.app.state.session_factory() as db:
         reserve_sqlite_writer(db)
 
@@ -511,6 +513,7 @@ def regenerate_narration(line_id: str, payload: NarrationRegenerate, request: Re
                 line.text = text
                 line.angle = angle or line.angle
                 line.emotion = emotion
+                line.emotion_segments = emotion_segments
             line.status = "draft"
             return 200, narration_line_data(line), REDACT_HEADERS
 
@@ -665,7 +668,7 @@ def generate_audio(fact_id: str, request: Request):
         principal = require_merchant(get_principal(request, read_db))
         fact = owned_row(read_db, ProductFact, fact_id, principal.workspace_id)
         authorized_room(read_db, fact.room_id, principal.workspace_id)
-        lines = [(line.id, line.text, line.emotion) for line in read_db.scalars(select(NarrationLine).where(
+        lines = [(line.id, line.text, line.emotion, line.emotion_segments or []) for line in read_db.scalars(select(NarrationLine).where(
             NarrationLine.fact_id == fact.id, NarrationLine.status == "confirmed",
             NarrationLine.enabled.is_(True))).all()]
         if not lines:
@@ -678,14 +681,15 @@ def generate_audio(fact_id: str, request: Request):
         workspace_id = fact.workspace_id
         existing_rows = read_db.execute(select(NarrationLineAudio.line_id, NarrationLineAudio.segment_index,
                                                NarrationLineAudio.cache_key).where(
-            NarrationLineAudio.line_id.in_([line_id for line_id, _, _ in lines]))).all()
+            NarrationLineAudio.line_id.in_([line_id for line_id, _, _, _ in lines]))).all()
         existing = {(line_id, segment_index): cache_key for line_id, segment_index, cache_key in existing_rows}
 
     # 每条话术按自然段切分，逐段合成；已存在的段跳过。
     segments = []
-    for line_id, text, emotion in lines:
+    for line_id, text, emotion, emotion_segments in lines:
         for seg_index, seg_text in enumerate(split_segments(text)):
-            segments.append((line_id, seg_index, seg_text, emotion))
+            segment_emotion = emotion_segments[seg_index].get("emotion") if seg_index < len(emotion_segments) and isinstance(emotion_segments[seg_index], dict) else emotion
+            segments.append((line_id, seg_index, seg_text, segment_emotion))
 
     pending = []
     for line_id, seg_index, seg_text, emotion in segments:
@@ -735,24 +739,25 @@ def generate_line_audio(fact_id: str, line_id: str, payload: NarrationAudioGener
         cached_rows = read_db.execute(select(NarrationLineAudio.segment_index, NarrationLineAudio.cache_key).where(
             NarrationLineAudio.line_id == line.id)).all()
         cached = {index: cache_key for index, cache_key in cached_rows}
-        line_text = line.text
         emotion = line.emotion
+        emotion_segments = line.emotion_segments or []
         workspace_id = fact.workspace_id
         line_voice = voice
 
     pending = []
     for seg_index, seg_text in enumerate(segments):
         instruction = DEFAULT_QWEN_INSTRUCTION if line_voice["provider"] == QWEN_TTS else None
+        segment_emotion = emotion_segments[seg_index].get("emotion") if seg_index < len(emotion_segments) and isinstance(emotion_segments[seg_index], dict) else emotion
         key = NarrationLineAudioKey(line.id, workspace_id, seg_text, line_voice["id"],
                                     line_voice["provider_voice_id"], line_voice["availability_revision"],
-                                    line_voice["provider"], line_voice["model"], emotion, instruction,
+                                    line_voice["provider"], line_voice["model"], segment_emotion, instruction,
                                     segment_index=seg_index)
         if not payload.force and cached.get(seg_index) == audio_fingerprint(key, profile):
             continue
         try:
             audio = asyncio.run(synthesize_voice(speech, seg_text, line_voice["provider"],
                                                  line_voice["provider_voice_id"], line_voice["model"],
-                                                 emotion, instruction))
+                                                 segment_emotion, instruction))
         except (TtsError, TimeoutError):
             continue
         pending.append((key, audio))
