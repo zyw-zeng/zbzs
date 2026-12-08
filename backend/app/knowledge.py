@@ -438,8 +438,11 @@ def generate_narration(fact_id: str, payload: NarrationGenerate, request: Reques
         model = binding["model"] if binding else None
         snapshot = SimpleNamespace(product=fact.product, fact=fact.fact, knowledge=fact.knowledge,
                                    workspace_id=fact.workspace_id, room_id=fact.room_id)
+    narration_router = ModelSelectorRouter.from_env()
+    if not narration_router.configured:
+        raise _narration_model_error(SelectorError("model_unavailable"))
     try:
-        lines = narration_lines_for(snapshot, ModelSelectorRouter.from_env(), payload.count, model)
+        lines = narration_lines_for(snapshot, narration_router, payload.count, model)
     except SelectorError as error:
         raise _narration_model_error(error) from None
     with request.app.state.session_factory() as db:
@@ -508,8 +511,11 @@ def append_narration(fact_id: str, payload: NarrationAppend, request: Request):
         model = binding["model"] if binding else None
         snapshot = SimpleNamespace(product=fact.product, fact=fact.fact, knowledge=fact.knowledge,
                                    workspace_id=fact.workspace_id, room_id=fact.room_id)
+    narration_router = ModelSelectorRouter.from_env()
+    if not narration_router.configured:
+        raise _narration_model_error(SelectorError("model_unavailable"))
     try:
-        lines = narration_lines_for(snapshot, ModelSelectorRouter.from_env(), payload.count, model)
+        lines = narration_lines_for(snapshot, narration_router, payload.count, model)
     except SelectorError as error:
         raise _narration_model_error(error) from None
     with request.app.state.session_factory() as db:
