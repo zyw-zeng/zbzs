@@ -15,7 +15,7 @@ from .adapters.minimax import AudioResult, TtsError
 from .audio_cache import audio_fingerprint, valid_audio, verified_audio
 from .contracts import ApiError, success
 from .db import Base, as_utc, new_id, reserve_sqlite_writer, utc_now
-from .models import User, VoiceProfile, Workspace
+from .models import User, VoicePool, VoiceProfile, Workspace, WorkspaceVoiceAssignment
 from .provider_usage import reserve_provider_call
 from .runtime import fixture_audio
 from .security import get_principal, require_merchant
@@ -62,7 +62,17 @@ class PreviewAttempt:
     provider: TTSRouter
 
 
-def scoped_voice(db: Session, request: Request, voice_id: str, *, lock_scope: bool) -> VoiceProfile:
+@dataclass(frozen=True, slots=True)
+class ScopedVoice:
+    id: str
+    workspace_id: str
+    provider_voice_id: str
+    provider: str
+    model: str | None
+    availability_revision: int
+
+
+def scoped_voice(db: Session, request: Request, voice_id: str, *, lock_scope: bool) -> ScopedVoice:
     actor = require_merchant(get_principal(request, db))
     if lock_scope:
         # Account and operator updates use user-before-workspace lock ordering.
@@ -70,12 +80,20 @@ def scoped_voice(db: Session, request: Request, voice_id: str, *, lock_scope: bo
         db.scalar(select(Workspace.id).where(Workspace.id == actor.workspace_id).with_for_update())
         db.expire_all()
         actor = require_merchant(get_principal(request, db))
-    query = select(VoiceProfile).where(VoiceProfile.id == voice_id, VoiceProfile.workspace_id == actor.workspace_id,
-                                       VoiceProfile.enabled.is_(True))
-    voice = db.scalar(query.with_for_update(read=True) if lock_scope else query)
-    if voice is None:
+    workspace_id = actor.workspace_id
+    profile = db.scalar(select(VoiceProfile).where(VoiceProfile.id == voice_id, VoiceProfile.workspace_id == workspace_id,
+                                                   VoiceProfile.enabled.is_(True)))
+    if profile is not None:
+        return ScopedVoice(profile.id, workspace_id, profile.provider_voice_id, profile.provider,
+                           profile.model, profile.availability_revision)
+    # 兼容：管理员下发的全局音色（VoicePool），按工作区分配校验。
+    pool = db.scalar(select(VoicePool).join(WorkspaceVoiceAssignment, WorkspaceVoiceAssignment.voice_pool_id == VoicePool.id)
+                     .where(VoicePool.id == voice_id, VoicePool.enabled.is_(True),
+                            WorkspaceVoiceAssignment.workspace_id == workspace_id))
+    if pool is None:
         raise ApiError(404, "voice_profile_not_found", "未找到可用音色。")
-    return voice
+    return ScopedVoice(pool.id, workspace_id, pool.provider_voice_id, pool.provider,
+                       pool.model, pool.availability_revision)
 
 
 def read_or_reserve(request: Request, voice_id: str, *, fixture: bool) -> AudioResult | PreviewAttempt:

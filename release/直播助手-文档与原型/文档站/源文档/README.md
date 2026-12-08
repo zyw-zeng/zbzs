@@ -7,9 +7,8 @@
 按角色打开独立原型，便于在评审时分别检查现场操作、商户配置和平台运营。
 
 - [Android 现场原型](android-prototype.zh-CN.html) · 磨砂空间风格，登录、直播控制、回复观察、我的与设备预检。
-- [用户 Web 原型](merchant-web-prototype.zh-CN.html) · Stripe 白昼风，直播配置与数据统计。
+- [用户 Web 原型](merchant-web-prototype.zh-CN.html) · Stripe 白昼风，直播配置、商品话术与数据统计。
 - [管理员 Web 原型](admin-web-prototype.zh-CN.html) · Stripe 白昼风，平台总览、用户管理、资源管理、数据分析与运行诊断。
-- [多端交互原型（兼容演示）](android-live-assistant-prototype.zh-CN.html) · 旧版角色切换与历史流程，用于回归比较。
 
 ## 可运行前端
 
@@ -35,6 +34,8 @@
 | [用户端 Web 设计](merchant-web-design.zh-CN.md) | 商品事实录入、大模型状态、音色、统计、SSE 与 Stripe 白昼视觉规范 |
 | [管理端 Web 设计](admin-web-design.zh-CN.md) | 管理员导航、用户/资源/分析/诊断、权限和 Stripe 白昼视觉规范 |
 | [后端详细设计](backend-design.zh-CN.md) | `zbzs` 独立项目的当前实现依据。包括账户、配置、评论、播报、统计、接口及验收 |
+| [商品话术生成流程](narration-generation-flow.zh-CN.md) | 商品话术生成的**统一权威定义**：录入引导 → AI 补全核实 → 用户确认 → 生成 1~50 条 → 逐条确认 → 音频 |
+| [弹幕回复流程](comment-reply-flow.zh-CN.md) | 弹幕回复的**统一权威定义**：20 条上下文 → 去重标记 → 生成式回复（人设 + 知识库 grounding，不捏造）→ 音频 |
 | [实施计划与验收记录](implementation-roadmap.zh-CN.md) | 三端交付路径、当前实现状态与验收证据 |
 | [USB 串口通讯协议原文](串口通讯协议.md) | 用户提供的设备与 MCU CDC 帧格式及 UAC 音频输入输出方向 |
 

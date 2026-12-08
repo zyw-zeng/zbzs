@@ -2,6 +2,7 @@
 import { computed } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useAuth } from '../auth';
+import UiDialogHost from './UiDialogHost.vue';
 
 const route = useRoute();
 const router = useRouter();
@@ -15,14 +16,13 @@ const nav = computed(() =>
         { label: '平台总览', to: '/dashboard' },
         { label: '用户管理', to: '/users' },
         { label: '音色管理', to: '/voices' },
-        { label: '工作流配置', to: '/flows' },
+        { label: '大模型配置', to: '/models' },
         { label: '数据分析', to: '/analytics' },
         { label: '运行诊断', to: '/operations' },
         { label: '供应商配置', to: '/providers' },
       ]
     : [
         { label: '直播配置', to: '/settings' },
-        { label: '商品', to: '/products' },
         { label: '数据统计', to: '/stats' },
       ],
 );
@@ -62,5 +62,6 @@ async function logout() {
     <main class="main">
       <RouterView />
     </main>
+    <UiDialogHost />
   </div>
 </template>

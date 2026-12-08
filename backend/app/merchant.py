@@ -1,16 +1,20 @@
+import re
 from datetime import datetime
 from typing import Literal
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import Field
-from sqlalchemy import and_, delete, or_, select
+from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from .accounts import Input, REDACT_HEADERS, ReasonInput, pack_cursor, unpack_cursor
+from .adapters.douyinlive import DouyinLiveAdapter, SourceUnavailable
 from .authorization_window import authorization_window
 from .contracts import ApiError, success
-from .db import as_utc, get_db, iso, utc_now
+from .db import as_utc, get_db, iso, reserve_sqlite_writer, utc_now
 from .faq_audio import FaqAudio
 from .models import (AuditEvent, Faq, FallbackReply, FaqVersion, Installation, Model, Room, RoomGrant, VoicePool, VoiceProfile, Workspace, WorkspaceSettings, WorkspaceVoiceAssignment, WorkspaceModel,
                      active_room_grant_filter, get_active_room_grant)
@@ -29,6 +33,23 @@ class RoomInput(Input):
     label: str = Field(min_length=1, max_length=100)
     authorization_ref: str | None = Field(default=None, max_length=36)
     prefer_as_default: bool = Field(default=False, strict=True)
+
+
+class ConnectRoomInput(Input):
+    link: str = Field(min_length=1, max_length=200)
+
+
+def extract_room_key(link: str) -> str:
+    """从直播间链接或原始房间号中提取 douyinLive 的 room_key。"""
+    value = link.strip()
+    if "://" in value:
+        segments = [segment for segment in urlsplit(value).path.split("/") if segment]
+        if not segments:
+            raise ApiError(422, "invalid_room_link", "无法从直播间链接中识别房间号。")
+        value = segments[-1]
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", value):
+        raise ApiError(422, "invalid_room_link", "房间号格式不正确。")
+    return value
 
 
 class SettingsInput(Input):
@@ -146,6 +167,53 @@ def add_room(payload: RoomInput, request: Request, principal: Principal = Depend
     response = idempotent(request, db, principal, "merchant.add_room", payload.model_dump(exclude=excluded), mutate)
     response.headers.update(PRIVATE_ROOM_HEADERS)
     return response
+
+
+def _connect_room_db(request: Request, principal: Principal, room_key: str) -> dict:
+    with request.app.state.session_factory.begin() as db:
+        reserve_sqlite_writer(db)
+        workspace_id = principal.workspace_id
+        grant = get_active_room_grant(db, workspace_id, room_key)
+        if grant is None:
+            grant = RoomGrant(workspace_id=workspace_id, room_key=room_key, platform="douyin",
+                              allow_playback=True, allow_model=True)
+            db.add(grant)
+            db.flush()
+        room = db.scalar(select(Room).where(Room.workspace_id == workspace_id, Room.room_key == room_key,
+                                            Room.platform == "douyin"))
+        if room is None:
+            room = Room(workspace_id=workspace_id, room_key=room_key, label=f"直播间 {room_key}", platform="douyin")
+            db.add(room)
+            db.flush()
+        settings = get_shared(db, workspace_id, lock=True)
+        if settings.default_room_id != room.id:
+            settings.default_room_id = room.id
+            settings.revision += 1
+            settings.updated_at = utc_now()
+        return {"room": room_data(room, grant, principal.valid_until)}
+
+
+@router.post("/rooms/connect")
+async def connect_room(payload: ConnectRoomInput, request: Request, principal: Principal = Depends(require_merchant)):
+    """通过直播间链接连接 douyinLive，验证直播中后设为默认直播间。"""
+    room_key = extract_room_key(payload.link)
+    state = request.app.state
+    if state.runtime_source is None:
+        raise ApiError(503, "source_not_configured", "评论源尚未配置，无法连接直播间。")
+    source = state.runtime_source
+    try:
+        adapter = DouyinLiveAdapter(source.http_url, source.ws_url, source.api_key,
+                                    timestamp_unit=source.timestamp_unit, timestamp_field=source.timestamp_field)
+    except ValueError:
+        raise ApiError(503, "source_not_configured", "评论源配置无效。") from None
+    try:
+        probe = await adapter.probe(room_key)
+    except SourceUnavailable:
+        raise ApiError(502, "source_unavailable", "评论源暂时不可用，请稍后重试。") from None
+    if probe.status != "online":
+        raise ApiError(422, "room_not_online", "直播间未开播或不存在，请确认直播间正在直播。")
+    result = await run_in_threadpool(_connect_room_db, request, principal, room_key)
+    return success(request, result, headers=PRIVATE_ROOM_HEADERS)
 
 
 @router.get("/voice-profiles")

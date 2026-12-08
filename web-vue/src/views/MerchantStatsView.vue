@@ -7,6 +7,9 @@ import type { DashboardData, RealtimeEvent, SessionSummary } from '../types';
 
 const loading = ref(true);
 const range = ref(7);
+const roomId = ref<string | null>(null);
+const source = ref<string | null>(null);
+const rooms = ref<Array<{ id: string; label: string }>>([]);
 const report = ref<DashboardData>({});
 let fallbackTimer: number | undefined;
 
@@ -15,13 +18,42 @@ const sessions = computed<SessionSummary[]>(() => report.value.sessions?.items |
 const exceptions = computed(() => (report.value.exceptions?.items || []) as Array<{ code: string; count: number }>);
 const trends = computed(() => (report.value.trends?.items || []) as Array<Record<string, string | number>>);
 
+const commentOutcomes = computed(() => report.value.comment_outcomes?.items || []);
+const commentTotal = computed(() => commentOutcomes.value.reduce((sum, item) => sum + (item.received || 0), 0));
+const playedTotal = computed(() => commentOutcomes.value.reduce((sum, item) => sum + (item.played || 0), 0));
+const replyRate = computed(() => {
+  const total = commentTotal.value;
+  if (!total) return '—';
+  return `${((playedTotal.value / total) * 100).toFixed(1)}%`;
+});
+const avgLatency = computed(() => {
+  const items = (report.value.playback_latency?.items || []).filter((i) => i.p50_ms != null && (i.sample_count || 0) > 0);
+  if (!items.length) return '—';
+  const total = items.reduce((sum, i) => sum + (i.sample_count || 0), 0);
+  const weighted = items.reduce((sum, i) => sum + (i.p50_ms || 0) * (i.sample_count || 0), 0);
+  const ms = weighted / total;
+  return ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms)}ms`;
+});
+
 async function load(): Promise<void> {
   try {
-    report.value = await request<DashboardData>(`/reports/dashboard?range_days=${range.value}`);
+    const params = new URLSearchParams({ range_days: String(range.value) });
+    if (roomId.value) params.set('room_id', roomId.value);
+    if (source.value) params.set('source', source.value);
+    report.value = await request<DashboardData>(`/reports/dashboard?${params.toString()}`);
   } catch (error: any) {
     ElMessage.error(error?.message || '数据统计读取失败。');
   } finally {
     loading.value = false;
+  }
+}
+
+async function loadRooms(): Promise<void> {
+  try {
+    const data = await request<{ items: Array<{ id: string; label: string }> }>('/rooms');
+    rooms.value = data.items || [];
+  } catch {
+    rooms.value = [];
   }
 }
 
@@ -34,7 +66,7 @@ function scheduleFallback(): void {
   fallbackTimer = window.setInterval(() => { if (!document.hidden) void load(); }, 15_000);
 }
 watch(realtime.state, scheduleFallback);
-onMounted(() => { void load(); scheduleFallback(); });
+onMounted(() => { void load(); void loadRooms(); scheduleFallback(); });
 onUnmounted(() => window.clearInterval(fallbackTimer));
 
 function number(value: unknown): string {
@@ -79,15 +111,26 @@ function exceptionLabel(code: string): string {
           <option :value="7">近 7 天</option>
           <option :value="30">近 30 天</option>
         </select>
+        <select v-model="roomId" @change="load">
+          <option :value="null">全部房间</option>
+          <option v-for="room in rooms" :key="room.id" :value="room.id">{{ room.label || room.id }}</option>
+        </select>
+        <select v-model="source" @change="load">
+          <option :value="null">全部来源</option>
+          <option value="douyinlive">抖音直播</option>
+          <option value="fixture">本地联调</option>
+        </select>
         <button class="btn ghost" @click="load">刷新</button>
       </div>
     </div>
 
-    <div v-loading="loading" class="metrics">
+    <div v-loading="loading" class="metrics" style="grid-template-columns: repeat(6, 1fr);">
       <div class="panel metric"><small>助播场次</small><strong>{{ number(summary.session_count) }}</strong></div>
+      <div class="panel metric"><small>评论</small><strong>{{ number(commentTotal) }}</strong></div>
       <div class="panel metric"><small>已播答复</small><strong>{{ number(summary.reply_count) }}</strong></div>
+      <div class="panel metric"><small>答复率</small><strong>{{ replyRate }}</strong></div>
+      <div class="panel metric"><small>平均送音</small><strong>{{ avgLatency }}</strong></div>
       <div class="panel metric"><small>异常次数</small><strong style="color:var(--warn)">{{ number(summary.incident_count) }}</strong></div>
-      <div class="panel metric"><small>在线设备</small><strong>{{ number(summary.online_devices) }}</strong></div>
     </div>
 
     <div class="grid">

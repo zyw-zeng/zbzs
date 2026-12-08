@@ -2,32 +2,37 @@
 
 项目包含 FastAPI 后端、Vue 3 管理员与商户 Web、Kotlin Android 客户端，以及保留兼容性的原生 Web 入口。
 
-[设计资料总览](docs/README.md) · [可点击原型](docs/android-live-assistant-prototype.zh-CN.html) · [历史方案与原型](docs/archive/README.md) · [后端详细设计](docs/backend-design.zh-CN.md)
+[设计资料总览](docs/README.md) · [可点击原型](docs/README.md#可点击原型) · [历史方案与原型](docs/archive/README.md) · [后端详细设计](docs/backend-design.zh-CN.md)
 
-## 本机一键启动
+## 本机一键启动（前后端热更新）
 
-首次启动前完成 `backend/.venv` 安装。双击根目录 `start-local.bat`，或在 PowerShell 执行下面的命令。
+首次启动前完成 `backend/.venv` 安装，并确保已安装 Node.js（前端需要）。双击根目录 `start.bat`，或在 PowerShell 执行：
 
 ```powershell
-./start-local.ps1 -OpenBrowser
+./start.ps1 -OpenBrowser
 ```
 
-默认启动本机演示模式。API 地址为 `http://127.0.0.1:8010`，网页后台地址为 `http://127.0.0.1:3000`。演示管理员账号为 `demo_admin`，密码为 `Demo-admin-pass-123`。启动脚本会自动执行数据库迁移，并在退出时停止本次启动的 API 和网页服务。
+默认启动本机演示模式，**前后端均热更新**：
 
-Vue 控制台位于 `web-vue/`，开发时在另一个终端执行 `npm install` 后运行 `npm run dev`，默认地址为 `http://127.0.0.1:5174`，Vite 会把 `/api` 代理到本机 API 的 8010 端口。原生 `web/` 入口仍由一键启动脚本提供。
+- 前端（Vite HMR）：`http://127.0.0.1:5173/` —— 改 `web-vue/src` 代码浏览器即时刷新
+- 后端（uvicorn --reload）：`http://127.0.0.1:8010/` —— 改 `backend/app` 代码 API 自动重启
+- 演示管理员：`demo_admin / Demo-admin-pass-123`
 
-使用真实实例配置时，执行 `./start-local.ps1 -Mode env -EnvFile ./backend/.env -OpenBrowser`。调整端口可传 `-ApiPort` 和 `-WebPort`，只启动 API 可传 `-NoWeb`。真实模式需要先完成 `backend/.env`，演示模式不会连接 douyinLive 或外部供应商。
+停止用 `stop.bat`（或 `./stop.ps1`），会一次性停止后端、worker、前端、监控台进程并清理临时配置。
 
-### 本机运维监控台
+常用参数：`-Mode env -EnvFile ./backend/.env`（真实配置）、`-ApiPort 8010`（改 API 端口）、`-NoWeb`（只启动后端）、`-OpenBrowser`（自动打开前端）。
 
-双击根目录 `start-console.bat` 启动一个独立的监控页面，默认地址 `http://127.0.0.1:8090`。它只依赖标准库，与被监控的后端无关，可在同一台机器上：
+> 前端热更新请访问 `http://127.0.0.1:5173/`；直接访问 `8010` 是后端托管的构建产物，没有 HMR。
 
-- 查看后端状态：就绪 `/readyz`、存活 `/healthz`、运行进程（PID + 命令行）、端口占用、运行时长。
-- 一键启动 / 停止 / 重启后端，复用 `start-local.ps1` / `stop-local.ps1`，默认 demo 模式。
-- 实时查看后端日志（`%TEMP%\zbzs-api-8010.log` 与 `.err.log`），支持标准输出/错误输出切换、自动跟随、关键字过滤、行数选择、清空与下载。
-- 打开网页后台、查看演示管理员账号。
+### 本机运维监控台（可选）
 
-停止监控台用 `stop-console.bat`。监控台退出不会停止后端服务。监控真实配置时用 `start-console.bat --mode env --env-file backend\.env`，或运行 `python manage\console_server.py --help` 查看全部参数。
+监控台是独立的标准库小工具，可查看后端状态与日志、一键启停后端。运行：
+
+```powershell
+python manage\console_server.py --open
+```
+
+默认地址 `http://127.0.0.1:8090`，通过 `start.ps1 -NoWeb` / `stop.ps1` 启停后端。查看全部参数用 `python manage\console_server.py --help`。
 
 ## 部署真实房间试点
 

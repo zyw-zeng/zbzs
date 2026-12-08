@@ -24,6 +24,7 @@ from .merchant import router as merchant_router
 from .narration import router as narration_router
 from .provider_usage import router as provider_usage_router
 from .tts_router import load_overrides
+from .model_router import load_model_overrides
 from .realtime import router as realtime_router
 from .reply_preview import router as reply_preview_router
 from .schema import current_revision, upgrade_database
@@ -53,6 +54,7 @@ def create_app(settings: Settings | None = None, runtime_router=None) -> FastAPI
                 bootstrap_admin(db, settings.bootstrap_admin_username, settings.bootstrap_admin_password)
         with sessions() as db:
             load_overrides(db)
+            load_model_overrides(db)
         try:
             yield
         finally:

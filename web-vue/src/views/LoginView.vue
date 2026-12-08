@@ -2,7 +2,6 @@
 import { ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { ElMessage } from 'element-plus';
-import { User, Lock } from '@element-plus/icons-vue';
 import { useAuth } from '../auth';
 
 const router = useRouter();
@@ -37,7 +36,7 @@ async function submit() {
     <div class="glow glow-b" aria-hidden="true"></div>
     <div class="glow glow-c" aria-hidden="true"></div>
 
-    <el-card class="card" shadow="never">
+    <div class="card">
       <div class="brand">
         <div class="mark" aria-hidden="true">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
@@ -48,39 +47,33 @@ async function submit() {
         <p class="sub">抖音无人直播 · 数据端</p>
       </div>
 
-      <el-form @submit.prevent="submit">
-        <el-form-item>
-          <el-input
-            v-model="username"
-            size="large"
-            placeholder="账号"
-            autocomplete="username"
-            :prefix-icon="User"
-            @keyup.enter="submit"
-          />
-        </el-form-item>
-        <el-form-item>
-          <el-input
-            v-model="password"
-            type="password"
-            size="large"
-            placeholder="密码"
-            autocomplete="current-password"
-            show-password
-            :prefix-icon="Lock"
-            @keyup.enter="submit"
-          />
-        </el-form-item>
-        <el-button type="primary" size="large" class="submit" :loading="loading" @click="submit">
-          {{ loading ? '正在登录' : '登 录' }}
-        </el-button>
-      </el-form>
+      <form @submit.prevent="submit">
+        <label class="field">
+          <span class="field-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M20 21a8 8 0 0 0-16 0" />
+              <circle cx="12" cy="8" r="4" />
+            </svg>
+          </span>
+          <input v-model="username" class="field-input" type="text" placeholder="账号" autocomplete="username" />
+        </label>
+        <label class="field">
+          <span class="field-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="4" y="10" width="16" height="10" rx="2" />
+              <path d="M8 10V7a4 4 0 0 1 8 0v3" />
+            </svg>
+          </span>
+          <input v-model="password" class="field-input" type="password" placeholder="密码" autocomplete="current-password" />
+        </label>
+        <button type="submit" class="submit" :disabled="loading">{{ loading ? '正在登录' : '登 录' }}</button>
+      </form>
 
       <div class="demo">
         <span>演示账号</span>
         <code>demo_admin / Demo-admin-pass-123</code>
       </div>
-    </el-card>
+    </div>
   </div>
 </template>
 
@@ -135,9 +128,10 @@ async function submit() {
   position: relative;
   z-index: 1;
   width: min(400px, calc(100vw - 32px));
+  padding: 34px 30px 26px;
   border: 1px solid rgba(255, 255, 255, 0.6);
   border-radius: 20px;
-  background: rgba(255, 255, 255, 0.72);
+  background: rgba(255, 255, 255, 0.78);
   backdrop-filter: blur(18px);
   -webkit-backdrop-filter: blur(18px);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 24px 64px -16px rgba(15, 23, 42, 0.18);
@@ -151,7 +145,7 @@ async function submit() {
 
 .brand {
   text-align: center;
-  margin-bottom: 20px;
+  margin-bottom: 22px;
 }
 .mark {
   width: 52px;
@@ -180,23 +174,65 @@ h1 {
   font-size: 13px;
 }
 
+.field {
+  position: relative;
+  display: flex;
+  align-items: center;
+  margin-bottom: 14px;
+  border: 1px solid #e6e9f0;
+  border-radius: 12px;
+  background: #fff;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.field:focus-within {
+  border-color: #a5b4fc;
+  box-shadow: 0 0 0 4px rgba(91, 124, 250, 0.14);
+}
+.field-icon {
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  margin-left: 14px;
+  color: #98a2b3;
+}
+.field-icon svg {
+  width: 20px;
+  height: 20px;
+}
+.field-input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  padding: 14px 14px 14px 10px;
+  font-size: 15px;
+  color: #172033;
+}
+.field-input::placeholder { color: #98a2b3; }
+
 .submit {
   width: 100%;
-  margin-top: 4px;
-  font-weight: 600;
-  letter-spacing: 0.12em;
+  margin-top: 6px;
+  padding: 14px;
   border: none;
+  border-radius: 12px;
+  color: #fff;
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
   background: linear-gradient(135deg, #5b7cfa, #7b8fff);
   box-shadow: 0 8px 20px -6px rgba(91, 124, 250, 0.55);
-  transition: transform 0.15s ease, box-shadow 0.2s ease;
+  transition: transform 0.15s ease, box-shadow 0.2s ease, opacity 0.2s ease;
 }
-.submit:hover {
+.submit:hover:not(:disabled) {
   transform: translateY(-1px);
   box-shadow: 0 12px 26px -6px rgba(91, 124, 250, 0.65);
 }
+.submit:disabled { opacity: 0.72; cursor: default; }
 
 .demo {
-  margin-top: 18px;
+  margin-top: 20px;
   display: flex;
   align-items: center;
   gap: 8px;

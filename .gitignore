@@ -15,3 +15,7 @@ backend/zbzs.db*
 .idea/
 **/build/
 android/local.properties
+
+.gradle-build/
+.gradle-direct/
+.gradle-local/

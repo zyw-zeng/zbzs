@@ -44,15 +44,24 @@ async function parseEnvelope(response: Response): Promise<{ data?: any; error?: 
   return envelope || {}
 }
 
+function newIdempotencyKey(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID()
+  return `${Date.now()}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`
+}
+
 async function requestEnvelope<T>(path: string, options: RequestInit = {}, retry = true): Promise<{ data: T; headers: Headers }> {
   const headers = new Headers(options.headers)
   headers.set('Accept', 'application/json')
   if (options.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
   if (accessToken) headers.set('Authorization', `Bearer ${accessToken}`)
+  const method = (options.method || 'GET').toUpperCase()
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && !headers.has('Idempotency-Key')) {
+    headers.set('Idempotency-Key', newIdempotencyKey())
+  }
   const response = await fetch(`${API_PREFIX}${path}`, { ...options, headers, cache: 'no-store' })
   if (response.status === 401 && retry && refreshToken) {
     await refreshSession()
-    return requestEnvelope<T>(path, options, false)
+    return requestEnvelope<T>(path, { ...options, headers }, false)
   }
   const envelope = await parseEnvelope(response)
   return { data: envelope.data as T, headers: response.headers }

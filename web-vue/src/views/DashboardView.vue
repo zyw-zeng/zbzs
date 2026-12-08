@@ -13,7 +13,7 @@ const loading = ref(true);
 const refreshing = ref(false);
 const dashboard = ref<DashboardData>({});
 const operations = ref<OperationSnapshot>({});
-const resources = ref({ voices: 0, workflows: 0 });
+const resources = ref({ voices: 0, models: 0 });
 let fallbackTimer: number | undefined;
 
 const isAdmin = computed(() => auth.role.value === 'platform_admin');
@@ -81,10 +81,10 @@ async function load(): Promise<void> {
       const [ops, voiceData, workflowData] = await Promise.all([
         request<OperationSnapshot>('/admin/operations?limit=30'),
         request<{ items: unknown[] }>('/admin/voices'),
-        request<{ items: unknown[] }>('/admin/workflows'),
+        request<{ items: unknown[] }>('/admin/models'),
       ]);
       operations.value = ops;
-      resources.value = { voices: (voiceData.items || []).length, workflows: (workflowData.items || []).length };
+      resources.value = { voices: (voiceData.items || []).length, models: (workflowData.items || []).length };
     }
   } catch (error: any) {
     ElMessage.error(error?.message || '读取总览失败。');
@@ -204,7 +204,7 @@ function sourceLabel(source?: string): string {
             </div>
             <div class="item">
               <span class="avatar">流</span>
-              <div class="item-main"><strong>工作流</strong><p>{{ resources.workflows }} 个 · 分配后商户只读</p></div>
+              <div class="item-main"><strong>大模型</strong><p>{{ resources.models }} 个 · 分配后商户只读</p></div>
               <span class="item-end tag blue">正常</span>
             </div>
           </div>

@@ -4,12 +4,11 @@
 
 职责：
   * 托管监控页面 console.html
-  * 通过已有的 start-local.ps1 / stop-local.ps1 启动、停止、重启后端服务
+  * 通过 start.ps1 / stop.ps1 启动、停止、重启后端服务
   * 读取后端日志（stdout / stderr）并支持下载、清空
 
 启动：
   python manage\\console_server.py --open
-  或双击项目根目录的 start-console.bat
 """
 from __future__ import annotations
 
@@ -205,8 +204,9 @@ class ConsoleServer:
     def _start_ps_args(self) -> list[str]:
         args = [
             "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
-            "-File", str(PROJECT_ROOT / "start-local.ps1"),
+            "-File", str(PROJECT_ROOT / "start.ps1"),
             "-Mode", self.mode,
+            "-NoWeb",
         ]
         if self.mode == "env" and self.env_file:
             args += ["-EnvFile", self.env_file]
@@ -217,10 +217,10 @@ class ConsoleServer:
     def _stop_ps_args(self) -> list[str]:
         args = [
             "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
-            "-File", str(PROJECT_ROOT / "stop-local.ps1"),
+            "-File", str(PROJECT_ROOT / "stop.ps1"),
         ]
         if self.api_port != API_PORT:
-            args += ["-Port", str(self.api_port)]
+            args += ["-ApiPort", str(self.api_port)]
         return args
 
     def start(self) -> dict:

@@ -42,6 +42,8 @@ export interface DashboardData {
   account_status?: Record<string, number>
   trends?: { items?: Array<Record<string, string | number>> }
   exceptions?: { items?: Array<{ code: string; count: number }> }
+  comment_outcomes?: { items?: Array<{ source: string; received: number; played: number }> }
+  playback_latency?: { items?: Array<{ source: string; p50_ms: number | null; sample_count: number }> }
   [key: string]: unknown
 }
 
@@ -83,6 +85,9 @@ export interface Room {
   room_key?: string
   platform?: string
   status?: string
+  authorized?: boolean
+  allow_playback?: boolean | null
+  authorization_window?: { effective_valid_until?: string | null; limiting_factor?: string } | null
 }
 
 export interface RealtimeEvent {

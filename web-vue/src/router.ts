@@ -7,11 +7,10 @@ import UsersView from './views/UsersView.vue'
 import UserDetailView from './views/UserDetailView.vue'
 import MerchantSettingsView from './views/MerchantSettingsView.vue'
 import MerchantStatsView from './views/MerchantStatsView.vue'
-import MerchantProductsView from './views/MerchantProductsView.vue'
 import AdminAnalyticsView from './views/AdminAnalyticsView.vue'
 import AdminOperationsView from './views/AdminOperationsView.vue'
 import AdminVoicesView from './views/AdminVoicesView.vue'
-import AdminFlowsView from './views/AdminFlowsView.vue'
+import AdminFlowsView from './views/AdminModelsView.vue'
 import AdminProviderConfigView from './views/AdminProviderConfigView.vue'
 
 const router = createRouter({
@@ -27,12 +26,12 @@ const router = createRouter({
         { path: 'users', component: UsersView, meta: { admin: true } },
         { path: 'users/:userId', component: UserDetailView, meta: { admin: true } },
         { path: 'voices', component: AdminVoicesView, meta: { admin: true } },
-        { path: 'flows', component: AdminFlowsView, meta: { admin: true } },
+        { path: 'models', component: AdminFlowsView, meta: { admin: true } },
         { path: 'providers', component: AdminProviderConfigView, meta: { admin: true } },
         { path: 'analytics', component: AdminAnalyticsView, meta: { admin: true } },
         { path: 'operations', component: AdminOperationsView, meta: { admin: true } },
         { path: 'settings', component: MerchantSettingsView, meta: { merchant: true } },
-        { path: 'products', component: MerchantProductsView, meta: { merchant: true } },
+        { path: 'products', redirect: '/settings' },
         { path: 'stats', component: MerchantStatsView, meta: { merchant: true } },
       ],
     },

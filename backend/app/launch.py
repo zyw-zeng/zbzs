@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import json
+import signal
 import subprocess
 import sys
 import time
@@ -53,6 +54,7 @@ def options(argv):
     start.add_argument("--port", type=int, default=8010)
     start.add_argument("--startup-timeout", type=int, default=20, help="各进程启动等待秒数")
     start.add_argument("--migrate", action="store_true", help="启动前执行数据库迁移")
+    start.add_argument("--reload", action="store_true", help="开发模式：后端代码变更时自动重启 API")
     start.add_argument("--verify-only", action="store_true", help="启动验证完成后关闭本次创建的进程")
     run = commands.add_parser("run", help="将同一配置传给运维工具")
     run.add_argument("tool", choices=TOOLS)
@@ -130,6 +132,20 @@ def poll_readiness(start_check, is_ready=bool):
 def api_ready_check(host, port, identity):
     # A peer can continually send partial headers and avoid the socket inactivity timeout.
     return poll_readiness(lambda: start_background_call("zbzs-api-readiness", lambda: api_is_ready(host, port, identity)))
+
+
+def api_ready_no_identity(host, port):
+    """--reload 模式下 uvicorn 会拉起独立 server 进程，身份头可能不匹配，只检查 200。"""
+    target = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
+    connection = HTTPConnection(target, port, timeout=2.0)
+    try:
+        connection.request("GET", "/readyz")
+        response = connection.getresponse()
+        return response.status == 200
+    except (OSError, HTTPException, ValueError):
+        return False
+    finally:
+        connection.close()
 
 
 def worker_ready_check(engine, identity):
@@ -256,9 +272,20 @@ def serve(config, args):
         heartbeat_check = None
 
     try:
-        api = spawn("uvicorn", ["app.main:app", "--host", args.host, "--port", str(args.port)],
+        uvicorn_args = ["app.main:app", "--host", args.host, "--port", str(args.port)]
+        if args.reload:
+            uvicorn_args.append("--reload")
+        api = spawn("uvicorn", uvicorn_args,
                     {**config.environment, "ZBZS_LAUNCH_API_ID": api_id})
-        wait_ready(api, api_ready_check(args.host, args.port, api_id), args.startup_timeout, "API")
+        if args.reload:
+            # 热更新模式下 server 由 reloader 独立拉起，放宽就绪判定与超时。
+            startup_check = poll_readiness(lambda: start_background_call(
+                "zbzs-api-readiness", lambda: api_ready_no_identity(args.host, args.port)))
+            startup_timeout = max(args.startup_timeout, 60)
+        else:
+            startup_check = api_ready_check(args.host, args.port, api_id)
+            startup_timeout = args.startup_timeout
+        wait_ready(api, startup_check, startup_timeout, "API")
         if config.mode == "source":
             url = make_url(config.environment["ZBZS_DATABASE_URL"])
             if url.get_backend_name() == "postgresql":
@@ -269,6 +296,13 @@ def serve(config, args):
                           "worker": "ready" if config.mode == "source" else "not_needed"}), flush=True)
         if args.verify_only:
             return 0
+        # On Windows, ``uvicorn --reload`` restarts its worker by sending
+        # CTRL_C_EVENT to the whole console process group (see uvicorn's
+        # BaseReload.restart), which also reaches this supervisor and would
+        # otherwise interrupt it and take down the entire stack. Ignore SIGINT
+        # while supervising; a genuine shutdown is still detected because the
+        # uvicorn process exits and ``api.poll()`` becomes non-None.
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
         delay = WORKER_RESTART_INITIAL_DELAY
         while api.poll() is None:
             if worker_engine is None:

@@ -1,8 +1,12 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { ElMessage, ElMessageBox } from 'element-plus';
+import { ElMessage } from 'element-plus';
 import { request } from '../api';
+import { confirmAction } from '../composables/uiDialog';
+import UiModal from '../components/UiModal.vue';
+import UiField from '../components/UiField.vue';
+import UiInput from '../components/UiInput.vue';
 
 interface UserDetail {
   id: string;
@@ -12,12 +16,13 @@ interface UserDetail {
   valid_until?: string;
   qualification_version: number;
 }
-interface Voice {
+interface VoicePoolItem {
   id: string;
   label: string;
   provider: string;
   provider_voice_id: string;
   model?: string | null;
+  enabled: boolean;
 }
 interface AuditItem {
   id: string;
@@ -27,10 +32,12 @@ interface AuditItem {
   changes?: Record<string, unknown>;
   created_at: string;
 }
-interface WorkflowData {
+interface ModelData {
   id: string;
   name: string;
-  app_id: string;
+  provider: string;
+  model: string;
+  enabled: boolean;
 }
 
 const route = useRoute();
@@ -39,13 +46,24 @@ const userId = route.params.userId as string;
 
 const loading = ref(true);
 const user = ref<UserDetail | null>(null);
-const voices = ref<Voice[]>([]);
-const workflow = ref<WorkflowData | null>(null);
+const assignedVoices = ref<VoicePoolItem[]>([]);
+const voicePool = ref<VoicePoolItem[]>([]);
+const voiceOpen = ref(false);
+const voiceSaving = ref(false);
+const voiceForm = reactive({ voice_ids: [] as string[] });
+const model = ref<ModelData | null>(null);
+const models = ref<ModelData[]>([]);
+const modelOpen = ref(false);
+const modelSaving = ref(false);
+const modelForm = reactive({ model_id: '' });
 const audit = ref<AuditItem[]>([]);
 
 const validityOpen = ref(false);
 const validityLoading = ref(false);
 const validityForm = reactive({ valid_until: '' });
+
+const passwordOpen = ref(false);
+const newPassword = ref('');
 
 function key(): string {
   return crypto.randomUUID?.() || `${Date.now()}-${Math.random()}`;
@@ -77,20 +95,88 @@ function actionLabel(action: string): string {
 async function load(): Promise<void> {
   loading.value = true;
   try {
-    const [u, v, w, a] = await Promise.all([
+    const [u, w, a] = await Promise.all([
       request<UserDetail>(`/admin/users/${userId}`),
-      request<{ items: Voice[] }>(`/admin/users/${userId}/voice-profiles?limit=50`),
-      request<WorkflowData | null>(`/admin/users/${userId}/workflow`),
+      request<ModelData | null>(`/admin/users/${userId}/model`),
       request<{ items: AuditItem[] }>(`/admin/users/${userId}/audit?limit=40`),
     ]);
     user.value = u;
-    voices.value = v.items || [];
-    workflow.value = w;
+    model.value = w;
     audit.value = a.items || [];
+    await loadVoicePool();
   } catch (error: any) {
     ElMessage.error(error?.message || '用户详情读取失败。');
   } finally {
     loading.value = false;
+  }
+}
+
+async function loadModels(): Promise<void> {
+  try {
+    const data = await request<{ items: ModelData[] }>('/admin/models');
+    models.value = data.items || [];
+  } catch (error: any) {
+    ElMessage.error(error?.message || '大模型列表读取失败。');
+  }
+}
+
+function openModelDialog(): void {
+  modelForm.model_id = model.value?.id || '';
+  loadModels();
+  modelOpen.value = true;
+}
+
+async function loadVoicePool(): Promise<void> {
+  try {
+    const [pool, assigned] = await Promise.all([
+      request<{ items: VoicePoolItem[] }>('/admin/voices'),
+      request<{ voice_ids: string[] }>(`/admin/users/${userId}/voice-assignments`),
+    ]);
+    voicePool.value = pool.items || [];
+    const ids = new Set(assigned.voice_ids || []);
+    assignedVoices.value = voicePool.value.filter((v) => ids.has(v.id));
+  } catch (error: any) {
+    ElMessage.error(error?.message || '音色分配读取失败。');
+  }
+}
+
+function openVoiceDialog(): void {
+  voiceForm.voice_ids = assignedVoices.value.map((v) => v.id);
+  loadVoicePool();
+  voiceOpen.value = true;
+}
+
+async function saveVoices(): Promise<void> {
+  voiceSaving.value = true;
+  try {
+    await request(`/admin/users/${userId}/voice-assignments`, {
+      method: 'PUT',
+      body: JSON.stringify({ voice_ids: voiceForm.voice_ids }),
+    }, false);
+    ElMessage.success('音色分配已更新。');
+    voiceOpen.value = false;
+    await loadVoicePool();
+  } catch (error: any) {
+    ElMessage.error(error?.message || '音色分配失败。');
+  } finally {
+    voiceSaving.value = false;
+  }
+}
+
+async function saveModel(): Promise<void> {
+  modelSaving.value = true;
+  try {
+    await request(`/admin/users/${userId}/model`, {
+      method: 'PUT',
+      body: JSON.stringify({ model_id: modelForm.model_id || null }),
+    }, false);
+    ElMessage.success('大模型绑定已更新。');
+    modelOpen.value = false;
+    await load();
+  } catch (error: any) {
+    ElMessage.error(error?.message || '绑定失败。');
+  } finally {
+    modelSaving.value = false;
   }
 }
 
@@ -120,18 +206,19 @@ async function saveValidity(): Promise<void> {
 }
 
 async function resetPassword(): Promise<void> {
+  if (!(await confirmAction(`确定重置 ${user.value?.username} 的密码吗？`, '重置密码', { danger: true }))) return;
   try {
-    await ElMessageBox.confirm(`确定重置 ${user.value?.username} 的密码吗？`, '重置密码', { type: 'warning' });
     const data = await request<{ initial_password?: string }>(`/admin/users/${userId}/reset-password`, {
       method: 'POST',
       headers: { 'Idempotency-Key': key() },
       body: JSON.stringify({ reason: '管理员操作' }),
     }, false);
     if (data.initial_password) {
-      ElMessageBox.alert(`新密码：${data.initial_password}`, '密码已重置', { confirmButtonText: '我已保存' });
+      newPassword.value = data.initial_password;
+      passwordOpen.value = true;
     }
   } catch {
-    /* 取消 */
+    /* 请求失败静默处理（与原逻辑一致） */
   }
 }
 
@@ -167,12 +254,12 @@ onMounted(load);
 
       <aside class="stack">
         <article class="panel">
-          <div class="panel-head"><div><h2>能力分配</h2><p>音色、工作流与额度。</p></div></div>
+          <div class="panel-head"><div><h2>能力分配</h2><p>音色、大模型与额度。</p></div><div style="display:flex;gap:8px"><button class="btn ghost small" @click="openVoiceDialog">分配音色</button><button class="btn ghost small" @click="openModelDialog">绑定大模型</button></div></div>
           <div class="panel-body list">
-            <div class="item"><div class="item-main"><strong>绑定工作流</strong></div><span class="item-end">{{ workflow?.name || '未分配' }}</span></div>
-            <div class="item"><div class="item-main"><strong>工作流应用 ID</strong></div><span class="item-end mono">{{ workflow?.app_id || '—' }}</span></div>
-            <div class="item"><div class="item-main"><strong>已分配音色</strong></div><span class="item-end tag blue">{{ voices.length }} 个</span></div>
-            <div v-for="v in voices.slice(0, 6)" :key="v.id" class="item">
+            <div class="item"><div class="item-main"><strong>绑定大模型</strong></div><span class="item-end">{{ model?.name || '未分配' }}</span></div>
+            <div class="item"><div class="item-main"><strong>大模型标识</strong></div><span class="item-end mono">{{ model?.model || '—' }}</span></div>
+            <div class="item"><div class="item-main"><strong>已分配音色</strong></div><span class="item-end tag blue">{{ assignedVoices.length }} 个</span></div>
+            <div v-for="v in assignedVoices.slice(0, 8)" :key="v.id" class="item">
               <div class="item-main"><strong>{{ v.label }}</strong><p>{{ v.provider }} · {{ v.provider_voice_id }}</p></div>
             </div>
           </div>
@@ -191,18 +278,88 @@ onMounted(load);
       </aside>
     </div>
 
-    <el-dialog v-model="validityOpen" title="修改有效期" width="420px" destroy-on-close>
-      <div class="form-field"><label class="form-label">有效期至</label><el-date-picker v-model="validityForm.valid_until" type="date" value-format="YYYY-MM-DD" style="width: 100%" /></div>
+    <UiModal v-model="validityOpen" title="修改有效期" size="narrow">
+      <UiField label="有效期至">
+        <UiInput v-model="validityForm.valid_until" type="date" />
+      </UiField>
       <template #footer>
-        <button class="btn" @click="validityOpen = false">取消</button>
-        <button class="btn primary" :disabled="validityLoading" @click="saveValidity">保存</button>
+        <button class="btn small" @click="validityOpen = false">取消</button>
+        <button class="btn small primary" :disabled="validityLoading" @click="saveValidity">保存</button>
       </template>
-    </el-dialog>
+    </UiModal>
+
+    <UiModal v-model="modelOpen" title="绑定大模型" size="narrow">
+      <UiField label="大模型" hint="选择「解绑」则不分配；已停用的大模型不可选。">
+        <!-- UiSelect 不支持逐项禁用与可选空值，故保留原生 select 并套用统一的 .ui-select 样式 -->
+        <select v-model="modelForm.model_id" class="ui-select">
+          <option value="">解绑（不分配）</option>
+          <option v-for="m in models" :key="m.id" :value="m.id" :disabled="!m.enabled">{{ m.name }} · {{ m.model }}</option>
+        </select>
+      </UiField>
+      <template #footer>
+        <button class="btn small" @click="modelOpen = false">取消</button>
+        <button class="btn small primary" :disabled="modelSaving" @click="saveModel">保存</button>
+      </template>
+    </UiModal>
+
+    <UiModal v-model="voiceOpen" title="分配音色" subtitle="勾选要分配给该工作区的音色，可多选。" size="medium">
+      <div v-if="voicePool.length" class="voice-check-list">
+        <label v-for="v in voicePool" :key="v.id" class="voice-check-item">
+          <input type="checkbox" :value="v.id" v-model="voiceForm.voice_ids" :disabled="!v.enabled" />
+          <span class="voice-check-meta">
+            <strong>{{ v.label }}</strong>
+            <small>{{ v.provider }} · {{ v.provider_voice_id }}</small>
+          </span>
+          <span v-if="!v.enabled" class="tag off">已停用</span>
+        </label>
+      </div>
+      <div v-else class="empty">暂无音色，请先到「音色管理」录入。</div>
+      <template #footer>
+        <button class="btn small" @click="voiceOpen = false">取消</button>
+        <button class="btn small primary" :disabled="voiceSaving" @click="saveVoices">保存</button>
+      </template>
+    </UiModal>
+
+    <UiModal v-model="passwordOpen" title="密码已重置" subtitle="请立即保存，关闭后不会再显示。" size="narrow">
+      <UiField label="新密码">
+        <UiInput :model-value="newPassword" disabled />
+      </UiField>
+      <template #footer>
+        <button class="btn small primary" @click="passwordOpen = false">我已保存</button>
+      </template>
+    </UiModal>
   </section>
 </template>
 
 <style scoped>
 .mono {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.voice-check-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 320px;
+  overflow: auto;
+}
+.voice-check-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--line, #dae5de);
+  border-radius: 8px;
+  cursor: pointer;
+}
+.voice-check-item:hover {
+  background: var(--soft, #eef7f0);
+}
+.voice-check-meta {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.4;
+}
+.voice-check-meta small {
+  color: var(--muted, #50645b);
 }
 </style>

@@ -1,7 +1,12 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue';
-import { ElMessage, ElMessageBox } from 'element-plus';
+import { computed, onMounted, reactive, ref } from 'vue';
+import { ElMessage } from 'element-plus';
 import { request } from '../api';
+import { confirmAction } from '../composables/uiDialog';
+import UiModal from '../components/UiModal.vue';
+import UiField from '../components/UiField.vue';
+import UiInput from '../components/UiInput.vue';
+import UiSelect from '../components/UiSelect.vue';
 
 interface Voice {
   id: string;
@@ -25,11 +30,27 @@ const previewing = ref(false);
 const voiceList = ref<FetchedVoice[]>([]);
 const form = reactive({ provider: 'minimax', provider_voice_id: '', label: '', model: '' });
 
+const providerOptions = [
+  { value: 'minimax', label: 'MiniMax' },
+  { value: 'aliyun_cosyvoice', label: '阿里云 CosyVoice' },
+  { value: 'qwen_tts', label: 'Qwen-Audio-TTS' },
+];
+const voiceOptions = computed(() => voiceList.value.map((voice) => ({
+  value: voice.voice_id,
+  label: `${voice.name} · ${voice.voice_id}`,
+})));
+
 function key(): string {
   return crypto.randomUUID?.() || `${Date.now()}-${Math.random()}`;
 }
 function providerLabel(provider: string): string {
   return provider === 'minimax' ? 'MiniMax' : provider === 'aliyun_cosyvoice' ? '阿里云 CosyVoice' : provider === 'qwen_tts' ? 'Qwen-Audio-TTS' : provider;
+}
+
+function onProviderChange(value: string): void {
+  form.provider = value;
+  voiceList.value = [];
+  form.provider_voice_id = '';
 }
 
 async function load(): Promise<void> {
@@ -118,8 +139,9 @@ async function previewVoice(provider: string, voiceId: string, model?: string | 
 }
 
 async function toggleVoice(row: Voice): Promise<void> {
+  const verb = row.enabled ? '停用' : '启用';
+  if (!(await confirmAction(`${verb}音色「${row.label}」？`, '确认操作', { danger: Boolean(row.enabled) }))) return;
   try {
-    await ElMessageBox.confirm(`${row.enabled ? '停用' : '启用'}音色「${row.label}」？`, '确认操作', { type: row.enabled ? 'warning' : 'info' });
     await request(`/admin/voices/${row.id}`, {
       method: 'PATCH',
       headers: { 'Idempotency-Key': key() },
@@ -128,7 +150,7 @@ async function toggleVoice(row: Voice): Promise<void> {
     ElMessage.success('音色状态已更新。');
     await load();
   } catch {
-    /* 用户取消 */
+    /* 请求失败静默处理（与原逻辑一致） */
   }
 }
 
@@ -167,41 +189,32 @@ onMounted(load);
       <div v-else class="empty">{{ loading ? '加载中…' : '暂无音色，请先录入' }}</div>
     </article>
 
-    <el-dialog v-model="createOpen" title="录入音色" width="520px" destroy-on-close>
-      <div class="form-field">
-        <label class="form-label">供应商</label>
-        <select v-model="form.provider" class="form-input" @change="voiceList = []; form.provider_voice_id = ''">
-          <option value="minimax">MiniMax</option>
-          <option value="aliyun_cosyvoice">阿里云 CosyVoice</option>
-          <option value="qwen_tts">Qwen-Audio-TTS</option>
-        </select>
-      </div>
-      <div class="form-field">
-        <label class="form-label">音色</label>
-        <div class="voice-picker">
-          <select v-model="form.provider_voice_id" class="form-input">
-            <option value="" disabled>选择音色（先点「获取音色」）</option>
-            <option v-for="v in voiceList" :key="v.voice_id" :value="v.voice_id">{{ v.name }} · {{ v.voice_id }}</option>
-          </select>
-          <button class="btn ghost small" :disabled="fetching" @click="fetchVoices">{{ fetching ? '获取中…' : '获取音色' }}</button>
-        </div>
-        <p class="hint">也可手动填入供应商音色 ID：</p>
-        <input v-model="form.provider_voice_id" class="form-input" placeholder="供应商音色 ID（可覆盖上面的选择）" />
-      </div>
-      <div class="form-field">
-        <label class="form-label">展示名称</label>
-        <input v-model="form.label" class="form-input" placeholder="例如：温和女声" />
-      </div>
-      <div class="form-field">
-        <label class="form-label">模型（可选）</label>
-        <input v-model="form.model" class="form-input" placeholder="例如：cosyvoice-v1" />
+    <UiModal v-model="createOpen" title="录入音色" subtitle="可自动拉取供应商音色，也可手动填写音色 ID。" size="medium">
+      <div class="ui-grid">
+        <UiField label="供应商">
+          <UiSelect :model-value="form.provider" :options="providerOptions" placeholder="请选择供应商" @update:model-value="onProviderChange" />
+        </UiField>
+        <UiField label="展示名称">
+          <UiInput v-model="form.label" placeholder="例如：温和女声" />
+        </UiField>
+        <UiField label="音色" span>
+          <div class="voice-picker">
+            <UiSelect v-model="form.provider_voice_id" :options="voiceOptions" placeholder="选择音色（先点「获取音色」）" />
+            <button class="btn ghost small" :disabled="fetching" @click="fetchVoices">{{ fetching ? '获取中…' : '获取音色' }}</button>
+          </div>
+          <p class="hint">也可手动填入供应商音色 ID：</p>
+          <UiInput v-model="form.provider_voice_id" placeholder="供应商音色 ID（可覆盖上面的选择）" />
+        </UiField>
+        <UiField label="模型（可选）" span>
+          <UiInput v-model="form.model" placeholder="例如：cosyvoice-v1" />
+        </UiField>
       </div>
       <template #footer>
-        <button class="btn" :disabled="previewing" @click="previewVoice(form.provider, form.provider_voice_id, form.model)">{{ previewing ? '试听中…' : '试听' }}</button>
-        <button class="btn" @click="createOpen = false">取消</button>
-        <button class="btn primary" :disabled="createLoading" @click="createVoice">{{ createLoading ? '录入中' : '录入' }}</button>
+        <button class="btn small" :disabled="previewing" @click="previewVoice(form.provider, form.provider_voice_id, form.model)">{{ previewing ? '试听中…' : '试听' }}</button>
+        <button class="btn small" @click="createOpen = false">取消</button>
+        <button class="btn small primary" :disabled="createLoading" @click="createVoice">{{ createLoading ? '录入中' : '录入' }}</button>
       </template>
-    </el-dialog>
+    </UiModal>
   </section>
 </template>
 
@@ -211,8 +224,9 @@ onMounted(load);
   gap: 8px;
   align-items: center;
 }
-.voice-picker .form-input {
+.voice-picker .ui-select {
   flex: 1;
+  min-width: 0;
 }
 .hint {
   margin: 8px 0 4px;

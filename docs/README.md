@@ -7,9 +7,8 @@
 按角色打开独立原型，便于在评审时分别检查现场操作、商户配置和平台运营。
 
 - [Android 现场原型](android-prototype.zh-CN.html) · 磨砂空间风格，登录、直播控制、回复观察、我的与设备预检。
-- [用户 Web 原型](merchant-web-prototype.zh-CN.html) · Stripe 白昼风，直播配置与数据统计。
+- [用户 Web 原型](merchant-web-prototype.zh-CN.html) · Stripe 白昼风，直播配置、商品话术与数据统计。
 - [管理员 Web 原型](admin-web-prototype.zh-CN.html) · Stripe 白昼风，平台总览、用户管理、资源管理、数据分析与运行诊断。
-- [多端交互原型（兼容演示）](android-live-assistant-prototype.zh-CN.html) · 旧版角色切换与历史流程，用于回归比较。
 
 ## 可运行前端
 

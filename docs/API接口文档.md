@@ -56,7 +56,7 @@ Authorization: Bearer <access_token>
 
 | 角色 | 值 | 权限范围 |
 | --- | --- | --- |
-| 平台管理员 | `platform_admin` | 商户账户、房间授权、音色池、工作流、额度、运营与分析 |
+| 平台管理员 | `platform_admin` | 商户账户、房间授权、音色池、大模型、额度、运营与分析 |
 | 商户 | `merchant` | 自身工作区的房间、配置、FAQ、商品知识、话术、报表 |
 
 ### 2.3 成功响应结构
@@ -355,26 +355,26 @@ Idempotency-Key: <1-128 位字符串>
 
 **备注**：这是旧的 per-workspace 音色模型；当商户尚未分配全局音色池时仍可维护。停用默认音色会清空工作区的 voice_profile_id 并暂停依赖该音色的场次（VOICE_DISABLED）。
 
-### 5.4 工作流管理
+### 5.4 大模型管理
 
-> 前缀 `/api/v1/live/admin/workflows`
-
-| 方法 | 路径 | 说明 |
-| --- | --- | --- |
-| `GET` | `""` | 列出工作流 |
-| `POST` | `""` | 创建工作流（`name`/`app_id`） |
-| `PATCH` | `/{workflow_id}` | 启用/停用 `{"enabled": bool}` |
-
-**备注**：app_id 需全局唯一（重复返回 409 workflow_app_id_taken）。停用的工作流不能再被绑定。
-
-> 分配（每商户）：前缀 `/api/v1/live/admin/users/{user_id}/workflow`
+> 前缀 `/api/v1/live/admin/models`
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| `GET` | `""` | 读取当前绑定工作流（或 `null`） |
-| `PUT` | `""` | 绑定/解绑 `{"workflow_id": "..." | null}` |
+| `GET` | `""` | 列出大模型 |
+| `POST` | `""` | 录入大模型（`name`/`provider`/`model`） |
+| `PATCH` | `/{model_id}` | 启用/停用 `{"enabled": bool}` |
 
-**备注**：绑定前会校验工作流存在且 enabled，否则返回 422 workflow_unavailable；传 null 会删除绑定。
+**备注**：`model` 需全局唯一（重复返回 409 model_taken）。`provider` 取 `bailian` 或 `deepseek`。停用的大模型不能再被绑定。
+
+> 分配（每商户）：前缀 `/api/v1/live/admin/users/{user_id}/model`
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `GET` | `""` | 读取当前绑定大模型（或 `null`） |
+| `PUT` | `""` | 绑定/解绑 `{"model_id": "..." | null}` |
+
+**备注**：绑定前会校验大模型存在且 enabled，否则返回 422 model_unavailable；传 null 会删除绑定。
 
 ### 5.5 供应商调用额度管理
 
@@ -466,9 +466,9 @@ Idempotency-Key: <1-128 位字符串>
 
 #### `GET /settings`
 
-读取工作区配置（响应头带 `ETag`）。返回 `default_room_id`、`voice_profile_id`、`reply_model_mode`、`agent_provider`、`agent_app_id`、`agent_fallback_mode`、`bound_workflow`、`revision`、`updated_at`。
+读取工作区配置（响应头带 `ETag`）。返回 `default_room_id`、`voice_profile_id`、`reply_model_mode`、`agent_provider`、`agent_app_id`、`agent_fallback_mode`、`bound_model`、`revision`、`updated_at`。
 
-**备注**：额外返回 bound_workflow（当前绑定的工作流 id/name/app_id）。
+**备注**：额外返回 bound_model（当前绑定的大模型 id/name/provider/model）。
 
 #### `PATCH /settings`
 
@@ -514,22 +514,19 @@ Idempotency-Key: <1-128 位字符串>
 
 **备注**：编辑/发布/下架需 `If-Match`（`ETag` 形如 `"knowledge-{id}-{representation_revision}"`）。发布时校验 expires_at 必须晚于当前时间，并触发话术与 FAQ 的刷新（refresh_narration_lines / refresh_faq）。
 
-### 6.5 讲解话术（Narration）
+**补全核实知识库**：`POST /products/{fact_id}/enrich` 调用大模型补全结构化知识库（草稿）；`POST /products/{fact_id}/knowledge` 核对确认（可传 `{"knowledge": {...}}`，缺省确认当前知识库）。
 
-> ⚠️ 已废弃：手写讲解稿由商品自动生成话术替代（见[商品话术生成流程](narration-generation-flow.zh-CN.md)），本组端点待下线。
+### 6.5 商品话术（由商品知识生成）
+
+商品话术由已确认的商品知识库生成（1~50 条，逐条确认），完整流程见[商品话术生成流程](narration-generation-flow.zh-CN.md)。
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| `GET` | `/narration` | 列出话术（可按 `room_id` 过滤，分页） |
-| `POST` | `/narration` | 创建话术（每房间唯一，幂等） |
-| `GET` | `/narration/{script_id}` | 查看 |
-| `PATCH` | `/narration/{script_id}` | 编辑 |
-| `POST` | `/narration/{script_id}/publish` | 发布 |
-| `POST` | `/narration/{script_id}/withdraw` | 下架 |
-
-**创建请求体**：`{"room_id", "label" (1-80), "lines" (1-30 句，每句 1-28 字), "interval_seconds" (0-3600), "playback_window"?: {"start": "HH:MM", "end": "HH:MM"}}`
-
-**错误**：`409 narration_already_exists`
+| `GET` | `/products/{fact_id}/narration` | 列出该商品的话术 |
+| `POST` | `/products/{fact_id}/narration/generate` | 生成话术 `{"count" (1-50)}`（替换原有，draft 状态） |
+| `POST` | `/products/{fact_id}/narration/append` | 追加话术 `{"count" (1-50)}` |
+| `POST` | `/products/{fact_id}/narration/confirm` | 确认话术 `{"line_ids"? []}` 或 `{"confirm_all": true}` |
+| `POST` | `/narration-lines/{line_id}/regenerate` | 重新生成 `{"feedback"?: string}` |
 
 **备注**：一个房间只能有一条话术脚本。playback_window 为每日允许播报的起止时间（start≠end）。发布生成 NarrationVersion 快照并清除旧音频缓存；下架后房间不再有已发布话术。
 
@@ -805,7 +802,7 @@ Web 控制台的仪表盘失效事件流（需 `live_web` 受众）。
 | `NarrationScript` / `NarrationVersion` / `NarrationAudio` | ⚠️ 讲解话术及其版本与音频缓存（已废弃，见商品话术生成流程） |
 | `FallbackReply` | 兜底回复 |
 | `VoiceProfile` / `VoicePool` / `WorkspaceVoiceAssignment` | 音色（per-workspace / 全局池 / 分配） |
-| `Workflow` / `WorkspaceWorkflow` | 工作流与绑定 |
+| `Model` / `WorkspaceModel` | 全局大模型及其工作区绑定 |
 | `Installation` / `DeviceSignal` | 安装实例与设备心跳信号 |
 | `LiveSession` / `CommentEvent` / `PlaybackTask` / `PlaybackReceipt` / `LiveIncident` | 运行态：场次、评论、播放任务、回执、事件 |
 | `ListenerCheck` | 观众听感登记 |

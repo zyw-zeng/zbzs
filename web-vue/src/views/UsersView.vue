@@ -1,8 +1,12 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue';
 import { useRouter } from 'vue-router';
-import { ElMessage, ElMessageBox } from 'element-plus';
+import { ElMessage } from 'element-plus';
 import { request } from '../api';
+import { confirmAction } from '../composables/uiDialog';
+import UiModal from '../components/UiModal.vue';
+import UiField from '../components/UiField.vue';
+import UiInput from '../components/UiInput.vue';
 
 const router = useRouter();
 
@@ -97,8 +101,8 @@ function closeCreate(): void {
 }
 
 async function resetPassword(row: ManagedUser): Promise<void> {
+  if (!(await confirmAction(`确定重置 ${row.username} 的密码吗？`, '重置密码'))) return;
   try {
-    await ElMessageBox.confirm(`确定重置 ${row.username} 的密码吗？`, '重置密码', { type: 'warning' });
     const data = await request<{ initial_password?: string }>(`/admin/users/${row.id}/reset-password`, {
       method: 'POST',
       headers: { 'Idempotency-Key': key() },
@@ -109,16 +113,16 @@ async function resetPassword(row: ManagedUser): Promise<void> {
       createOpen.value = true;
     }
     ElMessage.success('密码已重置。');
-  } catch {
-    /* 用户取消 */
+  } catch (error: any) {
+    ElMessage.error(error?.message || '重置密码失败。');
   }
 }
 
 async function toggleStatus(row: ManagedUser): Promise<void> {
   const action = row.status === 'disabled' ? 'reactivate' : 'disable';
   const label = action === 'disable' ? '停用' : '恢复';
+  if (!(await confirmAction(`确定${label}账号「${row.username}」吗？`, `${label}账号`, { danger: action === 'disable' }))) return;
   try {
-    await ElMessageBox.confirm(`确定${label}账号「${row.username}」吗？`, `${label}账号`, { type: 'warning' });
     await request(`/admin/users/${row.id}/${action}`, {
       method: 'POST',
       headers: { 'Idempotency-Key': key() },
@@ -126,8 +130,8 @@ async function toggleStatus(row: ManagedUser): Promise<void> {
     }, false);
     ElMessage.success(`账号已${label}。`);
     await load();
-  } catch {
-    /* 用户取消 */
+  } catch (error: any) {
+    ElMessage.error(error?.message || `${label}失败。`);
   }
 }
 
@@ -174,21 +178,29 @@ onMounted(load);
       <div v-else class="empty">{{ loading ? '加载中…' : '暂无商户账号' }}</div>
     </article>
 
-    <el-dialog v-model="createOpen" title="创建商户工作区" width="460px" destroy-on-close>
+    <UiModal v-model="createOpen" title="创建商户工作区" size="narrow">
       <div v-if="!initialPassword">
-        <div class="form-field"><label class="form-label">登录账号</label><input v-model="form.username" class="form-input" placeholder="例如：shop_demo" /></div>
-        <div class="form-field"><label class="form-label">工作区名称</label><input v-model="form.workspace_name" class="form-input" placeholder="例如：春日旗舰店" /></div>
-        <div class="form-field"><label class="form-label">有效期至</label><el-date-picker v-model="form.valid_until" type="date" value-format="YYYY-MM-DD" placeholder="选择日期" style="width: 100%" /></div>
+        <UiField label="登录账号">
+          <UiInput v-model="form.username" placeholder="例如：shop_demo" />
+        </UiField>
+        <UiField label="工作区名称">
+          <UiInput v-model="form.workspace_name" placeholder="例如：春日旗舰店" />
+        </UiField>
+        <UiField label="有效期至">
+          <UiInput v-model="form.valid_until" type="date" />
+        </UiField>
       </div>
       <div v-else>
         <p>账号已创建，请将初始密码安全地交给商户，关闭后不会再次显示。</p>
-        <div class="form-field"><label class="form-label">初始密码</label><input :value="initialPassword" class="form-input" readonly style="font-family: ui-monospace, monospace" /></div>
+        <UiField label="初始密码">
+          <UiInput :model-value="initialPassword" disabled />
+        </UiField>
       </div>
       <template #footer>
-        <button class="btn" @click="closeCreate">取消</button>
-        <button v-if="!initialPassword" class="btn primary" :disabled="createLoading" @click="createUser">{{ createLoading ? '创建中' : '创建账号' }}</button>
-        <button v-else class="btn primary" @click="closeCreate">我已保存</button>
+        <button class="btn small" @click="closeCreate">取消</button>
+        <button v-if="!initialPassword" class="btn small primary" :disabled="createLoading" @click="createUser">{{ createLoading ? '创建中' : '创建账号' }}</button>
+        <button v-else class="btn small primary" @click="closeCreate">我已保存</button>
       </template>
-    </el-dialog>
+    </UiModal>
   </section>
 </template>

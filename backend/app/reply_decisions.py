@@ -170,6 +170,36 @@ def model_question(db, row, text: str, now: datetime):
     return (None if choices else "no_match"), question, choices, replies
 
 
+_KNOWLEDGE_LABELS = (
+    ("category", "类目"),
+    ("brand_origin", "品牌/产地"),
+    ("specs", "规格参数"),
+    ("selling_points", "卖点"),
+    ("audience_scenes", "适用人群/场景"),
+    ("material", "材质/工艺"),
+    ("care", "使用注意"),
+    ("usage", "使用方法"),
+    ("objections", "常见疑虑"),
+    ("differentiation", "差异化"),
+)
+
+
+def format_knowledge(knowledge: dict) -> str:
+    """把结构化知识库转成带中文标签的文本，便于回复模型直接引用。"""
+    lines: list[str] = []
+    for key, label in _KNOWLEDGE_LABELS:
+        value = knowledge.get(key) if isinstance(knowledge, dict) else None
+        if not value:
+            continue
+        if isinstance(value, list):
+            text = "；".join(str(item).strip() for item in value if str(item).strip())
+        else:
+            text = "；".join(line.strip() for line in str(value).splitlines() if line.strip())
+        if text:
+            lines.append(f"- {label}：{text}")
+    return "\n".join(lines)
+
+
 def reply_context(db, row, text: str, now: datetime):
     """生成式回复上下文：返回 (blocked_reason, question, knowledge_text, recent_texts)。"""
     reason = protected_comment_reason(text)
@@ -185,9 +215,11 @@ def reply_context(db, row, text: str, now: datetime):
     )):
         if fact.expires_at is not None and as_utc(fact.expires_at) <= now:
             continue
-        parts.append(f"【{fact.product}】{fact.fact}")
+        parts.append(f"【{fact.product}】商品事实：{fact.fact}")
         if fact.knowledge:
-            parts.append(f"{fact.product} 知识库：{json.dumps(fact.knowledge, ensure_ascii=False)}")
+            rendered = format_knowledge(fact.knowledge)
+            if rendered:
+                parts.append(f"【{fact.product}】知识库：\n{rendered}")
     recent = list(db.scalars(select(CommentEvent.text).where(
         CommentEvent.session_id == row.id,
     ).order_by(CommentEvent.received_at.desc()).limit(20)))
