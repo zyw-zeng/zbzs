@@ -80,6 +80,12 @@ private data class PrototypeState(
     val session: JSONObject? = null,
     val deviceId: String = "",
     val selectedRoomId: String = "",
+    val selectedProductId: String = "",
+    val productDetail: JSONObject? = null,
+    val productEtag: String? = null,
+    val productStep: Int = 0,
+    val knowledgeDraft: Map<String, String> = emptyMap(),
+    val narrationLines: List<JSONObject> = emptyList(),
     val loading: Boolean = false,
     val message: String = "",
     val error: String = "",
@@ -118,8 +124,156 @@ private class PrototypeController(private val activity: Activity) {
 
     fun selectRoom(roomId: String) {
         if (roomId.isBlank() || roomId == state.value.selectedRoomId) return
-        state.value = state.value.copy(selectedRoomId = roomId)
+        state.value = state.value.copy(selectedRoomId = roomId, selectedProductId = "", productDetail = null,
+            productEtag = null, productStep = 0, knowledgeDraft = emptyMap(), narrationLines = emptyList())
         refresh()
+    }
+
+    fun createProduct(product: String, fact: String) {
+        val scope = api.loginScope ?: return
+        val roomId = state.value.selectedRoomId.ifEmpty { state.value.rooms.firstOrNull()?.text("id").orEmpty() }
+        if (roomId.isBlank()) return fail("请先选择商品所属直播间")
+        if (product.trim().isEmpty() || fact.trim().isEmpty()) return fail("请填写商品名和商品事实 / 卖点")
+        submit {
+            val signature = "$roomId\n${product.trim()}\n${fact.trim()}"
+            val requestKey = pendingProductKey?.takeIf { it.startsWith(signature + "\n") }
+                ?: "$signature\n${UUID.randomUUID()}".also { pendingProductKey = it }
+            val created = api.call("POST", "products", json("room_id" to roomId, "product" to product.trim(), "fact" to fact.trim()),
+                idempotencyKey = requestKey.substringAfterLast('\n'), expectedScope = scope)
+            val id = created.data.text("id")
+            if (id.isBlank()) throw IOException("服务器未返回商品编号")
+            val detail = api.call("GET", "products/${encode(id)}", expectedScope = scope)
+            val lines = api.call("GET", "products/${encode(id)}/narration", expectedScope = scope)
+            val array = lines.data.optJSONArray("items") ?: JSONArray()
+            state.value.copy(selectedProductId = id, products = listOf(detail.data) + state.value.products.filterNot { it.text("id") == id },
+                productDetail = detail.data, productEtag = detail.etag, productStep = 0, knowledgeDraft = knowledgeMap(detail.data),
+                narrationLines = (0 until array.length()).mapNotNull(array::optJSONObject), message = "商品已保存，请先核对知识库")
+                .also { pendingProductKey = null }
+        }
+    }
+
+    fun openProduct(productId: String) {
+        val scope = api.loginScope ?: return
+        if (productId.isBlank()) return
+        submit {
+            val detail = api.call("GET", "products/${encode(productId)}", expectedScope = scope)
+            val lines = api.call("GET", "products/${encode(productId)}/narration", expectedScope = scope)
+            val array = lines.data.optJSONArray("items") ?: JSONArray()
+            val items = (0 until array.length()).mapNotNull(array::optJSONObject)
+            state.value.copy(selectedProductId = productId, productDetail = detail.data, productEtag = detail.etag,
+                productStep = 0, knowledgeDraft = knowledgeMap(detail.data), narrationLines = items, message = "已打开商品详情")
+        }
+    }
+
+    fun setProductStep(step: Int) { state.value = state.value.copy(productStep = step.coerceIn(0, 2)) }
+
+    fun updateKnowledgeField(key: String, value: String) {
+        state.value = state.value.copy(knowledgeDraft = state.value.knowledgeDraft + (key to value))
+    }
+
+    fun confirmSelectedKnowledge() {
+        val scope = api.loginScope ?: return
+        val id = state.value.selectedProductId
+        if (id.isBlank()) return
+        submit {
+            val knowledge = JSONObject().apply {
+                state.value.knowledgeDraft.forEach { (key, value) ->
+                    if (key == "selling_points" || key == "objections") {
+                        put(key, JSONArray(value.lines().map(String::trim).filter(String::isNotEmpty)))
+                    } else put(key, value)
+                }
+            }
+            val reply = api.call("POST", "products/${encode(id)}/knowledge", json("knowledge" to knowledge),
+                idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope)
+            state.value.copy(productDetail = reply.data, productEtag = reply.etag, productStep = 1,
+                message = "知识库已确认，可以生成话术")
+        }
+    }
+
+    fun saveKnowledgeDraft() {
+        val scope = api.loginScope ?: return
+        val id = state.value.selectedProductId
+        if (id.isBlank()) return
+        submit {
+            val knowledge = JSONObject().apply {
+                state.value.knowledgeDraft.forEach { (key, value) ->
+                    if (key == "selling_points" || key == "objections") {
+                        put(key, JSONArray(value.lines().map(String::trim).filter(String::isNotEmpty)))
+                    } else put(key, value)
+                }
+            }
+            val reply = api.call("PATCH", "products/${encode(id)}/knowledge", json("knowledge" to knowledge),
+                etag = state.value.productEtag, expectedScope = scope)
+            state.value.copy(productDetail = reply.data, productEtag = reply.etag, knowledgeDraft = knowledgeMap(reply.data),
+                message = "知识库草稿已保存")
+        }
+    }
+
+    fun enrichSelectedKnowledge() {
+        val scope = api.loginScope ?: return
+        val id = state.value.selectedProductId
+        if (id.isBlank()) return
+        submit {
+            val reply = api.call("POST", "products/${encode(id)}/enrich", json(),
+                idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope)
+            state.value.copy(productDetail = reply.data, productEtag = reply.etag, knowledgeDraft = knowledgeMap(reply.data), message = "AI 已补全知识库，请核对后确认")
+        }
+    }
+
+    fun publishSelectedProduct() {
+        val scope = api.loginScope ?: return
+        val id = state.value.selectedProductId
+        if (id.isBlank()) return
+        submit {
+            val reply = api.call("POST", "products/${encode(id)}/publish", json(), etag = state.value.productEtag,
+                idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope)
+            state.value.copy(products = listOf(reply.data) + state.value.products.filterNot { it.text("id") == id },
+                productDetail = reply.data, productEtag = reply.etag, productStep = 2, message = "商品已发布，可用于现场播报")
+        }
+    }
+
+    fun generateSelectedNarration(count: Int, append: Boolean) {
+        val scope = api.loginScope ?: return
+        val id = state.value.selectedProductId
+        if (id.isBlank() || count !in 1..50) return fail("话术条数须为 1 至 50")
+        submit {
+            val path = "products/${encode(id)}/narration/${if (append) "append" else "generate"}"
+            api.call("POST", path, json("count" to count), idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope)
+            val lines = api.call("GET", "products/${encode(id)}/narration", expectedScope = scope)
+            val array = lines.data.optJSONArray("items") ?: JSONArray()
+            val detail = api.call("GET", "products/${encode(id)}", expectedScope = scope)
+            state.value.copy(productDetail = detail.data, productEtag = detail.etag, productStep = 1,
+                narrationLines = (0 until array.length()).mapNotNull(array::optJSONObject), message = if (append) "已追加话术" else "已生成话术")
+        }
+    }
+
+    fun confirmSelectedNarration(lineId: String? = null) {
+        val scope = api.loginScope ?: return
+        val id = state.value.selectedProductId
+        if (id.isBlank()) return
+        submit {
+            val body = if (lineId.isNullOrBlank()) json("confirm_all" to true) else json("line_ids" to JSONArray(listOf(lineId)))
+            api.call("POST", "products/${encode(id)}/narration/confirm", body, idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope)
+            val detail = api.call("GET", "products/${encode(id)}", expectedScope = scope)
+            val lines = api.call("GET", "products/${encode(id)}/narration", expectedScope = scope)
+            val array = lines.data.optJSONArray("items") ?: JSONArray()
+            state.value.copy(products = listOf(detail.data) + state.value.products.filterNot { it.text("id") == id }, productDetail = detail.data,
+                productEtag = detail.etag, narrationLines = (0 until array.length()).mapNotNull(array::optJSONObject),
+                message = if (lineId.isNullOrBlank()) "已确认全部话术" else "已确认该条话术")
+        }
+    }
+
+    fun prepareSelectedAudio() {
+        val scope = api.loginScope ?: return
+        val id = state.value.selectedProductId
+        if (id.isBlank()) return
+        submit {
+            val reply = api.call("POST", "products/${encode(id)}/audio", json(),
+                idempotencyKey = UUID.randomUUID().toString(), expectedScope = scope)
+            val detail = api.call("GET", "products/${encode(id)}", expectedScope = scope)
+            state.value.copy(products = listOf(detail.data) + state.value.products.filterNot { it.text("id") == id }, productDetail = detail.data,
+                productEtag = detail.etag, message = "音频准备完成 ${reply.data.optInt("generated", 0)}/${reply.data.optInt("total", 0)}")
+        }
     }
 
     fun toggleSession() {
@@ -245,6 +399,13 @@ private class PrototypeController(private val activity: Activity) {
         val current = api.call("GET", "app/sessions/current?device_id=${encode(device)}", expectedScope = scope).data.takeIf { it.length() > 0 }
         val comments = current?.text("id")?.takeIf(String::isNotEmpty)?.let { id -> items(api.call("GET", "app/sessions/${encode(id)}/comments", expectedScope = scope).data) }.orEmpty()
         return PrototypeState(true, account?.text("workspace_name").orEmpty().ifEmpty { "商户工作区" }, rooms, products, comments, current, device, selected, message = message)
+    }
+    private fun knowledgeMap(product: JSONObject): Map<String, String> {
+        val knowledge = product.optJSONObject("knowledge") ?: return emptyMap()
+        return knowledge.keys().asSequence().associateWith { key ->
+            val value = knowledge.opt(key)
+            if (value is JSONArray) (0 until value.length()).joinToString("\n") { value.optString(it) } else value?.toString().orEmpty()
+        }
     }
     private fun items(data: JSONObject): List<JSONObject> {
         val array = data.optJSONArray("items") ?: JSONArray()
@@ -373,8 +534,6 @@ private fun PrototypeLive(modifier: Modifier, snapshot: PrototypeState, controll
 private fun PrototypeContent(modifier: Modifier, snapshot: PrototypeState, controller: PrototypeController) {
     var product by rememberSaveable { mutableStateOf("") }
     var fact by rememberSaveable { mutableStateOf("") }
-    var countText by rememberSaveable { mutableStateOf("15") }
-    val count = countText.toIntOrNull()?.takeIf { it in 1..50 } ?: 0
     LazyColumn(modifier.fillMaxSize().padding(horizontal = 18.dp), contentPadding = PaddingValues(top = 28.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         item { Text("内容", color = PrototypeInk, fontSize = 30.sp, fontWeight = FontWeight.Bold); Text("录入商品事实，自动生成知识库与讲解话术", color = PrototypeMuted, fontSize = 13.sp) }
         item {
@@ -382,8 +541,7 @@ private fun PrototypeContent(modifier: Modifier, snapshot: PrototypeState, contr
                 Text("录入商品事实", color = PrototypeInk, fontWeight = FontWeight.Bold, fontSize = 18.sp); Spacer(Modifier.height(10.dp))
                 OutlinedTextField(product, { product = it }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("商品名") }); Spacer(Modifier.height(10.dp))
                 OutlinedTextField(fact, { fact = it }, Modifier.fillMaxWidth(), minLines = 3, label = { Text("商品事实 / 卖点") }); Spacer(Modifier.height(12.dp))
-                OutlinedTextField(countText, { countText = it }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("生成话术条数（1-50）") }); Spacer(Modifier.height(12.dp))
-                GradientButton("发布并生成话术", enabled = !snapshot.loading && snapshot.rooms.isNotEmpty() && count > 0) { controller.publishProduct(product, fact, count); product = ""; fact = "" }
+                GradientButton("保存商品并进入详情", enabled = !snapshot.loading && snapshot.rooms.isNotEmpty()) { controller.createProduct(product, fact); product = ""; fact = "" }
                 if (snapshot.rooms.isEmpty()) Text("暂无授权直播间，无法提交商品事实。", color = PrototypeWarning, fontSize = 12.sp)
             }
         }
@@ -391,8 +549,11 @@ private fun PrototypeContent(modifier: Modifier, snapshot: PrototypeState, contr
             FrostedCard {
                 Text("我的商品", color = PrototypeInk, fontWeight = FontWeight.Bold, fontSize = 18.sp); Spacer(Modifier.height(8.dp))
                 if (snapshot.products.isEmpty()) Text("暂无商品。录入后会在这里同步发布状态。", color = PrototypeMuted, fontSize = 13.sp)
-                else snapshot.products.forEach { item -> ProductRow(item); Spacer(Modifier.height(8.dp)) }
+                else snapshot.products.forEach { item -> ProductRow(item) { controller.openProduct(item.text("id")) }; Spacer(Modifier.height(8.dp)) }
             }
+        }
+        snapshot.productDetail?.let { productDetail ->
+            item { ProductDetailCard(snapshot, productDetail, controller) }
         }
         if (snapshot.message.isNotEmpty()) item { Text(snapshot.message, color = PrototypePositive, fontSize = 13.sp) }
         if (snapshot.error.isNotEmpty()) item { Text(snapshot.error, color = PrototypeDanger, fontSize = 13.sp) }
@@ -412,6 +573,65 @@ private fun PrototypeAccount(modifier: Modifier, snapshot: PrototypeState, contr
         }
         if (snapshot.message.isNotEmpty()) item { Text(snapshot.message, color = PrototypePositive, fontSize = 13.sp) }
         if (snapshot.error.isNotEmpty()) item { Text(snapshot.error, color = PrototypeDanger, fontSize = 13.sp) }
+    }
+}
+
+@Composable
+private fun ProductDetailCard(snapshot: PrototypeState, product: JSONObject, controller: PrototypeController) {
+    var narrationCount by rememberSaveable { mutableIntStateOf(15) }
+    val knowledgeFields = listOf("category" to "类目", "brand_origin" to "品牌 / 产地", "specs" to "规格参数", "selling_points" to "卖点", "audience_scenes" to "适用人群 / 场景", "material" to "材质 / 工艺", "care" to "使用注意", "usage" to "使用方法 / 步骤", "objections" to "常见疑虑与回应", "differentiation" to "差异化对比")
+    val steps = listOf("知识库", "话术", "发布")
+    FrostedCard {
+        Text(product.text("product"), color = PrototypeInk, fontWeight = FontWeight.Bold, fontSize = 20.sp)
+        Text("商品详情 · ${steps[snapshot.productStep]}", color = PrototypeMuted, fontSize = 13.sp)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            steps.forEachIndexed { index, label ->
+                FilterChip(index == snapshot.productStep, { controller.setProductStep(index) }, label = { Text(label) }, modifier = Modifier.weight(1f))
+            }
+        }
+        when (snapshot.productStep) {
+            0 -> {
+                Text("知识库", color = PrototypeInk, fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
+                Text("先确认商品知识，再生成讲解话术。", color = PrototypeMuted, fontSize = 12.sp)
+                OutlineButton("AI 补全知识库", !snapshot.loading) { controller.enrichSelectedKnowledge() }
+                knowledgeFields.forEach { (key, label) ->
+                    OutlinedTextField(snapshot.knowledgeDraft[key].orEmpty(), { controller.updateKnowledgeField(key, it) }, Modifier.fillMaxWidth(), minLines = if (key == "selling_points" || key == "objections") 3 else 1, label = { Text(label) })
+                }
+                OutlineButton("保存知识库草稿", !snapshot.loading) { controller.saveKnowledgeDraft() }
+                GradientButton("确认知识库并进入话术", enabled = !snapshot.loading && product.optString("knowledge_status") != "confirmed") { controller.confirmSelectedKnowledge() }
+            }
+            1 -> {
+                Text("讲解话术", color = PrototypeInk, fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
+                Text("已确认 ${product.optInt("narration_confirmed")}/${product.optInt("narration_total")} 条，点击下方可回到主流程继续处理。", color = PrototypeMuted, fontSize = 12.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("生成条数", color = PrototypeMuted, fontSize = 12.sp)
+                    listOf(5, 15, 30).forEach { count -> FilterChip(narrationCount == count, { narrationCount = count }, label = { Text(count.toString()) }) }
+                }
+                GradientButton("批量生成话术", enabled = !snapshot.loading) { controller.generateSelectedNarration(narrationCount, false) }
+                OutlineButton("追加话术", !snapshot.loading) { controller.generateSelectedNarration(narrationCount, true) }
+                OutlineButton("确认全部话术", !snapshot.loading) { controller.confirmSelectedNarration() }
+                snapshot.narrationLines.take(5).forEach { line ->
+                    Text("#${line.optInt("position")} · ${line.text("text")}", color = PrototypeInk, fontSize = 13.sp)
+                    if (line.text("status") != "confirmed") OutlineButton("确认第 ${line.optInt("position")} 条", !snapshot.loading) { controller.confirmSelectedNarration(line.text("id")) }
+                }
+                OutlineButton("准备全部音频", !snapshot.loading) { controller.prepareSelectedAudio() }
+            }
+            else -> {
+                Text("发布检查", color = PrototypeInk, fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
+                val knowledgeReady = product.optString("knowledge_status") == "confirmed"
+                val narrationTotal = product.optInt("narration_total")
+                val narrationConfirmed = product.optInt("narration_confirmed")
+                val audioTotal = product.optInt("narration_segments")
+                val audioReady = product.optInt("audio_ready")
+                val narrationReady = narrationTotal > 0 && narrationConfirmed >= narrationTotal
+                val audioPrepared = audioTotal > 0 && audioReady >= audioTotal
+                SettingLine("知识库", if (knowledgeReady) "已确认" else "待确认")
+                SettingLine("话术", "$narrationConfirmed/$narrationTotal${if (narrationReady) " · 已确认" else ""}")
+                SettingLine("音频", "$audioReady/$audioTotal${if (audioPrepared) " · 已就绪" else ""}")
+                SettingLine("发布状态", if (product.optInt("published_revision") > 0) "已发布" else "未发布")
+                GradientButton("发布商品", enabled = !snapshot.loading && product.optInt("published_revision") <= 0 && knowledgeReady && narrationReady && audioPrepared) { controller.publishSelectedProduct() }
+            }
+        }
     }
 }
 
@@ -441,7 +661,16 @@ private fun StatusDot(active: Boolean) { Box(Modifier.size(12.dp).clip(RoundedCo
 private fun CommentRow(comment: String, time: String) { Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(10.dp)) { Box(Modifier.size(32.dp).clip(RoundedCornerShape(16.dp)).background(Color(0xFFE0E7FF))); Column(Modifier.weight(1f)) { Text(comment.ifEmpty { "未返回评论内容" }, color = PrototypeInk, fontSize = 14.sp); Text(if (time.isEmpty()) "观众" else time, color = PrototypeMuted, fontSize = 12.sp) } } }
 
 @Composable
-private fun ProductRow(item: JSONObject) { val published = item.optInt("published_revision") > 0; Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(10.dp)) { Box(Modifier.size(32.dp).clip(RoundedCornerShape(12.dp)).background(Color(0xFFE0E7FF)), contentAlignment = Alignment.Center) { Text("货", color = PrototypePrimary, fontWeight = FontWeight.Bold) }; Column(Modifier.weight(1f)) { Text(item.text("product"), color = PrototypeInk, fontWeight = FontWeight.SemiBold); Text("事实已录入 · ${if (published) "已发布" else "草稿"}", color = PrototypeMuted, fontSize = 12.sp) }; Text(if (published) "已发布" else "草稿", color = if (published) PrototypePositive else PrototypeWarning, fontSize = 12.sp) } }
+private fun ProductRow(item: JSONObject, onOpen: () -> Unit) {
+    val published = item.optInt("published_revision") > 0
+    TextButton(onClick = onOpen, modifier = Modifier.fillMaxWidth()) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Box(Modifier.size(32.dp).clip(RoundedCornerShape(12.dp)).background(Color(0xFFE0E7FF)), contentAlignment = Alignment.Center) { Text("货", color = PrototypePrimary, fontWeight = FontWeight.Bold) }
+            Column(Modifier.weight(1f), horizontalAlignment = Alignment.Start) { Text(item.text("product"), color = PrototypeInk, fontWeight = FontWeight.SemiBold); Text("事实已录入 · ${if (published) "已发布" else "草稿"}", color = PrototypeMuted, fontSize = 12.sp) }
+            Text(if (published) "已发布" else "草稿", color = if (published) PrototypePositive else PrototypeWarning, fontSize = 12.sp)
+        }
+    }
+}
 
 @Composable
 private fun SettingLine(label: String, value: String) { Row(Modifier.fillMaxWidth().padding(vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) { Text(label, color = PrototypeMuted, fontSize = 13.sp, modifier = Modifier.weight(1f)); Text(value, color = PrototypeInk, fontSize = 13.sp, fontWeight = FontWeight.Medium) } }
