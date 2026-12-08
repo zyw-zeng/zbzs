@@ -70,8 +70,9 @@ def narration_lines_for(fact: ProductFact, router: ModelSelectorRouter | None = 
                 lines.append(await router.generate_narration(fact.product, fact.fact, position, model=model,
                                                               knowledge=getattr(fact, "knowledge", None)))
             except SelectorError:
-                text, angle, emotion = templates[(position - 1) % len(templates)]
-                lines.append((text, angle, emotion, []))
+                # 已配置模型却生成失败时向上抛出，避免把短模板伪装成完整直播稿。
+                # 只有未配置模型的离线演示流程才使用上面的模板兜底。
+                raise
         return lines
 
     return asyncio.run(_generate())

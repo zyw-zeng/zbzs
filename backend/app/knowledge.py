@@ -438,7 +438,10 @@ def generate_narration(fact_id: str, payload: NarrationGenerate, request: Reques
         model = binding["model"] if binding else None
         snapshot = SimpleNamespace(product=fact.product, fact=fact.fact, knowledge=fact.knowledge,
                                    workspace_id=fact.workspace_id, room_id=fact.room_id)
-    lines = narration_lines_for(snapshot, ModelSelectorRouter.from_env(), payload.count, model)
+    try:
+        lines = narration_lines_for(snapshot, ModelSelectorRouter.from_env(), payload.count, model)
+    except SelectorError as error:
+        raise _narration_model_error(error) from None
     with request.app.state.session_factory() as db:
         reserve_sqlite_writer(db)
 
@@ -505,7 +508,10 @@ def append_narration(fact_id: str, payload: NarrationAppend, request: Request):
         model = binding["model"] if binding else None
         snapshot = SimpleNamespace(product=fact.product, fact=fact.fact, knowledge=fact.knowledge,
                                    workspace_id=fact.workspace_id, room_id=fact.room_id)
-    lines = narration_lines_for(snapshot, ModelSelectorRouter.from_env(), payload.count, model)
+    try:
+        lines = narration_lines_for(snapshot, ModelSelectorRouter.from_env(), payload.count, model)
+    except SelectorError as error:
+        raise _narration_model_error(error) from None
     with request.app.state.session_factory() as db:
         reserve_sqlite_writer(db)
 
@@ -562,8 +568,8 @@ def regenerate_narration(line_id: str, payload: NarrationRegenerate, request: Re
     try:
         text, angle, emotion, emotion_segments = asyncio.run(ModelSelectorRouter.from_env().generate_narration(
             product, fact_text, position, feedback=payload.feedback, model=model, knowledge=knowledge))
-    except SelectorError:
-        text, angle, emotion, emotion_segments = None, None, None, []
+    except SelectorError as error:
+        raise _narration_model_error(error) from None
     with request.app.state.session_factory() as db:
         reserve_sqlite_writer(db)
 

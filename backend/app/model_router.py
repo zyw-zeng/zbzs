@@ -271,7 +271,9 @@ class ModelSelectorRouter:
 
     @property
     def configured(self) -> bool:
-        return bool(self._providers)
+        # from_env creates provider objects even when no API key is configured.
+        # Only report configured when at least one provider can actually call the model.
+        return any(provider.configured for provider in self._providers.values())
 
     def provider_configured(self, name: str) -> bool:
         return name in self._providers and self._providers[name].configured
