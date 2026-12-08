@@ -58,7 +58,8 @@ def _response_text(raw: bytearray) -> str:
         if not isinstance(message, dict) or message.get("role") != "assistant":
             raise ValueError
         content = message.get("content")
-        if not isinstance(content, str) or not 1 <= len(content) <= 4096:
+        # 完整话术正文会在 segments 中重复携带，合法 JSON 可能超过 4096 个字符。
+        if not isinstance(content, str) or not 1 <= len(content) <= 16000:
             raise ValueError
         return content
     except (ValueError, RecursionError):
@@ -125,10 +126,13 @@ class OpenAICompatChat:
         *,
         json_mode: bool = False,
         max_tokens: int = 512,
+        timeout_seconds: float | None = None,
+        model: str | None = None,
     ) -> str:
+        effective_model = (model or "").strip() or self._model
         if (
             not _API_KEY.fullmatch(self._api_key)
-            or not _MODEL.fullmatch(self._model)
+            or not _MODEL.fullmatch(effective_model)
             or _endpoint(self._endpoint) is None
             or not math.isfinite(self._timeout)
             or self._timeout <= 0
@@ -136,7 +140,7 @@ class OpenAICompatChat:
             raise ChatModelError("model_unavailable")
 
         payload: dict = {
-            "model": self._model,
+            "model": effective_model,
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
@@ -155,10 +159,11 @@ class OpenAICompatChat:
             raise ChatModelError("model_invalid_input")
 
         response_body = bytearray()
+        timeout = timeout_seconds if timeout_seconds is not None else self._timeout
         try:
-            async with asyncio.timeout(self._timeout):
+            async with asyncio.timeout(timeout):
                 async with httpx.AsyncClient(
-                    timeout=self._timeout, transport=self._transport, trust_env=False, follow_redirects=False,
+                    timeout=timeout, transport=self._transport, trust_env=False, follow_redirects=False,
                 ) as client:
                     async with client.stream(
                         "POST", self._endpoint, content=body,

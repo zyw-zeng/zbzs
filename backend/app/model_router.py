@@ -381,8 +381,9 @@ class ModelSelectorRouter:
         last_error: SelectorError = SelectorError("model_invalid_result")
         for _attempt in range(2):
             try:
+                # 正文会在 segments 中再次携带，2048 tokens 容易在 JSON 结束前被截断。
                 text = await provider.chat(_NARRATION_SYSTEM, user, json_mode=True,
-                                           max_tokens=2048, timeout_seconds=45.0, model=model)
+                                           max_tokens=4096, timeout_seconds=60.0, model=model)
                 return _narration_from_text(text)
             except ChatModelError as error:
                 last_error = SelectorError(error.code)
