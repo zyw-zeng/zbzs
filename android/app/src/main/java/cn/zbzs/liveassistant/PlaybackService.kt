@@ -84,6 +84,9 @@ internal class PlaybackDeliverySlot<T : Any> {
 
 internal object PlaybackStatus {
     @Volatile var description = "设备通道未启动"
+    @Volatile var currentTaskKind = ""
+    @Volatile var currentTaskStatus = ""
+    @Volatile var lastTaskSummary = "尚无弹幕或话术播报"
     @Volatile var connected = false
     @Volatile var running = false
     @Volatile var sceneApproval: ApprovedScenePlayback? = null
@@ -488,6 +491,7 @@ internal class PlaybackService : Service() {
         val session = event.text("session_id")
         val generation = event.optLong("generation", -1)
         val payload = event.optJSONObject("payload") ?: return
+        val taskKind = payload.text("kind").ifEmpty { "reply" }
         val expiry = parseTime(event.text("expires_at")) ?: return
         val sequence = event.optLong("seq", -1)
         if (task.isEmpty() || session != currentLease.session ||
@@ -518,7 +522,11 @@ internal class PlaybackService : Service() {
             return
         }
         deliveries.current = job
+        PlaybackStatus.currentTaskKind = taskKind
+        PlaybackStatus.currentTaskStatus = "accepted"
+        PlaybackStatus.lastTaskSummary = if (taskKind == "narration") "商品话术已接收，准备播报" else "弹幕回复已接收，准备播报"
         acknowledge(job, "accepted")
+        updateNotification()
         work.execute {
             try {
                 val pcm = loadAudio(job, payload)
@@ -610,6 +618,8 @@ internal class PlaybackService : Service() {
             deliveries.finish(job) {
                 if (socket !== job.socket) return@finish
                 lastFinished = description
+                PlaybackStatus.currentTaskStatus = status
+                PlaybackStatus.lastTaskSummary = description
                 acknowledge(job, status, code)
                 if (PlaybackStatus.connected && PlaybackStatus.armed) {
                     PlaybackStatus.description = "设备通道已连接 · $lastFinished"
@@ -674,6 +684,10 @@ internal class PlaybackService : Service() {
         job.ack += 1
         lastReceiptStatus = state
         lastReceiptAt = Instant.now().toString()
+        PlaybackStatus.currentTaskStatus = state
+        if (state == "playing") {
+            PlaybackStatus.lastTaskSummary = if (PlaybackStatus.currentTaskKind == "narration") "正在播报商品话术" else "正在播报弹幕回复"
+        }
         job.socket.send(json("v" to 1, "type" to "playback_ack",
             "event_id" to UUID.randomUUID().toString(), "ack_seq" to job.ack,
             "session_id" to job.lease.session, "task_id" to job.taskId,
@@ -780,7 +794,22 @@ internal class PlaybackService : Service() {
             PLAYBACK_LOGIN_CHECK
         } else noticeIssue
         val leaseReady = lease?.let { PlaybackStatus.allowsPlayback(it.scene) && SystemClock.elapsedRealtime() < it.deadline } == true
-        return playbackNotificationContent(connected, connected && noticeUsbReady, PlaybackStatus.armed, leaseReady, issue)
+        val base = playbackNotificationContent(connected, connected && noticeUsbReady, PlaybackStatus.armed, leaseReady, issue)
+        if (issue != null) return base
+        val kind = when (PlaybackStatus.currentTaskKind) {
+            "narration" -> "商品话术"
+            "reply" -> "弹幕回复"
+            else -> "等待任务"
+        }
+        val status = when (PlaybackStatus.currentTaskStatus) {
+            "accepted" -> "设备已接单"
+            "playing" -> "正在播报"
+            "completed" -> "已播报完成"
+            "failed", "stopped", "expired" -> "本次任务已停止"
+            else -> "持续运行中"
+        }
+        return PlaybackNotice("直播助手运行中 · $kind · $status",
+            "${base.summary}。${PlaybackStatus.lastTaskSummary}")
     }
 
     private fun updateNotification() {
