@@ -13,7 +13,6 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-        <activity android:name=".ComposePrototypeActivity" android:exported="false" android:windowSoftInputMode="adjustResize" />
         <service android:name=".PlaybackService" android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
     </application>

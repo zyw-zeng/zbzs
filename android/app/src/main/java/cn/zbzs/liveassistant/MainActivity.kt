@@ -531,9 +531,6 @@ class MainActivity : Activity() {
             localDiagnostics = true
             render()
         }
-        page.action("查看新版界面原型", false) {
-            startActivity(Intent(this, ComposePrototypeActivity::class.java))
-        }
     }
 
     private fun livePage(page: LinearLayout) {
