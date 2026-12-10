@@ -625,7 +625,7 @@ internal class MainActivity : Activity() {
                     "mode" to "attended",
                     "narration_enabled" to false,
                 ),
-                idempotencyKey = "session-" + targetRoomId + "-" + deviceId + "-" + (System.currentTimeMillis() / 30_000),
+                idempotencyKey = java.util.UUID.randomUUID().toString(),
             )
             val id = created.data.text("id")
             val generation = created.data.optLong("generation", 0L)
@@ -639,8 +639,10 @@ internal class MainActivity : Activity() {
             session = data
             val id = data.text("id")
             val generation = data.optLong("generation", 0L)
-            if (id.isNotEmpty()) {
+            if (id.isNotEmpty() && PlaybackStatus.matchesApproval(approval)) {
                 PlaybackService.arm(deviceId, PlaybackScene(id, generation), approval)
+            } else if (id.isNotEmpty()) {
+                failure = "开播期间本机状态已变化，未自动开始送音，请重新检查设备后重试"
             }
             notice = "已开始助播"
             startPolling()

@@ -118,11 +118,9 @@ internal fun diagnosticSummaryText(scene: DiagnosticSummaryScene, snapshot: (Str
         "fixture" -> "本地联调"
         else -> "未知"
     }
-    val mode = when (scene.mode) {
-        "shadow" -> "影子观察"
-        "attended" -> "值守播报"
-        else -> "未知"
-    }
+    // Android 端只保留正式的值守播报场次。旧的影子模式不再是可用状态，
+    // 诊断摘要也不再向用户展示该模式。
+    val mode = "值守播报"
     val status = when (scene.status) {
         "ready" -> "待启动"
         "starting" -> "正在核验开播"
