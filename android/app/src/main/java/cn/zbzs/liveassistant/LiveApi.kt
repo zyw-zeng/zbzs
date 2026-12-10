@@ -127,6 +127,18 @@ internal class LiveApi(context: Context) {
         .followSslRedirects(false)
         .build()
     private val sourceCheckClient by lazy { client.newBuilder().readTimeout(18, TimeUnit.SECONDS).build() }
+
+    /**
+     * 长耗时接口（AI 补全 / 生成话术 / TTS 合成）在服务端是同步阻塞调用，
+     * 大模型一次可达 60 秒，用默认 15 秒超时必然失败，所以单独放宽。
+     */
+    private val longClient by lazy {
+        client.newBuilder()
+            .readTimeout(180, TimeUnit.SECONDS)
+            .writeTimeout(60, TimeUnit.SECONDS)
+            .callTimeout(240, TimeUnit.SECONDS)
+            .build()
+    }
     private val passwordChangeClient by lazy { client.newBuilder().retryOnConnectionFailure(false).build() }
 
     private val storedOrigin: String get() = runCatching { prefs.getString("origin", "") }.getOrNull().orEmpty()
@@ -152,7 +164,14 @@ internal class LiveApi(context: Context) {
 
     fun login(username: String, password: String, debugAddress: String? = null,
               rememberDevice: Boolean = true): JSONObject {
-        val candidate = originPolicy.loginOrigin(debugAddress.orEmpty())
+        AppLog.d("login: 输入地址='${debugAddress.orEmpty().trim()}' 账号长度=${username.length}")
+        val candidate = try {
+            originPolicy.loginOrigin(debugAddress.orEmpty())
+        } catch (error: IOException) {
+            AppLog.e("login: 服务地址校验失败 -> ${error.message}")
+            throw error
+        }
+        AppLog.d("login: 目标服务地址=$candidate")
         val attempt = synchronized(this) { ++loginAttempt }
         val response = execute(candidate, "POST", "auth/login",
             json("username" to username, "password" to password, "client" to "android"))
@@ -211,10 +230,29 @@ internal class LiveApi(context: Context) {
 
     fun call(method: String, path: String, body: JSONObject? = null, etag: String? = null,
              idempotencyKey: String? = null, expectedScope: LoginScope? = null,
-             canSend: (() -> Boolean)? = null): ApiReply =
-        authenticatedCall(method, path, body, etag, idempotencyKey, expectedScope, canSend = canSend).first
+             canSend: (() -> Boolean)? = null, longRunning: Boolean = false): ApiReply =
+        authenticatedCall(
+            method, path, body, etag, idempotencyKey, expectedScope,
+            transport = if (longRunning) longClient else client,
+            canSend = canSend,
+        ).first
 
     fun newRoomSourceCheck() = RoomSourceCheckCancellation(sourceCheckClient)
+
+    /** 下载话术音频（服务端返回 audio/wav，不走 JSON 包络）。 */
+    fun narrationAudio(lineId: String): ByteArray {
+        val active = session ?: throw loginChanged()
+        val request = Request.Builder()
+            .url(url(active.scope.origin, "narration-lines/${URLEncoder.encode(lineId, "UTF-8")}/audio"))
+            .header("Authorization", "Bearer ${active.accessToken}")
+            .build()
+        client.newBuilder().readTimeout(180, TimeUnit.SECONDS).build().newCall(request).execute().use { response ->
+            if (!response.isSuccessful) {
+                throw ApiError(response.code, "音频尚未生成（${response.code}）")
+            }
+            return response.body?.bytes() ?: throw IOException("服务器未返回音频")
+        }
+    }
 
     fun checkRoomSource(roomId: String, scope: LoginScope, cancellation: RoomSourceCheckCancellation): ApiReply = authenticatedCall(
         "POST", "rooms/${URLEncoder.encode(roomId, "UTF-8")}/source-check", json(),
@@ -357,17 +395,43 @@ internal class LiveApi(context: Context) {
         if (key != null) builder.header("Idempotency-Key", key)
         val requestBody = body?.toString()?.toRequestBody("application/json".toMediaType())
         val request = builder.method(method, if (oneShot) requestBody?.let(::singleUse) else requestBody).build()
-        transport.newCall(request).execute().use { response ->
-            val raw = response.body?.string().orEmpty()
-            val payload = runCatching { JSONObject(raw) }.getOrNull()
-            if (!response.isSuccessful) {
-                val error = payload?.optJSONObject("error")
-                throw ApiError(response.code,
-                    error?.text("message")?.ifEmpty { null } ?: "请求失败（${response.code}）",
-                    error?.text("code").orEmpty())
+        val startedAt = System.nanoTime()
+        // 登录/刷新请求体会带密码和令牌，一律不打印其内容
+        val carriesSecret = path.startsWith("auth/")
+        if (AppLog.enabled) {
+            val payloadText = if (body == null || carriesSecret) "" else " body=" + AppLog.redact(body.toString())
+            AppLog.d("→ $method ${request.url}$payloadText")
+        }
+        return try {
+            transport.newCall(request).execute().use { response ->
+                val raw = response.body?.string().orEmpty()
+                if (AppLog.enabled) {
+                    val elapsed = (System.nanoTime() - startedAt) / 1_000_000
+                    AppLog.d("← ${response.code} $method $path (${elapsed}ms) " + AppLog.redact(raw).take(800))
+                }
+                val payload = runCatching { JSONObject(raw) }.getOrNull()
+                if (!response.isSuccessful) {
+                    val error = payload?.optJSONObject("error")
+                    val failure = ApiError(response.code,
+                        error?.text("message")?.ifEmpty { null } ?: "请求失败（${response.code}）",
+                        error?.text("code").orEmpty())
+                    AppLog.e("✗ $method $path -> ${failure.status} ${failure.message}" +
+                        if (failure.code.isEmpty()) "" else " code=" + failure.code)
+                    throw failure
+                }
+                if (payload == null || !payload.has("data")) {
+                    AppLog.e("✗ $method $path -> 响应格式有误: " + raw.take(300))
+                    throw IOException("服务端响应格式有误")
+                }
+                ApiReply(payload.optJSONObject("data") ?: JSONObject(), response.header("ETag"))
             }
-            if (payload == null || !payload.has("data")) throw IOException("服务端响应格式有误")
-            return ApiReply(payload.optJSONObject("data") ?: JSONObject(), response.header("ETag"))
+        } catch (error: IOException) {
+            if (error !is ApiError) {
+                val elapsed = (System.nanoTime() - startedAt) / 1_000_000
+                AppLog.e("✗ $method ${request.url} 连接失败 (${elapsed}ms) " +
+                    "${error.javaClass.simpleName}: ${error.message}", error)
+            }
+            throw error
         }
     }
 
