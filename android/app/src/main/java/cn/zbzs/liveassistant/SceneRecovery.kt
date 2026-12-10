@@ -47,15 +47,15 @@ internal fun narrationControlNotice(action: String, status: String, enabled: Boo
         else -> return null
     }
     if (status == "paused" && reasonCode == "narration_changed") {
-        return "空闲讲解已撤回或变更，本场已暂停。请在「回复 → 空闲讲解」核对本直播间的发布稿。"
+        return "商品讲解已撤回或变更，本场已暂停。请在商品页核对已发布话术。"
     }
     if (status != "active") return "本场当前未在助播，请核对场次状态。"
-    if (enabled == null) return "暂无法确认本场空闲讲解状态，请刷新场次。"
+    if (enabled == null) return "暂无法确认本场商品讲解状态，请刷新直播页。"
     if (enabled != requested) {
         val current = if (enabled) "开启" else "关闭"
-        return "空闲讲解状态已变化，当前为$current。请核对后再操作。"
+        return "商品讲解状态已变化，当前为$current。请核对后再操作。"
     }
-    return if (enabled) "已开启空闲讲解" else "已关闭空闲讲解。若有讲解正在播，可播完这一句。"
+    return if (enabled) "已开启商品讲解" else "已关闭商品讲解。若有讲解正在播，可播完这一句。"
 }
 
 internal fun localPlaybackRecovery(mode: String, phase: String, armed: Boolean): String? =
@@ -132,15 +132,15 @@ private val sceneRecoveryReasons = mapOf(
     "faq_withdrawn" to SceneRecoveryGuidance("播报规则已撤回或变更", "在网页端核对当前发布内容，再检查开播条件。"),
     "model_reply_invalidated" to SceneRecoveryGuidance("模型配置或依据已变化", "在商品页核对知识库和已发布话术，再检查开播条件。"),
     "reply_policy_blocked" to SceneRecoveryGuidance("回复保护已停止旧任务", "处理需要人工跟进的评论，再通过开播检查手动恢复。"),
-    "product_fact_changed" to SceneRecoveryGuidance("播报中的商品事实已撤回或变更", "在回复页的「商品事实」核对已发布版本，再检查开播条件。"),
+    "product_fact_changed" to SceneRecoveryGuidance("播报中的商品事实已撤回或变更", "在商品页核对已发布版本，再检查开播条件。"),
     "voice_disabled" to SceneRecoveryGuidance("本场使用的音色已停用", "$CHECK_DEFAULT_VOICE 完成开播检查后手动恢复。"),
 )
 
 internal fun sceneRecoveryGuidance(status: String, reasonCode: String): SceneRecoveryGuidance? {
     val fallback = when (status) {
         "paused" -> "打开开播检查，核对所选房间、评论源和适用的设备状态。"
-        "stopping" -> "等待原设备确认停声或保护时间结束。可打开场次诊断核对。"
-        "ended", "failed", "interrupted" -> "打开场次诊断核对最后记录与抖音直播状态。"
+        "stopping" -> "等待原设备确认停声或保护时间结束。可回到直播页查看设备状态。"
+        "ended", "failed", "interrupted" -> "回到直播页核对最后状态与抖音直播状态。"
         else -> return null
     }
     val identified = sceneRecoveryReasons[reasonCode]

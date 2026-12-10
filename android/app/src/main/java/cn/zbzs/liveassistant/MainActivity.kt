@@ -20,8 +20,8 @@ import java.io.IOException
  * 极简两页结构：直播（绑定直播间 + 连评论源 + 助播送音）/ 商品（事实 → 知识库 → 话术 → 语音）。
  *
  * 设计约束：
- * - 不再有影子模式，场次一律 `mode = attended`。
- * - 不再有 FAQ、模型辅助、场次诊断、听音登记等页面。
+ * - 场次统一使用 `mode = attended`。
+ * - 正式入口只保留直播、商品、我的三页。
  * - 只保留一个主操作按钮 + 明确的预检摘要，避免首屏堆叠。
  */
 internal class MainActivity : Activity() {
@@ -713,7 +713,7 @@ internal class MainActivity : Activity() {
         }
     }
 
-    // ------------------------------------------------------------ 商品页（占位，下一步实现）
+    // ------------------------------------------------------------ 商品页
 
     private fun productPage(body: LinearLayout) {
         product.render(this, body)

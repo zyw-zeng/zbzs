@@ -97,7 +97,7 @@ internal fun diagnosticCommentOutcomeLines(sceneSource: String, reportedSource: 
     if (remaining != 0L) return null
     return listOf(
         "$sourceLabel · 收到 $received 条", outcomes.take(3).joinToString(" · "), outcomes.drop(3).joinToString(" · "),
-        "已完成送音按设备完成回执统计。观众端听音请查看独立听音记录。",
+        "已完成送音按设备完成回执统计。",
     )
 }
 
@@ -118,8 +118,7 @@ internal fun diagnosticSummaryText(scene: DiagnosticSummaryScene, snapshot: (Str
         "fixture" -> "本地联调"
         else -> "未知"
     }
-    // Android 端只保留正式的值守播报场次。旧的影子模式不再是可用状态，
-    // 诊断摘要也不再向用户展示该模式。
+    // Android 端只保留正式的值守播报场次，摘要始终按值守播报展示。
     val mode = "值守播报"
     val status = when (scene.status) {
         "ready" -> "待启动"
@@ -133,7 +132,7 @@ internal fun diagnosticSummaryText(scene: DiagnosticSummaryScene, snapshot: (Str
         else -> "未知"
     }
     return buildList {
-        add("场次诊断摘要（时间为 UTC）")
+        add("运行记录摘要（时间为 UTC）")
         add("业务场次编号 $sceneId")
         add("来源 $source · 模式 $mode · 场次状态 $status")
         scene.stopEvidence?.let { add("停声确认 ${it.label}") }
