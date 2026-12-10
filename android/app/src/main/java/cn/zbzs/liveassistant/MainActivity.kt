@@ -10,6 +10,7 @@ import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.widget.Button
+import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -238,7 +239,7 @@ internal class MainActivity : Activity() {
         }
         statusRows(statusBar)
         root.addView(statusBar)
-        root.addView(tabs())
+        if (api.user != null) root.addView(tabs())
         setContentView(root)
     }
 
@@ -296,6 +297,31 @@ internal class MainActivity : Activity() {
             }
             val user = card.field("账号", username, "请输入商户账号")
             val pass = card.field("密码", password, "请输入密码", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+            val passRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            (pass.parent as? LinearLayout)?.removeView(pass)
+            passRow.addView(pass, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            val showPassword = ImageButton(this).apply {
+                contentDescription = "显示密码"
+                setImageResource(android.R.drawable.ic_menu_view)
+                setColorFilter(Palette.ACCENT)
+                background = android.graphics.drawable.ColorDrawable(0x00000000)
+                setOnClickListener {
+                    val visible = pass.inputType and InputType.TYPE_MASK_VARIATION ==
+                        InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                    pass.inputType = if (visible) {
+                        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                    } else {
+                        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                    }
+                    pass.setSelection(pass.text.length)
+                    contentDescription = if (visible) "显示密码" else "隐藏密码"
+                }
+            }
+            passRow.addView(showPassword, LinearLayout.LayoutParams(dp(52), dp(52)))
+            card.addView(passRow)
             card.checkbox("记住本机", rememberDevice) { rememberDevice = it }
             card.action("登录", primary = true, enabled = !busy) {
                 username = user.text.toString().trim()
