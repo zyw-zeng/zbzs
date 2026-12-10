@@ -23,10 +23,11 @@ test('device route status includes the diagnostic fields required by the device 
   assert.match(service, /take\(100\)/);
 });
 
-test('notification permission denial prevents device channel startup', () => {
-  assert.match(activity, /NOTIFICATION_PERMISSION[\s\S]*PERMISSION_GRANTED/);
-  assert.match(activity, /POST_NOTIFICATIONS[\s\S]*connectDevice/);
-  assert.match(activity, /通知权限未开启/);
+test('notification permission is requested before starting the device channel', () => {
+  assert.match(activity, /POST_NOTIFICATIONS/);
+  assert.match(activity, /ensurePermissions\(notificationPermissions\(\), proceedOnDenied = true\)/);
+  assert.match(activity, /openDeviceChannel\(\)/);
+  assert.match(activity, /通知栏权限：/);
 });
 
 test('USB playback and loopback keep the selected physical routes', () => {
