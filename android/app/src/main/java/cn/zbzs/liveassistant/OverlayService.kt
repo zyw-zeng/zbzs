@@ -48,7 +48,9 @@ internal class OverlayService : Service() {
         handler.post(ticker)
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
+    // 用户点击关闭后不应被系统无条件恢复。下次仍有活动场次或设备通道时，
+    // MainActivity 会在退到后台时重新按需启动。
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_NOT_STICKY
 
     override fun onDestroy() {
         handler.removeCallbacks(ticker)

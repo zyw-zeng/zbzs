@@ -121,10 +121,10 @@ internal class MainActivity : Activity() {
     override fun onStop() {
         stopPolling()
         // 退到后台时，只要有「场次」或「设备通道」在跑，就把状态条放出去
-        val worthShowing = session != null ||
+        val worthShowing = session?.let { !terminalStatus(it.text("status")) } == true ||
             PlaybackService.channelOpenOrStarting() ||
             PlaybackStatus.armed
-        if (worthShowing && OverlayService.canDraw(this) && OverlayService.enabled(this)) {
+        if (!isChangingConfigurations && worthShowing && OverlayService.canDraw(this) && OverlayService.enabled(this)) {
             OverlayService.start(this)
         }
         super.onStop()
