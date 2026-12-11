@@ -213,7 +213,7 @@ internal class MainActivity : Activity() {
         }
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(28), dp(20), dp(28))
+            setPadding(dp(20), dp(24), dp(20), dp(28))
         }
         scroll.addView(body)
         root.addView(scroll, LinearLayout.LayoutParams(
@@ -1028,8 +1028,9 @@ internal class MainActivity : Activity() {
     private fun terminalStatus(status: String) = status in setOf("ended", "stopping")
 
     private fun gradientStrip() = android.graphics.drawable.GradientDrawable().apply {
-        setColor(0xF2FFFFFF.toInt())
-        cornerRadius = dp(24).toFloat()
+        setColor(0xFFFFFFFF.toInt())
+        setStroke(dp(1), Palette.LINE)
+        cornerRadius = dp(18).toFloat()
     }
 
     private fun simpleSelected(block: (Int) -> Unit) = object : android.widget.AdapterView.OnItemSelectedListener {

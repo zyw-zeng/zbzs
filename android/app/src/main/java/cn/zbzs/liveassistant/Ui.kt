@@ -18,18 +18,18 @@ import android.widget.TextView
 
 /** 新版界面的视觉令牌。 */
 internal object Palette {
-    val INK = 0xFF172033.toInt()
-    val MUTED = 0xFF667085.toInt()
-    val ACCENT = 0xFF5B7CFA.toInt()
-    val ACCENT_END = 0xFF7B8FFF.toInt()
-    val BACKGROUND = 0xFFEEF2FF.toInt()
-    val SURFACE = 0xB8FFFFFF.toInt()
-    val SURFACE_STRONG = 0xE0FFFFFF.toInt()
-    val LINE = 0x66FFFFFF.toInt()
-    val SUCCESS = 0xFF2BAA77.toInt()
-    val WARNING = 0xFFC6842E.toInt()
-    val DANGER = 0xFFC45863.toInt()
-    val MUTED_TAB = 0xFF7C86A6.toInt()
+    val INK = 0xFF18233B.toInt()
+    val MUTED = 0xFF63708A.toInt()
+    val ACCENT = 0xFF536DFE.toInt()
+    val ACCENT_END = 0xFF8878FF.toInt()
+    val BACKGROUND = 0xFFF5F7FC.toInt()
+    val SURFACE = 0xF2FFFFFF.toInt()
+    val SURFACE_STRONG = 0xFFFFFFFF.toInt()
+    val LINE = 0x1F536DFE.toInt()
+    val SUCCESS = 0xFF1E9E78.toInt()
+    val WARNING = 0xFFB7791F.toInt()
+    val DANGER = 0xFFC94C62.toInt()
+    val MUTED_TAB = 0xFF71809D.toInt()
 }
 
 internal fun Context.dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
@@ -52,9 +52,9 @@ private fun Context.gradientFill(start: Int, end: Int, radius: Int): GradientDra
 /** 新建一张毛玻璃卡片（不自动加入父布局）。 */
 internal fun Context.cardView(strong: Boolean = false): LinearLayout = LinearLayout(this).apply {
     orientation = LinearLayout.VERTICAL
-    background = rounded(if (strong) Palette.SURFACE_STRONG else Palette.SURFACE, 24, Palette.LINE)
-    elevation = dp(4).toFloat()
-    setPadding(dp(20), dp(18), dp(20), dp(18))
+    background = rounded(if (strong) Palette.SURFACE_STRONG else Palette.SURFACE, 20, Palette.LINE)
+    elevation = dp(2).toFloat()
+    setPadding(dp(18), dp(16), dp(18), dp(16))
 }
 
 internal fun ViewGroup.card(strong: Boolean = false): LinearLayout = context.cardView(strong)
@@ -64,7 +64,7 @@ internal fun ViewGroup.section(strong: Boolean = false): LinearLayout =
     context.cardView(strong).also { card ->
         card.layoutParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = context.dp(14) }
+        ).apply { topMargin = context.dp(12) }
         addView(card)
     }
 
@@ -98,7 +98,7 @@ internal fun ViewGroup.textView(
     setTextSize(TypedValue.COMPLEX_UNIT_SP, size)
     setTextColor(color)
     typeface = Typeface.create("sans-serif", style)
-    setLineSpacing(context.dp(3).toFloat(), 1f)
+    setLineSpacing(context.dp(2).toFloat(), 1f)
     layoutParams = LinearLayout.LayoutParams(
         LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
     ).apply { topMargin = context.dp(4) }
@@ -112,8 +112,8 @@ internal fun ViewGroup.pill(text: CharSequence, color: Int = Palette.SUCCESS): T
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
         setTextColor(color)
         typeface = Typeface.create("sans-serif", Typeface.BOLD)
-        setPadding(context.dp(12), context.dp(5), context.dp(12), context.dp(5))
-        background = context.rounded(0x1FFFFFFF, 14, 0x33FFFFFF)
+        setPadding(context.dp(12), context.dp(6), context.dp(12), context.dp(6))
+        background = context.rounded(0x142F6BEA, 14, 0x263567E8)
         layoutParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = context.dp(6) }
@@ -150,7 +150,7 @@ internal fun ViewGroup.field(
         setTextColor(Palette.INK)
         setHintTextColor(0x80667085.toInt())
         setPadding(context.dp(14), context.dp(11), context.dp(14), context.dp(11))
-        background = context.rounded(0xF2FFFFFF.toInt(), 14, 0x1A172033)
+        background = context.rounded(0xFFFFFFFF.toInt(), 14, 0x2618233B)
         layoutParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = context.dp(6) }
@@ -162,7 +162,7 @@ internal fun ViewGroup.selector(values: List<String>, selected: Int): Spinner {
     val spinner = Spinner(context).apply {
         adapter = ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_item, values)
         if (selected in values.indices) setSelection(selected)
-        background = context.rounded(0xF2FFFFFF.toInt(), 14, 0x1A172033)
+        background = context.rounded(0xFFFFFFFF.toInt(), 14, 0x2618233B)
         layoutParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, context.dp(50)
         ).apply { topMargin = context.dp(6) }
@@ -207,11 +207,12 @@ internal fun ViewGroup.button(
     background = when {
         danger -> context.rounded(0x14C45863, 14, 0x55C45863)
         primary -> context.gradientFill(Palette.ACCENT, Palette.ACCENT_END, 14)
-        else -> context.rounded(0xF2FFFFFF.toInt(), 14, 0x1A172033)
+        else -> context.rounded(0xFFFFFFFF.toInt(), 14, 0x2618233B)
     }
     isEnabled = enabled
     alpha = if (enabled) 1f else 0.45f
-    minHeight = context.dp(48)
+    minHeight = context.dp(50)
+    setPadding(context.dp(16), 0, context.dp(16), 0)
     setOnClickListener { onClick() }
     layoutParams = LinearLayout.LayoutParams(
         LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
