@@ -334,12 +334,6 @@ internal class LiveApi(context: Context) {
 
     fun url(scope: LoginScope, path: String) = url(scope.origin, path)
 
-    fun merchantReportUrl(scope: LoginScope, sessionId: String?, taskId: String? = null): String? =
-        if (isCurrent(scope)) originPolicy.merchantReportUrl(scope.origin, sessionId, taskId) else null
-
-    fun merchantAudioReadinessUrl(scope: LoginScope, roomId: String): String? =
-        if (isCurrent(scope)) originPolicy.merchantAudioReadinessUrl(scope.origin, roomId) else null
-
     private fun migrateInstallation(scope: LoginScope, account: JSONObject) {
         val legacy = prefs.getString("installation", null) ?: return
         val key = installationKey(scope, account)
