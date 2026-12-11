@@ -20,7 +20,8 @@ from .adapters.douyinlive import TIMESTAMP_PROXIMITY_SECONDS, CommentCandidate, 
 from .authorization_window import AuthorizationWindow, authorization_plan, authorization_window
 from .config import Settings
 from .db import as_utc, create_engine_for, iso, start_background_call, utc_now
-from .models import Entitlement, Membership, Room, User, VoiceProfile, WorkspaceSettings, get_active_room_grant
+from .models import Entitlement, Membership, Room, User, WorkspaceSettings, get_active_room_grant
+from .narration_runtime import default_voice
 from .runtime_source_config import SourceConfig
 from .schema import current_revision
 from .security import normalize_username
@@ -156,8 +157,7 @@ def read_database_checks(args, checks, now) -> RoomAuthorizationSnapshot | None:
                 checks["worker"] = "online" if worker_online else "offline"
                 if args.mode == "attended":
                     settings = db.get(WorkspaceSettings, workspace_id)
-                    voice = db.get(VoiceProfile, settings.voice_profile_id) if settings and settings.voice_profile_id else None
-                    checks["voice"] = "ready" if voice and voice.enabled and voice.workspace_id == workspace_id else "missing"
+                    checks["voice"] = "ready" if default_voice(db, workspace_id) is not None else "missing"
                     checks["tts"] = "configured" if tts_configured else "not_configured"
                 return RoomAuthorizationSnapshot(workspace_id, room_id, grant.id, grant.revision,
                                                  authorization_window(entitlement.valid_until, grant.valid_until))

@@ -63,11 +63,9 @@ def default_voice_is_enabled(db, workspace_id: str) -> bool:
     return default_voice(db, workspace_id) is not None
 
 
-def default_voice(db, workspace_id: str) -> VoiceProfile | None:
-    return db.scalar(select(VoiceProfile).join(WorkspaceSettings, and_(
-        WorkspaceSettings.voice_profile_id == VoiceProfile.id,
-        WorkspaceSettings.workspace_id == VoiceProfile.workspace_id,
-    )).where(VoiceProfile.workspace_id == workspace_id, VoiceProfile.enabled.is_(True)))
+def default_voice(db, workspace_id: str) -> VoiceProfile | VoicePool | None:
+    settings = db.get(WorkspaceSettings, workspace_id)
+    return enabled_voice(db, workspace_id, settings.voice_profile_id if settings else None)
 
 
 def enabled_voice(db, workspace_id: str, voice_profile_id: str | None) -> VoiceProfile | VoicePool | None:
