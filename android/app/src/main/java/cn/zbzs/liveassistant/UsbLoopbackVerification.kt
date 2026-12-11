@@ -1,7 +1,7 @@
 package cn.zbzs.liveassistant
 
 internal const val USB_RECOVERY_GUIDANCE =
-    "在设备页先关闭设备通道。确认抖音已释放麦克风后，验证 USB 麦克风回送，再重新连接。回到直播页完成开播检查并手动恢复。"
+    "在直播页的 USB 送音区先关闭设备通道。确认抖音已释放麦克风后，验证 USB 麦克风回送，再重新连接。回到直播页完成开播检查并手动恢复。"
 
 internal enum class UsbRecoveryStep(val instruction: String, val action: String? = null) {
     CLOSE_CHANNEL("设备通道仍开启或正在连接。关闭后，请确认抖音已释放麦克风，再验证 USB 回送。", "关闭设备通道"),

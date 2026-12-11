@@ -92,10 +92,10 @@ internal fun sceneStopEvidence(mode: String, status: String, confirmation: Strin
 }
 
 private const val CHECK_SOURCE = "在抖音核对所选房间的直播状态，请管理员检查评论源连接。"
-private const val CHECK_DEVICE = "在「设备」核对通道连接和 USB 回送。如需复测，请按设备页提示操作。通道就绪后回到直播页手动恢复。"
+private const val CHECK_DEVICE = "在直播页的 USB 送音区核对通道连接和 USB 回送。需要复测时，先关闭设备通道后重新验证。通道就绪后回到直播页手动恢复。"
 internal const val CHECK_AUDIO_FOCUS = "结束通话或关闭占用音频的应用后，回到直播页核对场次和设备，再手动恢复。"
 private const val CHECK_AUTHORIZATION = "请管理员核对商户有效期、所选房间的授权及当前模式。"
-internal const val CHECK_DEFAULT_VOICE = "先在「我的」同步配置，再在「回复」选择并保存可用的默认音色。"
+internal const val CHECK_DEFAULT_VOICE = "先在「我的」同步配置，再到「商品」核对已发布话术和默认音色。"
 
 private val sceneRecoveryReasons = mapOf(
     "user_paused" to SceneRecoveryGuidance("操作员暂停助播", "确认可以继续助播后，打开开播检查，再手动恢复。"),

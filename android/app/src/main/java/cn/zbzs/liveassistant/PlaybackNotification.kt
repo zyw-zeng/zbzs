@@ -35,7 +35,7 @@ internal val PLAYBACK_STOP_REVIEW = PlaybackNotice("本机已停止送音",
 internal fun playbackNotificationContent(connected: Boolean, usbReady: Boolean, armed: Boolean, leaseReady: Boolean,
                                         issue: PlaybackNotice? = null): PlaybackNotice =
     issue?.takeUnless { it == PLAYBACK_USB_CHECK && usbReady } ?: when {
-        !connected -> PlaybackNotice("正在连接设备通道", "请等待连接完成，或到设备页检查连接。")
+        !connected -> PlaybackNotice("正在连接设备通道", "请等待连接完成，或打开直播页检查 USB 送音区。")
         !usbReady -> PLAYBACK_USB_CHECK
         !armed -> PlaybackNotice("设备已连接 · 等待手动操作", "请打开直播页检查并手动开始或恢复助播。")
         !leaseReady -> PlaybackNotice("设备已就绪 · 等待场次开场", "开场状态可在直播页查看。")
