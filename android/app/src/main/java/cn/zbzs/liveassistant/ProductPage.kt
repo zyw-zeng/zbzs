@@ -542,7 +542,7 @@ internal class ProductPage {
                 )
             }) { reply ->
                 val revision = reply.data.optInt("published_revision")
-                host.succeed("已发布 v$revision，话术会被解析为 FAQ 并进入讲解池")
+                host.succeed("已发布 v$revision，话术已进入直播讲解内容池")
                 invalidateProducts()
                 // publish 的响应不带 narration_total / audio_ready 等进度字段，
                 // 必须重新读取详情，否则进度会显示成 0/0。
